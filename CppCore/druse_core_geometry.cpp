@@ -9,7 +9,6 @@
 #include <GraphMol/Substruct/SubstructMatch.h>
 #include <queue>
 #include <unordered_set>
-#include <nanoflann.hpp>
 #include <Eigen/Dense>
 
 static std::unordered_set<int> bfs_from_excluding(
@@ -51,16 +50,29 @@ static bool is_amide_like_bond(const ROMol &mol, const Bond *bond) {
         return false;
     }
 
+    // Aromatic ring carbons (e.g., 2-aminopyrimidine, 2-aminopyridine, pyrazolopyrimidine)
+    // are not amides or acyclic amidinium/guanidinium groups; exocyclic C(ar)-NH-R bonds rotate.
+    if (carbon->getIsAromatic()) {
+        return false;
+    }
+
     (void)nitrogen;
+    int bondedNitrogens = 0;
     for (const auto *neighborBond : mol.atomBonds(carbon)) {
-        if (neighborBond == bond) continue;
-        if (neighborBond->getBondType() != Bond::DOUBLE) continue;
         const auto *neighbor = neighborBond->getOtherAtom(carbon);
         if (!neighbor) continue;
         const int atomicNum = neighbor->getAtomicNum();
-        if (atomicNum == 8 || atomicNum == 16) {
+        if (atomicNum == 7) bondedNitrogens++;
+        if (neighborBond == bond) continue;
+        if (neighborBond->getBondType() != Bond::DOUBLE) continue;
+        // Amide C(=O)-N, thioamide C(=S)-N, amidine/guanidinium C(=N)-N
+        if (atomicNum == 8 || atomicNum == 16 || atomicNum == 7) {
             return true;
         }
+    }
+    // Resonance-delocalized planar sp2 amidinium/guanidinium C-N bonds
+    if (carbon->getHybridization() == Atom::SP2 && bondedNitrogens >= 2) {
+        return true;
     }
     return false;
 }
@@ -85,6 +97,8 @@ static DruseTorsionTree* build_torsion_tree_for_mol(ROMol &mol) {
 
         if (atom1->getAtomicNum() == 1 || atom2->getAtomicNum() == 1) continue;
         if (atom1->getDegree() <= 1 || atom2->getDegree() <= 1) continue;
+        // Linear sp-hybridized bonds (alkynes, nitriles, allenes) have degenerate/meaningless torsions.
+        if (atom1->getHybridization() == Atom::SP || atom2->getHybridization() == Atom::SP) continue;
 
         auto fwd = bfs_from_excluding(mol, a2, a1);
         auto bwd = bfs_from_excluding(mol, a1, a2);
@@ -159,8 +173,14 @@ static DruseTorsionTree* build_torsion_tree_for_mol(ROMol &mol) {
         }
     }
 
+    // Sort parent torsions strictly before child torsions: every rotatable bond moves the
+    // smaller half (<= N/2), so moving-atom sets form a nested tree family where any ancestor
+    // strictly contains its descendants and therefore has a strictly larger moving-atom count.
     std::sort(rotBonds.begin(), rotBonds.end(),
         [&atomOrder](const RotBond &a, const RotBond &b) {
+            if (a.movingAtoms.size() != b.movingAtoms.size()) {
+                return a.movingAtoms.size() > b.movingAtoms.size();
+            }
             return atomOrder[a.atom1] < atomOrder[b.atom1];
         });
 
@@ -240,13 +260,23 @@ struct RingQuad {
 constexpr double kRingPlanarDeg = 15.0;
 constexpr double kRingDihedralToleranceDeg = 30.0;
 
-double dihedral_deg(const float *xyz, const RingQuad &q) {
-    auto p = [xyz](int i) { return Eigen::Vector3d(xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]); };
-    const Eigen::Vector3d b1 = p(q.b) - p(q.a), b2 = p(q.c) - p(q.b), b3 = p(q.d) - p(q.c);
-    const Eigen::Vector3d n1 = b1.cross(b2), n2 = b2.cross(b3);
-    const double x = n1.dot(n2);
-    const double y = n1.cross(n2).dot(b2.normalized());
-    return std::atan2(y, x) * 180.0 / M_PI;
+inline double dihedral_deg(const float * __restrict xyz, const RingQuad &q) {
+    const double b1x = (double)xyz[3*q.b]   - (double)xyz[3*q.a];
+    const double b1y = (double)xyz[3*q.b+1] - (double)xyz[3*q.a+1];
+    const double b1z = (double)xyz[3*q.b+2] - (double)xyz[3*q.a+2];
+    const double b2x = (double)xyz[3*q.c]   - (double)xyz[3*q.b];
+    const double b2y = (double)xyz[3*q.c+1] - (double)xyz[3*q.b+1];
+    const double b2z = (double)xyz[3*q.c+2] - (double)xyz[3*q.b+2];
+    const double b3x = (double)xyz[3*q.d]   - (double)xyz[3*q.c];
+    const double b3y = (double)xyz[3*q.d+1] - (double)xyz[3*q.c+1];
+    const double b3z = (double)xyz[3*q.d+2] - (double)xyz[3*q.c+2];
+    const double n1x = b1y*b2z - b1z*b2y, n1y = b1z*b2x - b1x*b2z, n1z = b1x*b2y - b1y*b2x;
+    const double n2x = b2y*b3z - b2z*b3y, n2y = b2z*b3x - b2x*b3z, n2z = b2x*b3y - b2y*b3x;
+    const double x = n1x*n2x + n1y*n2y + n1z*n2z;
+    const double invB2 = 1.0 / std::sqrt(b2x*b2x + b2y*b2y + b2z*b2z);
+    const double cx = n1y*n2z - n1z*n2y, cy = n1z*n2x - n1x*n2z, cz = n1x*n2y - n1y*n2x;
+    const double y = (cx*b2x + cy*b2y + cz*b2z) * invB2;
+    return std::atan2(y, x) * (180.0 / M_PI);
 }
 
 int planarity_class(double phi) {
@@ -257,15 +287,29 @@ int planarity_class(double phi) {
 /// True when conformers `x` and `y` have the same ring conformation under some automorphism.
 bool same_ring_conformation(const float *x, const float *y, const std::vector<RingQuad> &quads,
                             const std::vector<std::vector<int>> &automorphisms) {
+    const size_t nq = quads.size();
+    double pxStack[64];
+    int pcStack[64];
+    std::vector<double> pxHeap;
+    std::vector<int> pcHeap;
+    double *pxCache = pxStack;
+    int *pcCache = pcStack;
+    if (nq > 64) { pxHeap.resize(nq); pcHeap.resize(nq); pxCache = pxHeap.data(); pcCache = pcHeap.data(); }
+    for (size_t qi = 0; qi < nq; ++qi) {
+        pxCache[qi] = dihedral_deg(x, quads[qi]);
+        pcCache[qi] = planarity_class(pxCache[qi]);
+    }
+
     for (const auto &perm : automorphisms) {
         bool match = true;
-        for (const auto &q : quads) {
+        for (size_t qi = 0; qi < nq; ++qi) {
+            const auto &q = quads[qi];
             const RingQuad mapped{perm[q.a], perm[q.b], perm[q.c], perm[q.d], q.endocyclic};
-            const double px = dihedral_deg(x, q), py = dihedral_deg(y, mapped);
+            const double px = pxCache[qi], py = dihedral_deg(y, mapped);
             double diff = std::fabs(px - py);
             if (diff > 180.0) diff = 360.0 - diff;
             if (diff > kRingDihedralToleranceDeg
-                || (q.endocyclic && planarity_class(px) != planarity_class(py))) {
+                || (q.endocyclic && pcCache[qi] != planarity_class(py))) {
                 match = false;
                 break;
             }
@@ -279,7 +323,7 @@ bool same_ring_conformation(const float *x, const float *y, const std::vector<Ri
 
 DruseRingVariantSet* druse_ring_conformation_variants(
     const char *molBlock, const float *positions, int32_t numConformers, int32_t numAtoms,
-    int32_t maxVariants, int32_t addMirror
+    int32_t maxVariants, int32_t addMirror, int32_t useMetal
 ) {
     if (!molBlock || !molBlock[0] || !positions || numConformers <= 0 || numAtoms <= 0 || maxVariants <= 0) {
         return nullptr;
@@ -318,7 +362,10 @@ DruseRingVariantSet* druse_ring_conformation_variants(
         std::vector<int> sourceIndex;
         std::vector<int> mirrored;
         std::vector<std::vector<float>> coords;
-        auto addVariant = [&](int source, bool mirror, std::vector<float> xyz) {
+        std::vector<double> localEnergies;
+        int metalMinimized = 0;
+        auto addVariant = [&](int source, bool mirror, std::vector<float> xyz, double energy = NAN) {
+            localEnergies.push_back(energy);
             sourceIndex.push_back(source);
             mirrored.push_back(mirror ? 1 : 0);
             coords.push_back(std::move(xyz));
@@ -352,9 +399,13 @@ DruseRingVariantSet* druse_ring_conformation_variants(
                 automorphisms.push_back(std::move(identity));
             }
 
-            // The mirror image is the same molecule only without tetrahedral stereocentres.
-            bool mirrorAllowed = addMirror != 0;
-            if (mirrorAllowed) {
+            // Assign 3D stereochemistry (tetrahedral chirality and E/Z double bonds) from conformer 0
+            // so mirror checks and fallback ETKDGv3 ring sampling preserve exact input stereochemistry.
+            {
+                if (mol->getNumConformers() == 0) {
+                    auto *c0 = new Conformer(numAtoms);
+                    mol->addConformer(c0, true);
+                }
                 auto &conf = mol->getConformer();
                 for (int i = 0; i < numAtoms; i++) {
                     const float *p = conformer(0) + 3 * i;
@@ -362,6 +413,12 @@ DruseRingVariantSet* druse_ring_conformation_variants(
                 }
                 conf.set3D(true);
                 MolOps::assignStereochemistryFrom3D(*mol);
+                MolOps::detectBondStereochemistry(*mol);
+            }
+
+            // The mirror image is the same molecule only without tetrahedral stereocentres.
+            bool mirrorAllowed = addMirror != 0;
+            if (mirrorAllowed) {
                 for (const auto *atom : mol->atoms()) {
                     const auto tag = atom->getChiralTag();
                     if (tag == Atom::CHI_TETRAHEDRAL_CW || tag == Atom::CHI_TETRAHEDRAL_CCW) {
@@ -377,9 +434,8 @@ DruseRingVariantSet* druse_ring_conformation_variants(
                 }
                 return true;
             };
-            for (int i = 0; i < numConformers && (int)coords.size() < maxVariants; i++) {
-                std::vector<float> xyz(conformer(i), conformer(i) + stride);
-                if (!isNew(xyz)) continue;
+            auto tryAdd = [&](int srcIdx, std::vector<float> xyz) {
+                if ((int)coords.size() >= maxVariants || !isNew(xyz)) return;
                 std::vector<float> mirror;
                 if (mirrorAllowed) {
                     double cx = 0;
@@ -388,16 +444,217 @@ DruseRingVariantSet* druse_ring_conformation_variants(
                     mirror = xyz;
                     for (int a = 0; a < numAtoms; a++) mirror[3 * a] = (float)(2 * cx - xyz[3 * a]);
                 }
-                addVariant(i, false, std::move(xyz));
+                addVariant(srcIdx, false, std::move(xyz));
                 if (!mirror.empty() && (int)coords.size() < maxVariants && isNew(mirror)) {
-                    addVariant(i, true, std::move(mirror));
+                    addVariant(srcIdx, true, std::move(mirror));
+                }
+            };
+
+            for (int i = 0; i < numConformers && (int)coords.size() < maxVariants; i++) {
+                tryAdd(i, std::vector<float>(conformer(i), conformer(i) + stride));
+            }
+
+            // When only a single conformer was supplied (e.g. a ligand loaded directly from SDF)
+            // and the molecule has at least one flexible non-aromatic ring of size >= 6, sample a
+            // compact ETKDGv3 + MMFF94/UFF ensemble preserving input stereochemistry and atom order
+            // so chiral chair flips and macrocycle folds are explored. Only keep conformers whose
+            // endocyclic size >= 6 ring dihedrals genuinely change (> 45° or sign flip) and whose
+            // energy is within 3.5 kcal/mol of the lowest-energy conformer.
+            std::vector<RingQuad> sixPlusEndoQuads;
+            int nonAromSixPlusRings = 0;
+            bool hasMacrocycle = false;
+            bool hasLargeMacrocycle = false;
+            for (const auto &ring : mol->getRingInfo()->atomRings()) {
+                const int k = (int)ring.size();
+                if (k < 6) continue;
+                if (std::all_of(ring.begin(), ring.end(),
+                                [&](int idx) { return mol->getAtomWithIdx(idx)->getIsAromatic(); })) continue;
+                nonAromSixPlusRings++;
+                if (k >= 7) hasMacrocycle = true;
+                if (k >= 10) hasLargeMacrocycle = true;
+                for (int i = 0; i < k; i++) {
+                    sixPlusEndoQuads.push_back({ring[i], ring[(i + 1) % k], ring[(i + 2) % k], ring[(i + 3) % k], true});
+                }
+            }
+            const int autoMaxVariants = hasLargeMacrocycle
+                ? maxVariants
+                : ((hasMacrocycle || nonAromSixPlusRings >= 2) ? std::min(maxVariants, 4) : std::min(maxVariants, 2));
+
+            auto isDistinctRingFlip = [&](const std::vector<float> &xyz) {
+                for (const auto &kept : coords) {
+                    bool sameRing = false;
+                    for (const auto &perm : automorphisms) {
+                        bool match = true;
+                        for (const auto &q : sixPlusEndoQuads) {
+                            const RingQuad mapped{perm[q.a], perm[q.b], perm[q.c], perm[q.d], true};
+                            const double px = dihedral_deg(kept.data(), q);
+                            const double py = dihedral_deg(xyz.data(), mapped);
+                            double diff = std::fabs(px - py);
+                            if (diff > 180.0) diff = 360.0 - diff;
+                            if (diff > 45.0 || planarity_class(px) != planarity_class(py)) {
+                                match = false;
+                                break;
+                            }
+                        }
+                        if (match) { sameRing = true; break; }
+                    }
+                    if (sameRing) return false;
+                }
+                return true;
+            };
+
+            if (numConformers == 1 && !sixPlusEndoQuads.empty() && (int)coords.size() < autoMaxVariants) {
+                RWMol embedMol(*mol);
+                bool hasImplicitH = false;
+                for (const auto *atom : embedMol.atoms()) {
+                    if (atom->getTotalNumHs(false) > 0) {
+                        hasImplicitH = true;
+                        break;
+                    }
+                }
+                if (hasImplicitH) {
+                    MolOps::addHs(embedMol, false, true);
+                }
+                std::unique_ptr<Conformer> original;
+                if (useMetal) original = std::make_unique<Conformer>(embedMol.getConformer());
+                embedMol.clearConformers();
+                DGeomHelpers::EmbedParameters ep = DGeomHelpers::ETKDGv3;
+                ep.randomSeed = 2026;
+                ep.useRandomCoords = true;
+                ep.numThreads = 0;
+                // This search augments a valid input fold. RDKit's default
+                // of ten attempts per atom can spend minutes trying to
+                // rebuild a strained ring for every requested conformer.
+                // Keep the input and every additional successful embedding.
+                if (useMetal) ep.maxIterations = 24;
+                const bool deepMacrocycle = hasLargeMacrocycle && maxVariants >= 6;
+                if (deepMacrocycle) {
+                    ep.useMacrocycleTorsions = true;
+                    ep.useSmallRingTorsions = true;
+                    ep.pruneRmsThresh = 0.5;
+                }
+                const unsigned int nEmbed = deepMacrocycle ? 64u : ((hasMacrocycle || nonAromSixPlusRings >= 2) ? 16u : 12u);
+                const double energyWindow = deepMacrocycle ? 35.0 : 3.5;
+                auto cids = DGeomHelpers::EmbedMultipleConfs(embedMol, nEmbed, ep);
+                if (!cids.empty()) {
+                    std::vector<std::pair<int, double>> ffRes;
+                    const int iterations = deepMacrocycle ? 200 : 150;
+                    if (useMetal) {
+                        // Relax a copy in the same dispatch, excluding it from fold selection.
+                        const int inputID = embedMol.addConformer(original.release(), true);
+                        metalMinimized = minimize_mmff_metal(embedMol, ffRes, iterations);
+                        if (metalMinimized < 0) {
+                            embedMol.removeConformer(inputID);
+                            minimize_confs_mmff_or_uff(embedMol, ffRes, 0, iterations, kRingMMFFThreshold);
+                            metalMinimized = 0;
+                        }
+                    } else {
+                        minimize_confs_mmff_or_uff(embedMol, ffRes, 0, iterations);
+                    }
+                    // A finite iteration-limited score can select candidate folds,
+                    // but only converged MMFF94 minima replace the local strain pass.
+                    auto localEnergy = [&](size_t i) -> double {
+                        return metalMinimized > 0 && i < ffRes.size() && ffRes[i].first == 0
+                            ? ffRes[i].second : NAN;
+                    };
+                    std::fill(localEnergies.begin(), localEnergies.end(), localEnergy(cids.size()));
+                    std::vector<std::pair<int, double>> ranked;
+                    ranked.reserve(cids.size());
+                    double minE = std::numeric_limits<double>::infinity();
+                    for (size_t ci = 0; ci < cids.size(); ci++) {
+                        const auto &conf = embedMol.getConformer(cids[ci]);
+                        if (conformer_is_collapsed(embedMol, conf)) continue;
+                        double e = conformer_mmff_energy(ffRes, (int)ci);
+                        if (std::isfinite(e) && e < minE) minE = e;
+                        ranked.push_back({(int)ci, e});
+                    }
+                    std::sort(ranked.begin(), ranked.end(), energy_less_nan_last);
+                    if (deepMacrocycle) {
+                        // MaxMin farthest-point diversity selection on endocyclic macrocycle dihedrals
+                        // so we sample genuinely diverse macrocycle folds instead of vacuum-collapsed balls.
+                        const int targetCount = std::min(autoMaxVariants, 6);
+                        std::vector<std::vector<float>> poolXyz;
+                        std::vector<std::vector<double>> poolDih;
+                        for (const auto &[ci, e] : ranked) {
+                            if (std::isfinite(minE) && std::isfinite(e) && e > minE + energyWindow) break;
+                            const auto &conf = embedMol.getConformer(cids[ci]);
+                            std::vector<float> xyz(stride);
+                            for (int a = 0; a < numAtoms; a++) {
+                                const auto &pt = conf.getAtomPos(a);
+                                xyz[3 * a + 0] = (float)pt.x;
+                                xyz[3 * a + 1] = (float)pt.y;
+                                xyz[3 * a + 2] = (float)pt.z;
+                            }
+                            std::vector<double> dih;
+                            dih.reserve(sixPlusEndoQuads.size());
+                            for (const auto &q : sixPlusEndoQuads) dih.push_back(dihedral_deg(xyz.data(), q));
+                            poolXyz.push_back(std::move(xyz));
+                            poolDih.push_back(std::move(dih));
+                        }
+                        auto dihDist = [](const std::vector<double> &a, const std::vector<double> &b) {
+                            double sumSq = 0.0;
+                            for (size_t k = 0; k < a.size(); k++) {
+                                double d = std::fabs(a[k] - b[k]);
+                                if (d > 180.0) d = 360.0 - d;
+                                sumSq += d * d;
+                            }
+                            return std::sqrt(sumSq / std::max<size_t>(a.size(), 1));
+                        };
+                        std::vector<std::vector<double>> keptDih;
+                        for (const auto &kept : coords) {
+                            std::vector<double> dih;
+                            dih.reserve(sixPlusEndoQuads.size());
+                            for (const auto &q : sixPlusEndoQuads) dih.push_back(dihedral_deg(kept.data(), q));
+                            keptDih.push_back(std::move(dih));
+                        }
+                        std::vector<bool> used(poolXyz.size(), false);
+                        while ((int)coords.size() < targetCount) {
+                            int bestIdx = -1;
+                            double bestMinDist = -1.0;
+                            for (size_t pi = 0; pi < poolXyz.size(); pi++) {
+                                if (used[pi]) continue;
+                                double minD = 1e9;
+                                for (const auto &kd : keptDih) {
+                                    minD = std::min(minD, dihDist(poolDih[pi], kd));
+                                }
+                                if (minD > bestMinDist) {
+                                    bestMinDist = minD;
+                                    bestIdx = (int)pi;
+                                }
+                            }
+                            if (bestIdx < 0 || bestMinDist < 25.0) break;
+                            used[bestIdx] = true;
+                            keptDih.push_back(poolDih[bestIdx]);
+                            addVariant(-1, false, std::move(poolXyz[bestIdx]), localEnergy(ranked[bestIdx].first));
+                        }
+                    } else {
+                        for (const auto &[ci, e] : ranked) {
+                            if ((int)coords.size() >= autoMaxVariants) break;
+                            if (std::isfinite(minE) && std::isfinite(e) && e > minE + energyWindow) break;
+                            const auto &conf = embedMol.getConformer(cids[ci]);
+                            std::vector<float> xyz(stride);
+                            for (int a = 0; a < numAtoms; a++) {
+                                const auto &pt = conf.getAtomPos(a);
+                                xyz[3 * a + 0] = (float)pt.x;
+                                xyz[3 * a + 1] = (float)pt.y;
+                                xyz[3 * a + 2] = (float)pt.z;
+                            }
+                            if (isDistinctRingFlip(xyz)) {
+                                addVariant(-1, false, std::move(xyz), localEnergy(ci));
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        auto *set = new DruseRingVariantSet();
+        std::unique_ptr<DruseRingVariantSet, decltype(&druse_free_ring_variant_set)>
+            set(new DruseRingVariantSet(), druse_free_ring_variant_set);
         set->count = (int32_t)coords.size();
         set->numAtoms = numAtoms;
+        set->metalMinimized = metalMinimized;
+        set->localEnergies = new double[coords.size()];
+        std::copy(localEnergies.begin(), localEnergies.end(), set->localEnergies);
         set->sourceIndex = new int32_t[coords.size()];
         set->mirrored = new int32_t[coords.size()];
         set->positions = new float[coords.size() * stride];
@@ -406,7 +663,7 @@ DruseRingVariantSet* druse_ring_conformation_variants(
             set->mirrored[v] = mirrored[v];
             std::copy(coords[v].begin(), coords[v].end(), set->positions + v * stride);
         }
-        return set;
+        return set.release();
     } catch (...) {
         return nullptr;
     }
@@ -415,136 +672,10 @@ DruseRingVariantSet* druse_ring_conformation_variants(
 void druse_free_ring_variant_set(DruseRingVariantSet *set) {
     if (!set) return;
     delete[] set->sourceIndex;
+    delete[] set->localEnergies;
     delete[] set->mirrored;
     delete[] set->positions;
     delete set;
-}
-
-namespace {
-
-struct PointCloud3f {
-    const float *pts;
-    int32_t count;
-
-    inline size_t kdtree_get_point_count() const { return (size_t)count; }
-    inline float kdtree_get_pt(const size_t idx, const size_t dim) const {
-        return pts[idx * 3 + dim];
-    }
-
-    template <class BBOX>
-    bool kdtree_get_bbox(BBOX &) const { return false; }
-};
-
-using KDTree3f = nanoflann::KDTreeSingleIndexAdaptor<
-    nanoflann::L2_Simple_Adaptor<float, PointCloud3f>,
-    PointCloud3f, 3
->;
-
-struct KDTreeHandle {
-    PointCloud3f cloud;
-    std::unique_ptr<KDTree3f> tree;
-};
-
-} // namespace
-
-DruseKDTree druse_build_kdtree(const float *positions, int32_t numPoints) {
-    if (!positions || numPoints <= 0) return nullptr;
-
-    auto *handle = new KDTreeHandle();
-    handle->cloud.pts = positions;
-    handle->cloud.count = numPoints;
-
-    handle->tree = std::make_unique<KDTree3f>(
-        3, handle->cloud, nanoflann::KDTreeSingleIndexAdaptorParams(10)
-    );
-    handle->tree->buildIndex();
-
-    return static_cast<DruseKDTree>(handle);
-}
-
-int32_t druse_kdtree_radius_search(
-    DruseKDTree tree,
-    const float *queryPoint,
-    float radius,
-    int32_t *outIndices,
-    int32_t maxResults
-) {
-    if (!tree || !queryPoint || !outIndices || maxResults <= 0) return 0;
-
-    auto *handle = static_cast<KDTreeHandle*>(tree);
-
-    nanoflann::SearchParameters params;
-    params.sorted = true;
-
-    std::vector<nanoflann::ResultItem<uint32_t, float>> matches;
-    size_t found = handle->tree->radiusSearch(queryPoint, radius * radius, matches, params);
-
-    int32_t count = std::min((int32_t)found, maxResults);
-    for (int32_t i = 0; i < count; i++) {
-        outIndices[i] = (int32_t)matches[i].first;
-    }
-    return count;
-}
-
-void druse_free_kdtree(DruseKDTree tree) {
-    if (!tree) return;
-    auto *handle = static_cast<KDTreeHandle*>(tree);
-    delete handle;
-}
-
-float druse_kabsch_superpose(
-    const float *mobile, const float *reference, int32_t n,
-    float *rotation_out, float *translation_out
-) {
-    if (!mobile || !reference || n <= 0) return -1.0f;
-
-    Eigen::Map<const Eigen::Matrix<float, Eigen::Dynamic, 3, Eigen::RowMajor>> mob(mobile, n, 3);
-    Eigen::Map<const Eigen::Matrix<float, Eigen::Dynamic, 3, Eigen::RowMajor>> ref(reference, n, 3);
-
-    Eigen::Vector3f centroid_mob = mob.colwise().mean();
-    Eigen::Vector3f centroid_ref = ref.colwise().mean();
-
-    Eigen::Matrix<float, Eigen::Dynamic, 3, Eigen::RowMajor> mob_c = mob.rowwise() - centroid_mob.transpose();
-    Eigen::Matrix<float, Eigen::Dynamic, 3, Eigen::RowMajor> ref_c = ref.rowwise() - centroid_ref.transpose();
-
-    Eigen::Matrix3f H = mob_c.transpose() * ref_c;
-    Eigen::JacobiSVD<Eigen::Matrix3f> svd(H, Eigen::ComputeFullU | Eigen::ComputeFullV);
-    Eigen::Matrix3f U = svd.matrixU();
-    Eigen::Matrix3f V = svd.matrixV();
-
-    float d = (V * U.transpose()).determinant();
-    Eigen::Matrix3f S = Eigen::Matrix3f::Identity();
-    if (d < 0.0f) S(2, 2) = -1.0f;
-
-    Eigen::Matrix3f R = V * S * U.transpose();
-    Eigen::Vector3f t = centroid_ref - R * centroid_mob;
-
-    if (rotation_out) {
-        for (int i = 0; i < 3; i++)
-            for (int j = 0; j < 3; j++)
-                rotation_out[i * 3 + j] = R(i, j);
-    }
-    if (translation_out) {
-        translation_out[0] = t(0);
-        translation_out[1] = t(1);
-        translation_out[2] = t(2);
-    }
-
-    Eigen::Matrix<float, Eigen::Dynamic, 3, Eigen::RowMajor> transformed =
-        (mob * R.transpose()).rowwise() + t.transpose();
-    float sum_sq = (transformed - ref).squaredNorm();
-    return std::sqrt(sum_sq / (float)n);
-}
-
-float druse_compute_rmsd(const float *a, const float *b, int32_t n) {
-    if (!a || !b || n <= 0) return -1.0f;
-
-    float sum_sq = 0.0f;
-    for (int32_t i = 0; i < n * 3; i++) {
-        float d = a[i] - b[i];
-        sum_sq += d * d;
-    }
-    return std::sqrt(sum_sq / (float)n);
 }
 
 DruseMoleculeResult* druse_minimize_lbfgs(const char *smiles, const char *name, int32_t maxIters) {
@@ -558,9 +689,10 @@ DruseMoleculeResult* druse_minimize_lbfgs(const char *smiles, const char *name, 
         MolOps::addHs(*mol);
         if (embed_molecule(*mol) < 0) return make_error("3D embedding failed");
 
-        auto res = MMFF::MMFFOptimizeMolecule(*mol, maxIters, "MMFF94", 1e-6);
+        // The fourth RDKit argument is the nonbonded cutoff in Å.
+        auto res = MMFF::MMFFOptimizeMolecule(*mol, maxIters, "MMFF94");
         if (res.first < 0) {
-            MMFF::MMFFOptimizeMolecule(*mol, maxIters, "MMFF94s", 1e-6);
+            MMFF::MMFFOptimizeMolecule(*mol, maxIters, "MMFF94s");
         }
 
         try { computeGasteigerCharges(*mol); } catch (...) {}
@@ -614,6 +746,102 @@ double druse_mmff_strain_energy(const char *smiles, const float *heavyPositions,
     }
 }
 
+double druse_mmff_strain_energy_molblock(const char *molBlock, const float *heavyPositions, int32_t numHeavy) {
+    if (!molBlock || !molBlock[0] || !heavyPositions || numHeavy <= 0) return NAN;
+    try {
+        std::unique_ptr<RWMol> mol(MolBlockToMol(std::string(molBlock), true, false, false));
+        if (!mol) return NAN;
+
+        int molHeavyCount = 0;
+        for (const auto *atom : mol->atoms()) {
+            if (atom->getAtomicNum() > 1) molHeavyCount++;
+        }
+        if (molHeavyCount != numHeavy) return NAN;
+
+        bool hasImplicitH = false;
+        for (const auto *atom : mol->atoms()) {
+            if (atom->getTotalNumHs(false) > 0) {
+                hasImplicitH = true;
+                break;
+            }
+        }
+        if (hasImplicitH) {
+            MolOps::addHs(*mol, false, true);
+        }
+        if (mol->getNumConformers() == 0) {
+            if (embed_molecule(*mol) < 0) return NAN;
+        }
+
+        auto &conf = mol->getConformer();
+        int heavyIdx = 0;
+        for (unsigned i = 0; i < mol->getNumAtoms() && heavyIdx < numHeavy; i++) {
+            if (mol->getAtomWithIdx(i)->getAtomicNum() > 1) {
+                conf.setAtomPos(i, RDGeom::Point3D(
+                    heavyPositions[heavyIdx * 3],
+                    heavyPositions[heavyIdx * 3 + 1],
+                    heavyPositions[heavyIdx * 3 + 2]
+                ));
+                heavyIdx++;
+            }
+        }
+
+        MMFF::MMFFMolProperties mmffProps(*mol, "MMFF94");
+        if (!mmffProps.isValid()) {
+            MMFF::MMFFMolProperties mmffPropsS(*mol, "MMFF94s");
+            if (!mmffPropsS.isValid()) return NAN;
+            std::unique_ptr<ForceFields::ForceField> ff(MMFF::constructForceField(*mol, &mmffPropsS));
+            if (!ff) return NAN;
+            for (unsigned i = 0; i < mol->getNumAtoms(); i++) {
+                if (mol->getAtomWithIdx(i)->getAtomicNum() > 1) ff->fixedPoints().push_back(i);
+            }
+            ff->minimize(200);
+            return ff->calcEnergy();
+        }
+
+        std::unique_ptr<ForceFields::ForceField> ff(MMFF::constructForceField(*mol, &mmffProps));
+        if (!ff) return NAN;
+
+        for (unsigned i = 0; i < mol->getNumAtoms(); i++) {
+            if (mol->getAtomWithIdx(i)->getAtomicNum() > 1) {
+                ff->fixedPoints().push_back(i);
+            }
+        }
+        ff->minimize(200);
+        return ff->calcEnergy();
+    } catch (...) {
+        return NAN;
+    }
+}
+
+double druse_mmff_local_min_energy_molblock(const char *molBlock, int32_t allPairs) {
+    if (!molBlock || !molBlock[0]) return NAN;
+    try {
+        std::unique_ptr<RWMol> mol(MolBlockToMol(std::string(molBlock), true, false, false));
+        if (!mol || mol->getNumConformers() == 0) return NAN;
+
+        bool hasImplicitH = false;
+        for (const auto *atom : mol->atoms()) {
+            if (atom->getTotalNumHs(false) > 0) {
+                hasImplicitH = true;
+                break;
+            }
+        }
+        if (hasImplicitH) {
+            MolOps::addHs(*mol, false, true);
+        }
+
+        const double threshold = allPairs ? kRingMMFFThreshold : kDefaultMMFFThreshold;
+        auto res = MMFF::MMFFOptimizeMolecule(*mol, 200, "MMFF94", threshold);
+        if (res.first < 0) {
+            res = MMFF::MMFFOptimizeMolecule(*mol, 200, "MMFF94s", threshold);
+        }
+        if (res.first < 0 || !std::isfinite(res.second)) return NAN;
+        return res.second;
+    } catch (...) {
+        return NAN;
+    }
+}
+
 double druse_mmff_reference_energy(const char *smiles) {
     if (!smiles || !smiles[0]) return NAN;
     try {
@@ -633,40 +861,5 @@ double druse_mmff_reference_energy(const char *smiles) {
         return ff->calcEnergy();
     } catch (...) {
         return NAN;
-    }
-}
-
-DruseMoleculeResult* druse_parse_mmcif(const char *content) {
-    return druse_parse_structure(content);
-}
-
-void druse_compute_esp(
-    const float *atomPositions, const float *charges, int32_t nAtoms,
-    const float *surfacePoints, int32_t nSurface,
-    float *outESP
-) {
-    if (!atomPositions || !charges || !surfacePoints || !outESP) return;
-    if (nAtoms <= 0 || nSurface <= 0) return;
-
-    const float KE = 332.06f;
-
-    for (int32_t s = 0; s < nSurface; s++) {
-        float sx = surfacePoints[s * 3 + 0];
-        float sy = surfacePoints[s * 3 + 1];
-        float sz = surfacePoints[s * 3 + 2];
-        float esp = 0.0f;
-
-        for (int32_t a = 0; a < nAtoms; a++) {
-            float dx = sx - atomPositions[a * 3 + 0];
-            float dy = sy - atomPositions[a * 3 + 1];
-            float dz = sz - atomPositions[a * 3 + 2];
-            float r2 = dx*dx + dy*dy + dz*dz;
-            float r = std::sqrt(r2);
-            if (r < 0.1f) r = 0.1f;
-
-            esp += KE * charges[a] / (4.0f * r * r);
-        }
-
-        outESP[s] = esp;
     }
 }

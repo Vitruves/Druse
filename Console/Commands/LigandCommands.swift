@@ -44,6 +44,7 @@ enum LigandConsole {
                 "ligand descriptors all",
                 "ligand admet all",
                 "ligand affinity imatinib ki=12.5",
+                "ligand scaffold-analogs \"c1ccc(*)cc1\" max=20 add=on",
                 "ligand db export ~/Druse/ligands.csv subset=dockable",
                 "ligand db stats"
             ]
@@ -52,13 +53,14 @@ enum LigandConsole {
 
     /// `<ligand>`: one Ligand Database entry.
     private static let ligandArgument = ConsoleParameter(
-        name: "ligand", type: .string, summary: "Entry name or 1-based # from 'ligand list'")
+        name: "ligand", type: .string, summary: "Entry name or 1-based # from 'ligand list'",
+        completion: .ligand)
 
     /// `<ligands…>`: several entries.
     private static let targetsArgument = ConsoleParameter(
         name: "ligands", type: .string,
         summary: "Names, #numbers, ranges (2-5), or all | unprepared | prepared | failed",
-        isVariadic: true)
+        isVariadic: true, completion: .ligandTargets(commaSeparated: false))
 
     /// The preparation options shared by `ligand prep`, `ligand prep set`, `ligand smiles`,
     /// `ligand load` and `ligand db import`. Defaults shown are the start-up session defaults.
@@ -76,10 +78,10 @@ enum LigandConsole {
                          summary: "Sites with |pKa − pH| below this get both protonation states",
                          defaultValue: "2", range: LigandPrepSettings.pkaThresholdRange),
         ConsoleParameter(name: "max-tautomers", type: .int,
-                         summary: "Maximum tautomers per protomer (mode=enumerate)",
+                         summary: "Maximum tautomers per protomer",
                          defaultValue: "10", range: range(LigandPrepSettings.maxTautomersRange)),
         ConsoleParameter(name: "max-protomers", type: .int,
-                         summary: "Maximum protonation states of the parent (mode=enumerate)",
+                         summary: "Maximum protonation states of the parent",
                          defaultValue: "8", range: range(LigandPrepSettings.maxProtomersRange)),
         ConsoleParameter(name: "energy-window", type: .float,
                          summary: "Discard forms more than this many kcal/mol (MMFF94) above the best one",
@@ -93,6 +95,15 @@ enum LigandConsole {
         ConsoleParameter(name: "temperature", type: .float,
                          summary: "Boltzmann temperature for form populations, in K",
                          defaultValue: "298.15", range: LigandPrepSettings.temperatureRange),
+        ConsoleParameter(name: "stereo", type: .choice(["unassigned", "all", "off"]),
+                         summary: "Enumerate stereoisomers (unassigned chiral/E-Z, all, or off)",
+                         defaultValue: "unassigned"),
+        ConsoleParameter(name: "max-stereo", type: .int,
+                         summary: "Maximum stereoisomers enumerated per molecule",
+                         defaultValue: "16", range: range(LigandPrepSettings.maxStereoisomersRange)),
+        ConsoleParameter(name: "macrocycle-conformers", type: .int,
+                         summary: "Conformer budget when a macrocycle ring (≥10 atoms) is detected",
+                         defaultValue: "50", range: range(LigandPrepSettings.macrocycleConformersRange)),
         ConsoleParameter(name: "hydrogens", type: .bool,
                          summary: "Add hydrogens (mode=basic; the ensemble modes always add them)", defaultValue: "on"),
         ConsoleParameter(name: "minimize", type: .bool,
@@ -141,7 +152,8 @@ enum LigandConsole {
                 try await addSMILES(inv)
             },
             ConsoleForm(path: ["load"], summary: "Add ligands from a .smi, .csv/.tsv, .sdf/.mol, .mol2 or Druse .json file (not prepared unless prep=on)",
-                        arguments: [ConsoleParameter(name: "file", type: .path, summary: "Ligand file")],
+                        arguments: [ConsoleParameter(name: "file", type: .path, summary: "Ligand file",
+                                                     completion: .path(extensions: ["smi", "smiles", "csv", "tsv", "sdf", "mol", "mol2", "json"]))],
                         options: fileOptions + [
                             ConsoleParameter(name: "prep", type: .bool, summary: "Prepare the new entries after loading (sdf/mol2 with prep=off keep their file 3D coordinates)", defaultValue: "off")
                         ] + prepOptions) { inv in
@@ -170,6 +182,23 @@ enum LigandConsole {
                             ConsoleParameter(name: "clear", type: .bool, summary: "Remove all affinity values first")
                         ]) { inv in
                 try affinity(inv)
+            },
+            ConsoleForm(path: ["scaffold-analogs"], summary: "Enumerate analogs from a scaffold SMILES (R-group decoration or whole-molecule transforms)",
+                        arguments: [ConsoleParameter(name: "scaffold", type: .string, summary: "Scaffold SMILES (use * / [*:n] for R-group sites)")],
+                        options: [
+                            ConsoleParameter(name: "mode", type: .choice(["rgroup", "whole"]), summary: "rgroup (decorate * sites) or whole (SMARTS swaps)", defaultValue: "rgroup"),
+                            ConsoleParameter(name: "max", type: .int, summary: "Maximum analogs to emit (default 50)", defaultValue: "50", range: 1...500),
+                            ConsoleParameter(name: "min-sim", type: .float, summary: "Minimum Tanimoto similarity (0 disables; default 0.3)", defaultValue: "0.3", range: 0...1),
+                            ConsoleParameter(name: "allow", type: .string, summary: "Comma-separated FunctionalGroupCatalog IDs to allow (default curated set)",
+                                             completion: .functionalGroups(presets: ["default", "all"])),
+                            ConsoleParameter(name: "deny", type: .string, summary: "Comma-separated FunctionalGroupCatalog IDs to exclude",
+                                             completion: .functionalGroups(presets: ["none"])),
+                            ConsoleParameter(name: "lipinski", type: .bool, summary: "Keep only Lipinski-compliant analogs", defaultValue: "off"),
+                            ConsoleParameter(name: "max-logp", type: .float, summary: "Maximum cLogP (default 7.0)", defaultValue: "7.0", range: -5...20),
+                            ConsoleParameter(name: "add", type: .bool, summary: "Add generated analogs to the Ligand Database", defaultValue: "on"),
+                            ConsoleParameter(name: "prefix", type: .string, summary: "Entry name prefix when add=on (default scaffold)", defaultValue: "scaffold")
+                        ]) { inv in
+                try await scaffoldAnalogs(inv)
             }
         ]
     }
@@ -190,7 +219,8 @@ enum LigandConsole {
             ConsoleForm(path: ["use"], summary: "Make an entry the docking ligand (a source molecule uses its most populated form unless form= is given)",
                         arguments: [ligandArgument],
                         options: [
-                            ConsoleParameter(name: "form", type: .string, summary: "Form # from 'ligand forms', its label (Taut1) or entry name"),
+                            ConsoleParameter(name: "form", type: .string, summary: "Form # from 'ligand forms', its label (Taut1) or entry name",
+                                             completion: .ligandForm),
                             ConsoleParameter(name: "conformer", type: .int, summary: "Conformer # from 'ligand conformers' (default: lowest energy)", range: 1...10_000)
                         ]) { inv in
                 try use(inv)
@@ -266,6 +296,14 @@ enum LigandConsole {
                                              range: LigandPrepSettings.pHRange)
                         ]) { inv in
                 try await pka(inv)
+            },
+            ConsoleForm(path: ["bench3d"], summary: "Benchmark native Metal FastDG + MMFF94 against RDKit CPU ETKDGv3 + MMFF94",
+                        arguments: [ConsoleParameter(name: "smiles", type: .string, summary: "SMILES string to embed and minimize")],
+                        options: [
+                            ConsoleParameter(name: "count", type: .int, summary: "Number of 3D conformers to generate",
+                                             defaultValue: "20", range: 1...256)
+                        ]) { inv in
+                try await bench3D(inv)
             }
         ]
     }
@@ -274,14 +312,16 @@ enum LigandConsole {
     private static func databaseForms() -> [ConsoleForm] {
         [
             ConsoleForm(path: ["db", "import"], summary: "Add and prepare ligands from a file (as 'ligand load' with prep=on)",
-                        arguments: [ConsoleParameter(name: "file", type: .path, summary: "Ligand file (.smi, .csv, .tsv, .sdf, .mol, .mol2, .json)")],
+                        arguments: [ConsoleParameter(name: "file", type: .path, summary: "Ligand file (.smi, .csv, .tsv, .sdf, .mol, .mol2, .json)",
+                                                     completion: .path(extensions: ["smi", "smiles", "csv", "tsv", "sdf", "mol", "mol2", "json"]))],
                         options: fileOptions + [
                             ConsoleParameter(name: "prep", type: .bool, summary: "Prepare the new entries (off: same as 'ligand load')", defaultValue: "on")
                         ] + prepOptions) { inv in
                 try await loadFile(inv, prepareByDefault: true)
             },
             ConsoleForm(path: ["db", "export"], summary: "Write entries as SDF (3D), CSV (all data), SMI or Druse JSON",
-                        arguments: [ConsoleParameter(name: "file", type: .path, summary: "Output file; the format follows the extension")],
+                        arguments: [ConsoleParameter(name: "file", type: .path, summary: "Output file; the format follows the extension",
+                                                     completion: .path(extensions: ["sdf", "csv", "smi", "json"]))],
                         options: [
                             ConsoleParameter(name: "format", type: .choice(["auto", "sdf", "csv", "smi", "json"]),
                                              summary: "Output format (auto: from the extension)", defaultValue: "auto"),
@@ -329,11 +369,20 @@ enum LigandConsole {
         let exact = entries.filter { $0.name == key }
         let matches = exact.isEmpty ? entries.filter { $0.name.lowercased() == key.lowercased() } : exact
         if let match = matches.first(where: { !$0.isEnumerated }) ?? matches.first {
+            guard matches.allSatisfy({ $0.id == match.id || $0.parentID == match.id }) else {
+                throw ConsoleError("Several entries are named '\(key)'. Use an entry number from 'ligand list'.")
+            }
             return match
         }
         var message = "no ligand named '\(key)'"
-        if let hint = ConsoleSuggest.closest(key, in: entries.map(\.name)) {
-            message += " — did you mean '\(hint)'?"
+        let names = entries.map(\.name)
+        if let hint = ConsoleSuggest.closest(key.lowercased(), in: names.map { $0.lowercased() }),
+           let original = names.first(where: { $0.lowercased() == hint }) {
+            message += " — did you mean '\(original)'?"
+        } else {
+            let preview = names.prefix(8).joined(separator: ", ")
+            let suffix = names.count > 8 ? ", … (\(names.count) total — 'ligand list')" : ""
+            message += " — available: \(preview)\(suffix)"
         }
         throw ConsoleError(message)
     }
@@ -349,16 +398,16 @@ enum LigandConsole {
         if entries.contains(where: { $0.name == text }) {
             return [try resolve(text, in: db)]
         }
-        let parentsWithForms = Set(entries.compactMap(\.parentName))
+        let parentsWithForms = Set(entries.compactMap(\.parentID))
         var selected = Set<UUID>()
         for token in text.split(whereSeparator: { $0 == " " || $0 == "," }).map(String.init) {
             switch token.lowercased() {
             case "all":
                 selected.formUnion(entries.filter { !$0.isEnumerated }.map(\.id))
             case "unprepared":
-                selected.formUnion(entries.filter { !$0.isEnumerated && !$0.isPrepared && !parentsWithForms.contains($0.name) }.map(\.id))
+                selected.formUnion(entries.filter { !$0.isEnumerated && !$0.isPrepared && !parentsWithForms.contains($0.id) }.map(\.id))
             case "prepared":
-                selected.formUnion(entries.filter { !$0.isEnumerated && ($0.isPrepared || parentsWithForms.contains($0.name)) }.map(\.id))
+                selected.formUnion(entries.filter { !$0.isEnumerated && ($0.isPrepared || parentsWithForms.contains($0.id)) }.map(\.id))
             case "failed":
                 selected.formUnion(entries.filter { !$0.isPrepared && $0.preparationError != nil }.map(\.id))
             default:
@@ -382,13 +431,13 @@ enum LigandConsole {
     /// The enumerated forms of a source molecule, in database (population) order.
     static func forms(of entry: LigandEntry, in db: LigandDatabase) -> [LigandEntry] {
         guard !entry.isEnumerated else { return [] }
-        return db.entries.filter { $0.parentName == entry.name }
+        return db.entries.filter { $0.parentID == entry.id }
     }
 
     /// The source molecule an enumerated form was generated from.
     static func source(of form: LigandEntry, in db: LigandDatabase) -> LigandEntry? {
-        guard let parent = form.parentName else { return nil }
-        return db.entries.first { $0.name == parent && !$0.isEnumerated }
+        guard let parent = form.parentID else { return nil }
+        return db.entries.first { $0.id == parent && !$0.isEnumerated }
     }
 
     // MARK: Preparation options
@@ -405,7 +454,7 @@ enum LigandConsole {
                 throw ConsoleError("\(option)= does not apply to mode=basic (no pH handling, one conformer) — use mode=dominant or mode=enumerate")
             }
         case .dominant:
-            if let option = given.first(where: { ["max-tautomers", "max-protomers", "min-population"].contains($0) }) {
+            if let option = given.first(where: { $0 == "min-population" }) {
                 throw ConsoleError("\(option)= only applies to mode=enumerate — mode=dominant keeps the single most populated form")
             }
             fallthrough
@@ -427,6 +476,9 @@ enum LigandConsole {
         if let value = inv.int("max-protomers") { settings.maxProtomers = value }
         if let value = inv.double("energy-window") { settings.energyCutoff = value }
         if let value = inv.int("conformers") { settings.conformersPerForm = value }
+        if let value = inv.string("stereo"), let sm = StereoPrepMode(consoleName: value) { settings.stereoMode = sm }
+        if let value = inv.int("max-stereo") { settings.maxStereoisomers = value }
+        if let value = inv.int("macrocycle-conformers") { settings.macrocycleConformers = value }
         if let value = inv.double("min-population") { settings.minPopulationPercent = value }
         if let value = inv.double("temperature") { settings.temperature = value }
         if let value = inv.bool("hydrogens") { settings.addHydrogens = value }
@@ -612,8 +664,11 @@ enum LigandConsole {
         }
         guard !loaded.isEmpty else { throw ConsoleError("no ligands found in \(url.lastPathComponent)") }
 
-        // Enumeration links forms to their source by name, so imported names must be unique.
-        // Saved databases (json) already carry those links and keep their names.
+        // A saved database preserves identity. Appending it twice would duplicate IDs in the table.
+        if format == "json", !Set(db.entries.map(\.id)).isDisjoint(with: loaded.map(\.id)) {
+            throw ConsoleError("This database contains entries already loaded. No entries were appended.")
+        }
+        // Keep names unique for command-line selection on ordinary file imports.
         var renamed: [String] = []
         if format != "json" {
             var taken = Set(db.entries.map(\.name))
@@ -632,7 +687,7 @@ enum LigandConsole {
         }
         db.batchMutate { $0.append(contentsOf: loaded) }
 
-        let with3D = loaded.filter { !$0.atoms.isEmpty }.count
+        let with3D = loaded.filter { $0.hasPreparedStructure }.count
         let withAffinity = loaded.filter { $0.effectivePKi != nil }.count
         let invalid = loaded.filter { $0.descriptors == nil }.count
         var parts = ["\(loaded.count) entries"]
@@ -714,13 +769,6 @@ enum LigandConsole {
             }
             if seen.insert(target.id).inserted { targets.append(target) }
         }
-        if runMode != .enumerate {
-            let withForms = targets.filter { !$0.isEnumerated && !forms(of: $0, in: db).isEmpty }.map(\.name)
-            if !withForms.isEmpty {
-                inv.emit(.warning, "\(withForms.joined(separator: ", ")) also \(withForms.count == 1 ? "has" : "have") enumerated forms, which 'dock batch' docks "
-                         + "instead of the molecule itself — 'ligand clear forms' or re-run with mode=enumerate to keep them consistent")
-            }
-        }
         try await runPreparation(inv, entries: targets, mode: runMode, settings: settings)
     }
 
@@ -733,8 +781,8 @@ enum LigandConsole {
             ["ph", number(s.pH), "target pH"],
             ["pka", s.pkaMethod.consoleName, s.pkaMethod.description],
             ["pka-threshold", number(s.pkaThreshold), "both states for sites with |pKa − pH| below this"],
-            ["max-tautomers", "\(s.maxTautomers)", "per protomer (enumerate)"],
-            ["max-protomers", "\(s.maxProtomers)", "protonation states (enumerate)"],
+            ["max-tautomers", "\(s.maxTautomers)", "per protomer"],
+            ["max-protomers", "\(s.maxProtomers)", "protonation states"],
             ["energy-window", number(s.energyCutoff), "kcal/mol above the best form"],
             ["conformers", "\(s.conformersPerForm)", "per form (enumerate, dominant)"],
             ["min-population", number(s.minPopulationPercent), "% (enumerate)"],
@@ -782,6 +830,9 @@ enum LigandConsole {
         case "conformers": "\(s.conformersPerForm)"
         case "min-population": number(s.minPopulationPercent)
         case "temperature": number(s.temperature)
+        case "stereo": s.stereoMode.consoleName
+        case "max-stereo": "\(s.maxStereoisomers)"
+        case "macrocycle-conformers": "\(s.macrocycleConformers)"
         case "hydrogens": onOff(s.addHydrogens)
         case "minimize": onOff(s.minimize)
         case "charges": onOff(s.computeCharges)
@@ -799,7 +850,7 @@ enum LigandConsole {
         if formCount > 0 { return "\(formCount) form\(formCount == 1 ? "" : "s")" }
         if entry.isPrepared { return "prepared" }
         if entry.preparationError != nil { return "failed" }
-        return entry.atoms.isEmpty ? "raw" : "3D, unprepared"
+        return entry.atoms.isEmpty ? "raw" : "unprepared"
     }
 
     /// `ligand list`: the database (or one subset of it) as a table, with totals.
@@ -812,12 +863,12 @@ enum LigandConsole {
             return
         }
         let filter = inv.string("filter") ?? "all"
-        let formCounts = Dictionary(grouping: entries.compactMap(\.parentName), by: { $0 }).mapValues(\.count)
+        let formCounts = Dictionary(grouping: entries.compactMap(\.parentID), by: { $0 }).mapValues(\.count)
         let dockable = Set(db.dockableEntries.map(\.id))
         let numbered = entries.enumerated().filter { _, entry in
             switch filter {
             case "prepared": entry.isPrepared
-            case "unprepared": !entry.isPrepared && !entry.isEnumerated && formCounts[entry.name] == nil
+            case "unprepared": !entry.isPrepared && !entry.isEnumerated && formCounts[entry.id] == nil
             case "forms": entry.isEnumerated
             case "dockable": dockable.contains(entry.id)
             case "failed": !entry.isPrepared && entry.preparationError != nil
@@ -843,7 +894,7 @@ enum LigandConsole {
             let rows = numbered.map { i, entry -> [String] in
                 let heavy = entry.atoms.isEmpty ? "—" : "\(entry.atoms.filter { $0.element != .H }.count)"
                 return [marker(i, entry, vm), (entry.isEnumerated ? "└ " : "") + entry.name,
-                        status(entry, formCount: formCounts[entry.name, default: 0]),
+                        status(entry, formCount: formCounts[entry.id, default: 0]),
                         entry.conformerCount > 0 ? "\(entry.conformerCount)" : "—", heavy,
                         entry.descriptors.map { String(format: "%.1f", $0.molecularWeight) } ?? "—",
                         entry.descriptors?.logPText ?? "—",
@@ -1037,8 +1088,8 @@ enum LigandConsole {
         } else if let dominant = entryForms.max(by: { ($0.populationWeight ?? 0) < ($1.populationWeight ?? 0) }) {
             chosen = dominant
         }
-        guard !chosen.atoms.isEmpty else {
-            throw ConsoleError("\(chosen.name) has no 3D coordinates — prepare it first ('ligand prep \(chosen.name)')")
+        guard chosen.hasPreparedStructure else {
+            throw ConsoleError("\(chosen.name) needs a prepared 3D structure — prepare it first ('ligand prep \(chosen.name)')")
         }
         var atoms = chosen.atoms
         var bonds = chosen.bonds
@@ -1147,21 +1198,7 @@ enum LigandConsole {
             throw ConsoleError("a ligand named '\(newName)' already exists")
         }
         let oldName = entry.name
-        let isSource = !entry.isEnumerated
-        db.batchMutate { entries in
-            for i in entries.indices {
-                if entries[i].id == entry.id {
-                    entries[i].name = newName
-                } else if isSource, entries[i].parentName == oldName {
-                    entries[i].parentName = newName
-                    if entries[i].name == oldName {
-                        entries[i].name = newName
-                    } else if entries[i].name.hasPrefix(oldName + "_") {
-                        entries[i].name = newName + entries[i].name.dropFirst(oldName.count)
-                    }
-                }
-            }
-        }
+        db.rename(entry, to: newName)
         inv.emit(.success, "Renamed \(oldName) → \(newName)")
     }
 
@@ -1171,8 +1208,8 @@ enum LigandConsole {
         let db = vm.ligandDB
         let targets = try resolveTargets(inv.requiredString("ligands"), in: db)
         var ids = Set(targets.map(\.id))
-        let sourceNames = Set(targets.filter { !$0.isEnumerated }.map(\.name))
-        ids.formUnion(db.entries.filter { $0.parentName.map(sourceNames.contains) == true }.map(\.id))
+        let sourceIDs = Set(targets.filter { !$0.isEnumerated }.map(\.id))
+        ids.formUnion(db.entries.filter { $0.parentID.map(sourceIDs.contains) == true }.map(\.id))
         let removedActive = vm.activeLigandEntryID.map(ids.contains) == true
         db.remove(ids: ids)
         let forms = ids.count - targets.count
@@ -1186,11 +1223,11 @@ enum LigandConsole {
         let db = inv.viewModel.ligandDB
         let what = inv.string("what") ?? "all"
         let before = db.count
-        let parentsWithForms = Set(db.entries.compactMap(\.parentName))
+        let parentsWithForms = Set(db.entries.compactMap(\.parentID))
         switch what {
         case "forms": db.batchMutate { $0.removeAll(where: \.isEnumerated) }
         case "unprepared":
-            db.batchMutate { $0.removeAll { !$0.isPrepared && !$0.isEnumerated && !parentsWithForms.contains($0.name) } }
+            db.batchMutate { $0.removeAll { !$0.isPrepared && !$0.isEnumerated && !parentsWithForms.contains($0.id) } }
         case "failed": db.batchMutate { $0.removeAll { !$0.isPrepared && $0.preparationError != nil } }
         default: db.removeAll()
         }
@@ -1281,7 +1318,6 @@ enum LigandConsole {
         let targets = try analysisTargets(inv.requiredString("ligands"), in: vm.ligandDB).filter { !$0.smiles.isEmpty }
         guard !targets.isEmpty else { throw ConsoleError("the selected entries have no SMILES") }
         let predictor = vm.admetPredictor
-        if !predictor.isAvailable { predictor.loadModels() }
         if !predictor.isAvailable {
             inv.emit(.warning, "ADMET ML models are not in this build — showing RDKit rule-based values only (logP, Ro5, Veber, drug-likeness)")
         }
@@ -1301,20 +1337,11 @@ enum LigandConsole {
             + "\nhERG/CYP/BBB/MetStab: predicted probabilities (hERG, CYP: inhibition; MetStab: stable); DL: 0–1 rule-based drug-likeness")
     }
 
-    /// One ionizable site as seen by the GNN, the SMARTS rules, or both.
-    private struct SiteRow {
-        var isAcid: Bool
-        var group: String?
-        var gnnPKa: Double?
-        var gnnProbability: Float?
-        var rulesPKa: Double?
-    }
-
-    /// `ligand pka`: per-site pKa from the GNN and/or SMARTS rules, with the Henderson–Hasselbalch ionized fraction at pH.
+    /// `ligand pka`: thermodynamic MicrostateGPS pKa transitions & Boltzmann populations at pH,
+    /// optionally paired with SMARTS rules.
     private static func pka(_ inv: ConsoleInvocation) async throws {
         let db = inv.viewModel.ligandDB
         let entry = try resolve(inv.requiredString("ligand"), in: db)
-        // pKa is a property of the input molecule: forms use their source's SMILES.
         let smiles = entry.isEnumerated ? (source(of: entry, in: db)?.smiles ?? entry.smiles) : entry.smiles
         guard !smiles.isEmpty else { throw ConsoleError("\(entry.name) has no SMILES") }
         let settings = db.preparation.settings
@@ -1325,50 +1352,73 @@ enum LigandConsole {
             method = "rules"
         }
         let useGNN = method != "rules", useRules = method != "gnn"
-        let (gnn, rules, depiction) = await Task.detached(priority: .userInitiated) {
-            (useGNN ? PKaGNNPredictor.predict(smiles: smiles) : [],
+        let (micro, rules, depiction) = await Task.detached(priority: .userInitiated) {
+            (useGNN ? PKaGNNPredictor.predictMicrostates(smiles: smiles, pH: pH) : nil,
              useRules ? RDKitBridge.detectIonizableSites(smiles: smiles) : [],
              RDKitBridge.compute2DCoords(smiles: smiles))
         }.value
-        var sites: [Int: SiteRow] = [:]
-        for site in rules {
-            sites[site.atomIdx] = SiteRow(isAcid: site.isAcid, group: site.groupName, rulesPKa: site.defaultPKa)
+
+        var sections: [String] = []
+        if let micro {
+            let waterTr = micro.transitions.filter(\.inWaterWindow)
+            var block = "MicrostateGPS pKa of \(entry.name) (\(micro.parentSMILES), \(micro.microstates.count) microstates, \(micro.numTautomers) tautomers):\n"
+            block += String(format: "  At pH %.2f: dominant %@ (Q=%+d, pop=%.1f%%, E[Q]=%+.2f)\n",
+                            pH, micro.dominantSMILES, micro.dominantCharge, micro.dominantPopulation * 100, micro.expectedCharge)
+            if waterTr.isEmpty {
+                block += "  Macroscopic pKa: none in aqueous window [0, 14]\n"
+            } else {
+                let trRows = waterTr.map { tr -> [String] in
+                    let siteStr: String
+                    if let a = tr.siteAtomIdx {
+                        let sym = depiction.flatMap { a < $0.atomicNums.count ? Element(rawValue: $0.atomicNums[a])?.symbol : nil } ?? "?"
+                        siteStr = "\(sym)\(a)"
+                    } else {
+                        siteStr = "—"
+                    }
+                    let unc = tr.std > 0 ? String(format: "± %.2f", tr.std) : "—"
+                    return [tr.label, String(format: "%+d → %+d", tr.fromCharge, tr.toCharge),
+                            siteStr, String(format: "%.2f", tr.pKa), unc]
+                }
+                block += ConsoleTable.render(["Transition", "Charge", "Site", "pKa", "Unc."], trRows, rightAligned: [3, 4]) + "\n"
+            }
+            let popRows = micro.microstates.prefix(6).filter { $0.population >= 0.005 || $0.smiles == micro.dominantSMILES }.map { ms -> [String] in
+                [String(format: "%.1f%%", ms.population * 100),
+                 String(format: "%+d", ms.formalCharge),
+                 String(format: "%.2f", ms.deltaGKcal),
+                 "\(ms.multiplicity)",
+                 ms.smiles]
+            }
+            block += "  Populated microstates at pH \(number(pH)):\n"
+            block += ConsoleTable.render(["Pop", "Q", "ΔG (kcal/mol)", "m", "SMILES"], popRows, rightAligned: [0, 1, 2, 3])
+            sections.append(block)
         }
-        for prediction in gnn {
-            var row = sites[prediction.atomIdx] ?? SiteRow(isAcid: prediction.isAcid)
-            row.isAcid = prediction.isAcid
-            row.gnnPKa = prediction.pKa
-            row.gnnProbability = prediction.ionizableProbability
-            sites[prediction.atomIdx] = row
+
+        if useRules {
+            if rules.isEmpty {
+                if !useGNN {
+                    inv.emit(.output, "\(entry.name): no ionizable sites found (rules) — neutral at every pH")
+                    return
+                }
+            } else {
+                let rows = rules.sorted(by: { $0.atomIdx < $1.atomIdx }).map { site -> [String] in
+                    let symbol = depiction.flatMap { site.atomIdx < $0.atomicNums.count ? Element(rawValue: $0.atomicNums[site.atomIdx])?.symbol : nil } ?? "?"
+                    let ionized = site.isAcid ? 1 / (1 + pow(10, site.defaultPKa - pH)) : 1 / (1 + pow(10, pH - site.defaultPKa))
+                    let state = ionized >= 0.5 ? (site.isAcid ? "deprotonated (−)" : "protonated (+)") : "neutral"
+                    return ["\(symbol)\(site.atomIdx)", site.groupName, site.isAcid ? "acid" : "base",
+                            String(format: "%.1f", site.defaultPKa), String(format: "%.1f%%", ionized * 100), state]
+                }
+                sections.append("SMARTS rules reference:\n" + ConsoleTable.render(
+                    ["Atom", "Group", "Type", "pKa rules", "Ionized", "State at pH \(number(pH))"],
+                    rows, rightAligned: [3, 4]
+                ))
+            }
         }
-        guard !sites.isEmpty else {
+
+        guard !sections.isEmpty else {
             inv.emit(.output, "\(entry.name): no ionizable sites found (\(method)) — neutral at every pH")
             return
         }
-        let rows = sites.keys.sorted().compactMap { atom -> [String]? in
-            guard let site = sites[atom] else { return nil }
-            let symbol = depiction.flatMap { atom < $0.atomicNums.count ? Element(rawValue: $0.atomicNums[atom])?.symbol : nil } ?? "?"
-            let pKa = site.gnnPKa ?? site.rulesPKa ?? 0
-            // Henderson–Hasselbalch: fraction in the charged state at this pH.
-            let ionized = site.isAcid ? 1 / (1 + pow(10, pKa - pH)) : 1 / (1 + pow(10, pH - pKa))
-            let state = ionized >= 0.5 ? (site.isAcid ? "deprotonated (−)" : "protonated (+)") : "neutral"
-            let both = abs(pKa - pH) < settings.pkaThreshold ? " ±" : ""
-            var row = ["\(symbol)\(atom)", site.group ?? "—", site.isAcid ? "acid" : "base"]
-            if useGNN { row += [site.gnnPKa.map { String(format: "%.2f", $0) } ?? "—", site.gnnProbability.map { String(format: "%.2f", $0) } ?? "—"] }
-            if useRules { row += [site.rulesPKa.map { String(format: "%.1f", $0) } ?? "—"] }
-            row += [String(format: "%.1f%%", ionized * 100), state + both]
-            return row
-        }
-        var headers = ["Atom", "Group", "Type"]
-        if useGNN { headers += ["pKa GNN", "P(ion)"] }
-        if useRules { headers += ["pKa rules"] }
-        headers += ["Ionized", "State at pH \(number(pH))"]
-        let numeric = Set(3..<(headers.count - 1))
-        inv.emit(.output, "pKa sites of \(entry.name) (\(smiles)):\n"
-                 + ConsoleTable.render(headers, rows, rightAligned: numeric)
-                 + "\nIonized/State use the GNN pKa when present, else the rules value; the preparation pipeline may replace GNN values "
-                 + "with the rules value for well-characterised groups (see the activity log).\n± = within pka-threshold "
-                 + "\(number(settings.pkaThreshold)) of the pH: preparation enumerates both states. Atom numbers are RDKit heavy-atom indices.")
+        inv.emit(.output, sections.joined(separator: "\n\n"))
     }
 
     // MARK: db export / stats
@@ -1514,14 +1564,14 @@ enum LigandConsole {
             inv.emit(.output, "The Ligand Database is empty")
             return
         }
-        let parentsWithForms = Set(entries.compactMap(\.parentName))
+        let parentsWithForms = Set(entries.compactMap(\.parentID))
         let forms = entries.filter(\.isEnumerated)
         let molecules = entries.filter { !$0.isEnumerated }
         let descriptors = entries.compactMap(\.descriptors)
         var rows: [[String]] = [
             ["Entries", "\(entries.count) (\(molecules.count) molecules, \(forms.count) enumerated forms of \(parentsWithForms.count))"],
             ["Prepared", "\(entries.filter(\.isPrepared).count)"],
-            ["Unprepared", "\(molecules.filter { !$0.isPrepared && !parentsWithForms.contains($0.name) }.count)"],
+            ["Unprepared", "\(molecules.filter { !$0.isPrepared && !parentsWithForms.contains($0.id) }.count)"],
             ["Failed", "\(entries.filter { !$0.isPrepared && $0.preparationError != nil }.count)"],
             ["Dockable", "\(db.dockableEntries.count) (what 'dock batch' docks)"],
             ["Conformers", "\(entries.reduce(0) { $0 + $1.conformerCount })"],
@@ -1546,6 +1596,110 @@ enum LigandConsole {
                      : "idle"])
         rows.append(["Saved file", LigandDatabase.defaultURL.path])
         inv.emit(.output, rows.map { $0[0].padding(toLength: 16, withPad: " ", startingAt: 0) + $0[1] }.joined(separator: "\n"))
+    }
+
+    /// `ligand bench3d <smiles> [count=20]`
+    private static func bench3D(_ inv: ConsoleInvocation) async throws {
+        guard let smiles = inv.string("smiles"), !smiles.isEmpty else {
+            throw ConsoleError("missing SMILES string")
+        }
+        let count = inv.int("count") ?? 20
+        let result = await Task.detached(priority: .userInitiated) {
+            RDKitBridge.benchmark3DGen(smiles: smiles, numConformers: count)
+        }.value
+        guard let result else {
+            throw ConsoleError("could not parse SMILES '\(smiles)' for 3D benchmark")
+        }
+        let speedupStr = String(format: "%.2fx", result.speedup)
+        let metalStr = String(format: "%.1f ms", result.metalMs)
+        let rdkitStr = String(format: "%.1f ms", result.rdkitMs)
+        inv.emit(.output, """
+            3D Conformer + MMFF94 Benchmark (\(count) conformers)
+              SMILES      \(smiles)
+              Metal GPU   \(metalStr)  (\(result.metalValid)/\(count) valid)
+              RDKit CPU   \(rdkitStr)  (\(result.rdkitValid)/\(count) valid)
+              Speedup     \(speedupStr)
+            """)
+    }
+
+    // MARK: Scaffold Analogs
+
+    private static func scaffoldAnalogs(_ inv: ConsoleInvocation) async throws {
+        let scaffold = inv.requiredString("scaffold").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !scaffold.isEmpty else { throw ConsoleError("scaffold SMILES cannot be empty") }
+
+        var cfg = ScaffoldGeneratorConfig()
+        cfg.mode = (inv.string("mode") == "whole") ? .wholeMolecule : .rgroupDecoration
+        cfg.maxAnalogs = max(1, inv.int("max") ?? 50)
+        cfg.minSimilarity = Float(inv.double("min-sim") ?? 0.3)
+        cfg.filterLipinski = inv.bool("lipinski") ?? false
+        cfg.maxLogP = Float(inv.double("max-logp") ?? 7.0)
+
+        let validIDs = Set(FunctionalGroupCatalog.all.map(\.id))
+        if let allowStr = inv.string("allow") {
+            let ids = allowStr.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            let unknown = ids.filter { !validIDs.contains($0) }
+            guard unknown.isEmpty else {
+                throw ConsoleError("unknown functional group ID(s): \(unknown.joined(separator: ", "))")
+            }
+            cfg.allowedGroupIDs = Set(ids)
+        }
+        if let denyStr = inv.string("deny") {
+            let ids = denyStr.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            let unknown = ids.filter { !validIDs.contains($0) }
+            guard unknown.isEmpty else {
+                throw ConsoleError("unknown deny group ID(s): \(unknown.joined(separator: ", "))")
+            }
+            cfg.deniedGroupIDs = Set(ids)
+        }
+
+        let capturedConfig = cfg
+        let analogs: [ScaffoldAnalogGenerator.Analog]
+        do {
+            analogs = try await Task.detached(priority: .userInitiated) {
+                try ScaffoldAnalogGenerator.generate(scaffoldSmiles: scaffold, config: capturedConfig)
+            }.value
+        } catch {
+            throw ConsoleError(error.localizedDescription)
+        }
+
+        let addToDB = inv.bool("add") ?? true
+        let prefix = inv.string("prefix")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectivePrefix = (prefix?.isEmpty == false) ? prefix! : "scaffold"
+        if addToDB && !analogs.isEmpty {
+            let db = inv.viewModel.ligandDB
+            let startIdx = db.count
+            db.batchMutate { entries in
+                for (i, a) in analogs.enumerated() {
+                    var entry = LigandEntry(
+                        name: "\(effectivePrefix)_\(startIdx + i + 1)",
+                        smiles: a.smiles,
+                        descriptors: a.descriptors
+                    )
+                    entry.parentName = effectivePrefix
+                    entries.append(entry)
+                }
+            }
+        }
+
+        let rows: [[String]] = analogs.enumerated().map { idx, a in
+            [
+                "\(idx + 1)",
+                a.label,
+                String(format: "%.2f", a.similarity),
+                String(format: "%.1f", a.descriptors.molecularWeight),
+                String(format: "%.2f", a.descriptors.logP),
+                a.descriptors.lipinski ? "ok" : "no",
+                truncated(a.smiles, 52)
+            ]
+        }
+        let table = ConsoleTable.render(
+            ["#", "Edit", "Tc", "MW", "cLogP", "Ro5", "SMILES"],
+            rows,
+            rightAligned: [0, 2, 3, 4]
+        )
+        let suffix = addToDB ? " — added to Ligand Database as \(effectivePrefix)_*" : ""
+        inv.emit(.success, "Generated \(analogs.count) scaffold analog(s)\(suffix):\n" + table)
     }
 
     // MARK: Formatting

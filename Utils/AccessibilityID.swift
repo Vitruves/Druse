@@ -2,41 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
-import SwiftUI
-import AppKit
-
-// MARK: - View extension for plain-style buttons
-
-extension View {
-    /// Apply to `.buttonStyle(.plain)` buttons so XCUITest can find them.
-    /// Combines children, adds button trait, and sets the identifier.
-    func plainButtonAccessibility(_ id: String) -> some View {
-        self
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(.isButton)
-            .accessibilityIdentifier(id)
-    }
-
-    /// Native macOS tooltip via NSView.toolTip — more reliable than .help() in overlays.
-    func nativeTooltip(_ text: String) -> some View {
-        self.overlay(NativeTooltipView(text: text).allowsHitTesting(false))
-    }
-}
-
-/// Invisible NSView overlay that sets `toolTip` on the underlying AppKit view.
-private struct NativeTooltipView: NSViewRepresentable {
-    let text: String
-
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        view.toolTip = text
-        return view
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        nsView.toolTip = text
-    }
-}
 
 /// Centralized accessibility identifiers for XCUITest automation.
 /// Convention: `area_action` in camelCase.
@@ -111,15 +76,12 @@ enum AccessibilityID {
     static let dockGridSelection = "dock_gridSelection"
     static let dockGridPocket = "dock_gridPocket"
     static let dockPocketViewToggle = "dock_pocketViewToggle"
-    static let dockSlabTight = "dock_slabTight"
-    static let dockSlabMedium = "dock_slabMedium"
-    static let dockSlabWide = "dock_slabWide"
+    static let dockSlabPreset = "dock_slabPreset"
     static let dockStartButton = "dock_startButton"
     static let dockCancelButton = "dock_cancelButton"
 
     // MARK: - PreDock Sheet
     static let preDockScoringPicker = "preDock_scoringPicker"
-    static let preDockUnitPicker = "preDock_unitPicker"
     static let preDockMLToggle = "preDock_mlToggle"
     static let preDockCancel = "preDock_cancel"
     static let preDockStart = "preDock_start"
@@ -143,6 +105,10 @@ enum AccessibilityID {
     static let leadGenerate = "lead_generate"
     static let leadClear = "lead_clear"
     static let leadDockAll = "lead_dockAll"
+    static let leadDockPending = "lead_dockPending"
+    static let leadDockSelected = "lead_dockSelected"
+    static let leadDiagram = "lead_interactionDiagram"
+    static let leadDiagramPose = "lead_diagramPose"
     static let leadStop = "lead_stop"
     static let leadComparison = "lead_comparison"
     static let leadScaffoldToggle = "lead_scaffoldToggle"
@@ -160,6 +126,8 @@ enum AccessibilityID {
     static let renderResetCamera = "render_resetCamera"
     static let renderColorScheme = "render_colorScheme"
     static let renderSurfaceColor = "render_surfaceColor"
+    static let renderPauseLive3D = "render_pauseLive3D"
+    static let renderResumeNormalMode = "render_resumeNormalMode"
 
     // MARK: - Status Strip
     static let statusToggleConsole = "status_toggleConsole"

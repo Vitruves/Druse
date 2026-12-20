@@ -84,31 +84,22 @@ IC_I kICHydrophobicMaxPerAtom = 2;
 // ---- Salt bridge: charged group ... charged group -----------------------
 // Bissantz 2010 Table 2 (CSD median N...O 2.79 A); Donald 2011 for per-group
 // (not per-atom) pairing; Bissantz 2010 for burial weighting of exposed pairs.
+// Formal-charge-only (no Gasteiger partial-charge fallback).
 IC_F kICSaltBridgeDistOpt   = 2.80f;
-IC_F kICSaltBridgeDistMax   = 4.00f;
+IC_F kICSaltBridgeDistMax   = 5.00f;
 IC_F kICSaltBridgeRampInner = 0.30f;
-IC_F kICSaltBridgeRampOuter = 1.20f;
-// Partial-charge fallback when no formal charge is assigned (neutral SMILES):
-// |q| above this counts as ionic, at reduced confidence.
-IC_F kICSaltBridgeChargeThreshold = 0.35f;
-IC_F kICSaltBridgePartialScale    = 0.50f;
+IC_F kICSaltBridgeRampOuter = 2.20f;
 
 // ---- pi-pi stacking: aromatic ring ... aromatic ring -------------------
-// Bissantz 2010 Table 2 / McGaughey 1998: parallel-displaced 3.4-3.6 A,
-// T-shaped 4.5-5.5 A. Lateral offset cap from PLIP (Salentin 2015).
+// Bissantz 2010 Table 2 / McGaughey 1998: parallel-displaced stacking.
+// Lateral offset cap from PLIP (Salentin 2015). Edge/T-shaped branch removed per calibration.
 IC_F kICPiStackDistMin      = 3.20f;
-IC_F kICPiStackFaceDistOpt  = 3.50f;
-IC_F kICPiStackFaceDistMax  = 4.50f;
-IC_F kICPiStackEdgeDistOpt  = 4.80f;
-IC_F kICPiStackEdgeDistMax  = 5.80f;
+IC_F kICPiStackFaceDistOpt  = 3.90f;
+IC_F kICPiStackFaceDistMax  = 4.90f;
 IC_F kICPiStackFaceCosMin   = 0.80f;   // interplanar angle <= 37 deg
-IC_F kICPiStackEdgeCosMax   = 0.40f;   // interplanar angle >= 66 deg
 IC_F kICPiStackOffsetMax    = 2.00f;   // lateral centroid offset, face-to-face only
 IC_F kICPiStackFaceRampInner = 0.30f;
 IC_F kICPiStackFaceRampOuter = 1.00f;
-IC_F kICPiStackEdgeRampInner = 0.40f;
-IC_F kICPiStackEdgeRampOuter = 1.00f;
-IC_F kICPiStackEdgeScale     = 0.60f;  // T-shaped is weaker than face-to-face
 
 // ---- pi-cation: aromatic ring ... cation --------------------------------
 // Gallivan 1999 / Bissantz 2010: cation 3.4-4.0 A above the ring plane,
@@ -125,13 +116,13 @@ IC_F kICPiCationRampOuter   = 1.20f;
 // angle 165 +/- 30 deg gives the 140 deg sigma-hole gate. Organic fluorine
 // has no usable sigma-hole (Auffinger 2004) and is excluded on both paths.
 IC_F kICHalogenDistMin      = 2.50f;
-IC_F kICHalogenDistMax      = 4.00f;
+IC_F kICHalogenDistMax      = 3.60f;
 IC_F kICHalogenDistOptCl    = 3.27f;
 IC_F kICHalogenDistOptBr    = 3.24f;
 IC_F kICHalogenDistOptI     = 3.17f;
 IC_F kICHalogenCosMax       = -0.766f; // C-X...A >= 140 deg
-IC_F kICHalogenRampInner    = 0.30f;
-IC_F kICHalogenRampOuter    = 0.80f;
+IC_F kICHalogenRampInner    = 0.15f;
+IC_F kICHalogenRampOuter    = 0.35f;
 
 // ---- Chalcogen bond: C-S ... O/N ---------------------------------------
 // Beno 2015 (S...O 3.0-3.6 A), Pascoe 2017 (sigma-hole usable from 140 deg).
@@ -143,21 +134,24 @@ IC_F kICChalcogenRampInner  = 0.30f;
 IC_F kICChalcogenRampOuter  = 0.80f;
 
 // ---- Metal coordination: metal ... N/O/S -------------------------------
-// Zheng 2008 / CSD: Zn-O 2.05, Zn-N 2.1, Mg-O 2.07, Ca-O 2.4 A. PLIP uses a
-// 3.0 A cap. DistMax is the detection shell; ScoreCutoff is the outer radius
-// of the scoring funnel, which stays wider so the GA has a gradient to follow.
+// Zheng 2008 / CSD per-metal optima: Zn/Fe 2.08, Mg 2.13, Mn 2.20, Ca 2.46 A.
+// Tightened RampOuter (0.70 A) eliminates false long-range attraction.
 IC_F kICMetalDistMin        = 1.70f;
-IC_F kICMetalDistOpt        = 2.40f;
+IC_F kICMetalDistOptZnFe    = 2.08f;
+IC_F kICMetalDistOptMg      = 2.13f;
+IC_F kICMetalDistOptMn      = 2.20f;
+IC_F kICMetalDistOptCa      = 2.46f;
+IC_F kICMetalDistOpt        = 2.20f;
 IC_F kICMetalDistMax        = 2.80f;
-IC_F kICMetalScoreCutoff    = 4.50f;
-IC_F kICMetalRampInner      = 0.40f;
-IC_F kICMetalRampOuter      = 1.60f;
+IC_F kICMetalScoreCutoff    = 3.40f;
+IC_F kICMetalRampInner      = 0.25f;
+IC_F kICMetalRampOuter      = 0.70f;
 
 // ---- CH-pi: aliphatic C-H ... aromatic ring ----------------------------
-// Nishio 2011 / Brandl 2001 PDB survey: C...ring-centroid 3.4-4.5 A with the
+// Nishio 2011 / Brandl 2001 PDB survey: C...ring-centroid 3.2-4.5 A with the
 // C within ~45 deg of the ring normal. Scored without explicit hydrogens, so
 // the heavy-atom carbon stands in for the C-H vector.
-IC_F kICCHPiDistMin         = 3.40f;
+IC_F kICCHPiDistMin         = 3.20f;
 IC_F kICCHPiDistOpt         = 3.80f;
 IC_F kICCHPiDistMax         = 4.50f;
 IC_F kICCHPiCosMin          = 0.70f;   // within 45 deg of the ring normal
@@ -166,12 +160,11 @@ IC_F kICCHPiRampInner       = 0.20f;
 IC_F kICCHPiRampOuter       = 0.70f;
 
 // ---- Amide-pi: backbone/sidechain amide plane ... aromatic ring --------
-// Harder 2013 / Bissantz 2010: amide-aryl interplanar separation 3.2-3.7 A,
-// parallel stacking (interplanar angle <= 30-37 deg). The looser "tilted"
-// regime is not supported by the surveys and is not scored.
+// Harder 2013 / Bissantz 2010: amide-aryl interplanar separation, parallel
+// stacking (interplanar angle <= 37 deg).
 IC_F kICAmidePiDistMin      = 3.20f;
-IC_F kICAmidePiDistOpt      = 3.60f;
-IC_F kICAmidePiDistMax      = 4.50f;
+IC_F kICAmidePiDistOpt      = 3.95f;
+IC_F kICAmidePiDistMax      = 4.85f;
 IC_F kICAmidePiCosMin       = 0.80f;   // interplanar angle <= 37 deg
 IC_F kICAmidePiOffsetMax    = 2.00f;
 IC_F kICAmidePiRampInner    = 0.30f;

@@ -62,10 +62,43 @@ enum RDKitBridge {
         let mol = convertResult(result.pointee)
         let canonSMILES = fixedCString(result.pointee.smiles)
 
-        // Compute descriptors separately for full property set
-        let desc = computeDescriptors(smiles: canonSMILES.isEmpty ? smiles : canonSMILES)
+        // Use descriptors already computed on the RDKit molecule during mol_to_result
+        let desc = convertDescriptors(result.pointee)
+            ?? computeDescriptors(smiles: canonSMILES.isEmpty ? smiles : canonSMILES)
 
         return (mol, desc, canonSMILES.isEmpty ? nil : canonSMILES, nil)
+    }
+
+    /// Benchmark native Metal 3D conformer generation + MMFF94 minimization against
+    /// RDKit CPU ETKDGv3 + CPU MMFF94.
+    struct Benchmark3DResult: Sendable {
+        let metalMs: Double
+        let rdkitMs: Double
+        let metalValid: Int
+        let rdkitValid: Int
+        var speedup: Double { metalMs > 0.001 ? rdkitMs / metalMs : 0 }
+    }
+
+    static func benchmark3DGen(smiles: String, numConformers: Int = 20) -> Benchmark3DResult? {
+        var metalMs: Double = 0
+        var rdkitMs: Double = 0
+        var metalValid: Int32 = 0
+        var rdkitValid: Int32 = 0
+        let ok = druse_benchmark_3d_gen(
+            smiles,
+            Int32(max(1, numConformers)),
+            &metalMs,
+            &rdkitMs,
+            &metalValid,
+            &rdkitValid
+        )
+        guard ok else { return nil }
+        return Benchmark3DResult(
+            metalMs: metalMs,
+            rdkitMs: rdkitMs,
+            metalValid: Int(metalValid),
+            rdkitValid: Int(rdkitValid)
+        )
     }
 
     /// Compute molecular descriptors from SMILES.
@@ -77,6 +110,10 @@ enum RDKitBridge {
         let trimmed = smiles.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let desc = druse_compute_descriptors(trimmed)
+        return convertDescriptors(desc)
+    }
+
+    private static func convertDescriptors(_ desc: DruseDescriptors) -> LigandDescriptors? {
         guard desc.heavyAtomCount > 0, desc.molecularWeight > 0 else { return nil }
         return LigandDescriptors(
             molecularWeight: desc.molecularWeight,
@@ -93,6 +130,11 @@ enum RDKitBridge {
             lipinski: desc.lipinski,
             veber: desc.veber
         )
+    }
+
+    private static func convertDescriptors(_ r: DruseMoleculeResult) -> LigandDescriptors? {
+        guard r.hasDescriptors else { return nil }
+        return convertDescriptors(r.descriptors)
     }
 
     /// Neutral-parent MW per SMILES, so views can call `parentMolecularWeight(of:)` per render.
@@ -295,6 +337,13 @@ enum RDKitBridge {
         return smiles.isEmpty ? nil : smiles
     }
 
+    static func heavyAtomInfo(molBlock: String, heavyCount: Int) -> [DruseHeavyAtomInfo]? {
+        guard heavyCount > 0, let capacity = Int32(exactly: heavyCount) else { return nil }
+        var info = [DruseHeavyAtomInfo](repeating: DruseHeavyAtomInfo(), count: heavyCount)
+        guard druse_heavy_atom_info(molBlock, &info, capacity) == capacity else { return nil }
+        return info
+    }
+
     /// Compute upstream Vina XS atom types for a ligand represented as an MDL mol block.
     static func computeVinaTypesMolBlock(_ molBlock: String, atomCount: Int) -> [Int32]? {
         guard atomCount > 0 else { return [] }
@@ -421,6 +470,7 @@ enum RDKitBridge {
         let label: String              // e.g. "Taut2_ProtAmineH_Conf3"
         let formIndex: Int             // which chemical form this conformer belongs to
         let conformerIndex: Int        // conformer rank within its form
+        let descriptors: LigandDescriptors?
 
         var kindLabel: String {
             switch kind {
@@ -502,7 +552,8 @@ enum RDKitBridge {
                 kind: Int(m.kind),
                 label: fixedCString(m.label),
                 formIndex: Int(m.formIndex),
-                conformerIndex: Int(m.conformerIndex)
+                conformerIndex: Int(m.conformerIndex),
+                descriptors: convertDescriptors(molPtr.pointee)
             ))
         }
 
@@ -618,68 +669,38 @@ enum RDKitBridge {
         }
     }
 
-    /// A pair of protonated + deprotonated 3D structures for a single ionizable site.
-    struct SiteProtomerPair: Sendable {
-        let protonatedAtoms: [Atom]
-        let protonatedBonds: [Bond]
-        let protonatedCharge: Int
-        let deprotonatedAtoms: [Atom]
-        let deprotonatedBonds: [Bond]
-        let deprotonatedCharge: Int
-    }
-
-    /// Generate protonated and deprotonated 3D structures for a specific ionizable site.
-    /// Both forms are MMFF94-minimized with Gasteiger charges.
-    static func generateSiteProtomers(smiles: String, atomIdx: Int, isAcid: Bool) -> SiteProtomerPair? {
-        guard let result = druse_generate_site_protomers(smiles, Int32(atomIdx), isAcid) else { return nil }
-        defer { druse_free_site_protomer_pair(result) }
-
-        guard result.pointee.success,
-              let prot = result.pointee.protonated, prot.pointee.success,
-              let deprot = result.pointee.deprotonated, deprot.pointee.success else {
-            return nil
-        }
-
-        let protMol = convertResult(prot.pointee)
-        let deprotMol = convertResult(deprot.pointee)
-
-        return SiteProtomerPair(
-            protonatedAtoms: protMol.atoms,
-            protonatedBonds: protMol.bonds,
-            protonatedCharge: Int(result.pointee.protonatedCharge),
-            deprotonatedAtoms: deprotMol.atoms,
-            deprotonatedBonds: deprotMol.bonds,
-            deprotonatedCharge: Int(result.pointee.deprotonatedCharge)
-        )
-    }
-
-    /// Prepare ensemble with GNN-predicted ionizable sites.
+    /// Prepare ensemble with GNN-predicted ionizable sites and pre-3D form filtering.
     /// If sites is empty, falls back to SMARTS detection + lookup table.
+    /// Passing `conformersPerForm <= 0` skips 3D conformer generation and returns
+    /// explicit-H topology for direct placement on a crystal 3D template.
     static func prepareEnsembleWithSites(
         smiles: String, name: String = "",
         pH: Double = 7.4, pkaThreshold: Double = 2.0,
         maxTautomers: Int = 10, maxProtomers: Int = 8,
         energyCutoff: Double = 15.0, conformersPerForm: Int = 5,
         temperature: Double = 298.15,
-        sites: [PKaGNNPredictor.SitePrediction] = []
+        sites: [PKaGNNPredictor.SitePrediction] = [],
+        minPopulation: Double = 0.0,
+        dominantOnly: Bool = false
     ) -> EnsembleResult {
         let cResult: UnsafeMutablePointer<DruseEnsembleResult>?
         if sites.isEmpty {
-            cResult = druse_prepare_ligand_ensemble(
+            cResult = druse_prepare_ligand_ensemble_filtered(
                 smiles, name, pH, pkaThreshold,
                 Int32(maxTautomers), Int32(maxProtomers),
-                energyCutoff, Int32(conformersPerForm), temperature
+                energyCutoff, Int32(conformersPerForm), temperature,
+                nil, 0, minPopulation, dominantOnly
             )
         } else {
             var cSites = sites.map { s in
                 DruseIonSiteDef(atomIdx: Int32(s.atomIdx), pKa: s.pKa, isAcid: s.isAcid)
             }
             cResult = cSites.withUnsafeMutableBufferPointer { buf in
-                druse_prepare_ligand_ensemble_ex(
+                druse_prepare_ligand_ensemble_filtered(
                     smiles, name, pH, pkaThreshold,
                     Int32(maxTautomers), Int32(maxProtomers),
                     energyCutoff, Int32(conformersPerForm), temperature,
-                    buf.baseAddress, Int32(sites.count)
+                    buf.baseAddress, Int32(sites.count), minPopulation, dominantOnly
                 )
             }
         }
@@ -709,10 +730,82 @@ enum RDKitBridge {
                 kind: Int(m.kind),
                 label: fixedCString(m.label),
                 formIndex: Int(m.formIndex),
-                conformerIndex: Int(m.conformerIndex)
+                conformerIndex: Int(m.conformerIndex),
+                descriptors: convertDescriptors(molPtr.pointee)
             ))
         }
 
+        return EnsembleResult(
+            members: members,
+            numForms: Int(cResult.pointee.numForms),
+            conformersPerForm: Int(cResult.pointee.numConformersPerForm),
+            success: true, errorMessage: ""
+        )
+    }
+
+    /// Prepare 3D conformers (or explicit-H topology when `conformersPerForm <= 0`) directly
+    /// from Metal MicrostateGPS-scored microstate forms without any SMARTS pKa override.
+    static func prepareMicrostateEnsemble(
+        name: String = "",
+        forms: [(smiles: String, label: String, population: Double, kind: Int)],
+        energyCutoff: Double = 15.0,
+        conformersPerForm: Int = 5,
+        temperature: Double = 298.15
+    ) -> EnsembleResult {
+        guard !forms.isEmpty else {
+            return EnsembleResult(members: [], numForms: 0, conformersPerForm: conformersPerForm,
+                                  success: false, errorMessage: "No microstate forms provided")
+        }
+        let cSmiles = forms.map { strdup($0.smiles) }
+        let cLabels = forms.map { strdup($0.label) }
+        defer {
+            for p in cSmiles { free(p) }
+            for p in cLabels { free(p) }
+        }
+        var cForms: [DruseMicrostateFormInput] = forms.enumerated().map { idx, f in
+            DruseMicrostateFormInput(
+                smiles: UnsafePointer(cSmiles[idx]),
+                label: UnsafePointer(cLabels[idx]),
+                population: f.population,
+                kind: Int32(f.kind)
+            )
+        }
+        let cResult: UnsafeMutablePointer<DruseEnsembleResult>? = cForms.withUnsafeMutableBufferPointer { buf in
+            druse_prepare_microstate_ensemble(
+                name, buf.baseAddress, Int32(buf.count),
+                energyCutoff, Int32(conformersPerForm), temperature
+            )
+        }
+        guard let cResult else {
+            return EnsembleResult(members: [], numForms: 0, conformersPerForm: conformersPerForm,
+                                  success: false, errorMessage: "Microstate ensemble returned nil")
+        }
+        defer { druse_free_ensemble_result(cResult) }
+
+        guard cResult.pointee.success else {
+            let msg = fixedCString(cResult.pointee.errorMessage)
+            return EnsembleResult(members: [], numForms: 0, conformersPerForm: conformersPerForm,
+                                  success: false, errorMessage: msg)
+        }
+
+        var members: [EnsembleMember] = []
+        let count = Int(cResult.pointee.count)
+        for i in 0..<count {
+            let m = cResult.pointee.members[i]
+            guard let molPtr = m.molecule, molPtr.pointee.success else { continue }
+            let mol = convertResult(molPtr.pointee)
+            members.append(EnsembleMember(
+                id: i, molecule: mol,
+                smiles: fixedCString(m.smiles),
+                mmffEnergy: m.mmffEnergy,
+                boltzmannWeight: m.boltzmannWeight,
+                kind: Int(m.kind),
+                label: fixedCString(m.label),
+                formIndex: Int(m.formIndex),
+                conformerIndex: Int(m.conformerIndex),
+                descriptors: convertDescriptors(molPtr.pointee)
+            ))
+        }
         return EnsembleResult(
             members: members,
             numForms: Int(cResult.pointee.numForms),
@@ -737,13 +830,14 @@ enum RDKitBridge {
     /// `molBlock`, same atom order, best first), optionally augmented with mirror-image folds.
     /// Nil when RDKit cannot read the mol block.
     static func ringConformationVariants(
-        molBlock: String, conformers: [[SIMD3<Float>]], maxVariants: Int, addMirror: Bool
-    ) -> [(source: Int, mirrored: Bool, positions: [SIMD3<Float>])]? {
+        molBlock: String, conformers: [[SIMD3<Float>]], maxVariants: Int, addMirror: Bool, useMetal: Bool
+    ) -> [(source: Int, mirrored: Bool, positions: [SIMD3<Float>], localEnergy: Double?)]? {
         guard let atomCount = conformers.first?.count, atomCount > 0,
               conformers.allSatisfy({ $0.count == atomCount }) else { return nil }
         let flat = conformers.flatMap { $0.flatMap { [$0.x, $0.y, $0.z] } }
         guard let set = druse_ring_conformation_variants(
-            molBlock, flat, Int32(conformers.count), Int32(atomCount), Int32(maxVariants), addMirror ? 1 : 0
+            molBlock, flat, Int32(conformers.count), Int32(atomCount), Int32(maxVariants),
+            addMirror ? 1 : 0, useMetal ? 1 : 0
         ) else { return nil }
         defer { druse_free_ring_variant_set(set) }
 
@@ -754,7 +848,9 @@ enum RDKitBridge {
                              set.pointee.positions[base + 3 * a + 1],
                              set.pointee.positions[base + 3 * a + 2])
             }
-            return (Int(set.pointee.sourceIndex[v]), set.pointee.mirrored[v] != 0, positions)
+            let energy = set.pointee.localEnergies[v]
+            return (Int(set.pointee.sourceIndex[v]), set.pointee.mirrored[v] != 0, positions,
+                    energy.isFinite ? energy : nil)
         }
     }
 
@@ -803,16 +899,41 @@ enum RDKitBridge {
         return e.isNaN ? nil : e
     }
 
+    /// Compute MMFF94 energy of a docked pose using a MolBlock to preserve exact input atom order.
+    static func mmffStrainEnergy(molBlock: String, heavyPositions: [SIMD3<Float>]) -> Double? {
+        var interleaved = [Float](repeating: 0, count: heavyPositions.count * 3)
+        for (i, pos) in heavyPositions.enumerated() {
+            interleaved[i * 3]     = pos.x
+            interleaved[i * 3 + 1] = pos.y
+            interleaved[i * 3 + 2] = pos.z
+        }
+        let e = druse_mmff_strain_energy_molblock(molBlock, interleaved, Int32(heavyPositions.count))
+        return e.isNaN ? nil : e
+    }
+
+    /// Compute local-minimum MMFF94 energy of a MolBlock conformation (stays in its ring basin
+    /// while removing bond-length artifacts from other force fields like UFF).
+    static func mmffLocalMinEnergy(molBlock: String, allPairs: Bool) -> Double? {
+        let e = druse_mmff_local_min_energy_molblock(molBlock, allPairs ? 1 : 0)
+        return e.isFinite ? e : nil
+    }
+
     // MARK: - SVG 2D Depiction
 
     /// Generate a publication-quality SVG depiction of a molecule from SMILES.
-    /// Uses RDKit MolDraw2DSVG with proper wedge/dash stereo bonds, aromatic notation,
-    /// and element coloring. Returns nil on failure.
+    /// Uses cchem's lock-free pure-C11/NEON 2D depictor in parallel, falling back
+    /// to RDKit MolDraw2DSVG on the dedicated 8 MB depiction worker for exotic inputs.
     static func moleculeToSVG(smiles: String, width: Int = 400, height: Int = 300) async -> String? {
         let trimmed = smiles.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+        let fastSVG: String? = await Task.detached(priority: .userInitiated) {
+            guard let cStr = druse_mol_to_svg_cchem(trimmed, Int32(width), Int32(height)) else { return nil }
+            defer { druse_free_string(cStr) }
+            return String(cString: cStr)
+        }.value
+        if let fastSVG { return fastSVG }
         return await depictionWorker.run {
-            guard let cStr = druse_mol_to_svg(trimmed, Int32(width), Int32(height)) else { return nil }
+            guard let cStr = druse_mol_to_svg_rdkit(trimmed, Int32(width), Int32(height)) else { return nil }
             defer { druse_free_string(cStr) }
             return String(cString: cStr)
         }
@@ -968,6 +1089,109 @@ enum RDKitBridge {
         )
     }
 
+    // MARK: - Template / Core-Constrained MCS Matching
+
+    struct TemplateMatchPair: Sendable, Hashable {
+        let ligandHeavyIndex: Int
+        let templateHeavyIndex: Int
+        let targetPosition: SIMD3<Float>
+    }
+
+    struct TemplateMatchResult: Sendable {
+        let smartsPattern: String
+        let pairs: [TemplateMatchPair]
+    }
+
+    /// Match a ligand MolBlock against a 3D crystal template MolBlock via MCS or SMARTS.
+    static func matchTemplateMCS(
+        templateMolBlock: String,
+        ligandMolBlock: String,
+        smartsOverride: String? = nil
+    ) -> TemplateMatchResult? {
+        let resPtr: UnsafeMutablePointer<DruseTemplateMatchResult>?
+        if let smarts = smartsOverride, !smarts.isEmpty {
+            resPtr = druse_match_template_mcs(templateMolBlock, ligandMolBlock, smarts)
+        } else {
+            resPtr = druse_match_template_mcs(templateMolBlock, ligandMolBlock, nil)
+        }
+        guard let result = resPtr else { return nil }
+        defer { druse_free_template_match_result(result) }
+        guard result.pointee.success, result.pointee.matchCount > 0, let rawPairs = result.pointee.pairs else {
+            return nil
+        }
+
+        let smarts = withUnsafePointer(to: result.pointee.smartsPattern) {
+            $0.withMemoryRebound(to: CChar.self, capacity: 2048) { String(cString: $0) }
+        }
+        var pairs: [TemplateMatchPair] = []
+        pairs.reserveCapacity(Int(result.pointee.matchCount))
+        for i in 0..<Int(result.pointee.matchCount) {
+            let p = rawPairs[i]
+            pairs.append(TemplateMatchPair(
+                ligandHeavyIndex: Int(p.ligandHeavyIndex),
+                templateHeavyIndex: Int(p.templateHeavyIndex),
+                targetPosition: SIMD3<Float>(p.targetX, p.targetY, p.targetZ)
+            ))
+        }
+        return TemplateMatchResult(smartsPattern: smarts, pairs: pairs)
+    }
+
+    // MARK: - Covalent Adduct Preparation (Jalon 3A)
+
+    struct CovalentAdductOutput: Sendable {
+        let reactiveHeavyIndex: Int
+        let molecule: MoleculeData
+    }
+
+    static func prepareCovalentAdduct(
+        ligandSmilesOrMol: String,
+        isMolBlock: Bool,
+        name: String,
+        warheadSmarts: String,
+        reactiveMatchIndex: Int,
+        partnerMatchIndex: Int = -1,
+        leavingGroupMatchIndex: Int = -1,
+        breakRingBond: Bool = false
+    ) -> CovalentAdductOutput? {
+        guard let res = druse_prepare_covalent_adduct(
+            ligandSmilesOrMol, isMolBlock, name, warheadSmarts,
+            Int32(reactiveMatchIndex), Int32(partnerMatchIndex),
+            Int32(leavingGroupMatchIndex), breakRingBond
+        ) else { return nil }
+        defer { druse_free_covalent_adduct(res) }
+        guard res.pointee.success,
+              res.pointee.reactiveHeavyIndex >= 0,
+              let molPtr = res.pointee.molecule else { return nil }
+        return CovalentAdductOutput(
+            reactiveHeavyIndex: Int(res.pointee.reactiveHeavyIndex),
+            molecule: convertResult(molPtr.pointee)
+        )
+    }
+
+    // MARK: - Stereoisomer Enumeration (Jalon 4B)
+
+    static func enumerateStereoisomers(
+        smiles: String,
+        onlyUnassigned: Bool = true,
+        maxIsomers: Int = 16
+    ) -> [String] {
+        guard let res = druse_enumerate_stereoisomers(smiles, onlyUnassigned, Int32(maxIsomers)) else {
+            return [smiles]
+        }
+        defer { druse_free_stereo_enum(res) }
+        guard res.pointee.success, res.pointee.count > 0, let arr = res.pointee.smiles else {
+            return [smiles]
+        }
+        var out: [String] = []
+        out.reserveCapacity(Int(res.pointee.count))
+        for i in 0..<Int(res.pointee.count) {
+            if let cStr = arr[i] {
+                out.append(String(cString: cStr))
+            }
+        }
+        return out.isEmpty ? [smiles] : out
+    }
+
     // MARK: - Internal
 
     private static func convertResult(_ r: DruseMoleculeResult) -> MoleculeData {
@@ -1076,6 +1300,39 @@ enum RDKitBridge {
                 return converted
             }
         }
+    }
+
+    /// Medicinal chemistry profile (RDKit PAINS/Brenk alerts, Bickerton QED, SA Score).
+    struct MedChemProfile: Sendable, Equatable {
+        let qed: Float
+        let saScore: Float
+        let painsCount: Int
+        let brenkCount: Int
+        let painsNames: [String]
+        let brenkNames: [String]
+
+        var hasStructuralAlerts: Bool { painsCount > 0 || brenkCount > 0 }
+    }
+
+    static func computeMedChemProfile(smiles: String) -> MedChemProfile? {
+        let trimmed = smiles.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let raw = serialQueue.sync {
+            druse_compute_medchem_profile(trimmed)
+        }
+        guard raw.valid else { return nil }
+        let painsText = fixedCString(raw.painsNames)
+        let brenkText = fixedCString(raw.brenkNames)
+        let pains = painsText.isEmpty ? [] : painsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        let brenk = brenkText.isEmpty ? [] : brenkText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        return MedChemProfile(
+            qed: raw.qed,
+            saScore: raw.saScore,
+            painsCount: Int(raw.painsCount),
+            brenkCount: Int(raw.brenkCount),
+            painsNames: pains,
+            brenkNames: brenk
+        )
     }
 
     private static func fixedCString<T>(_ value: T) -> String {

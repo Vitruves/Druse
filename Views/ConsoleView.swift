@@ -13,6 +13,8 @@ extension ConsoleCompletion {
         case .value:      "list.bullet"
         case .variable:   "dollarsign"
         case .path:       display.hasSuffix("/") ? "folder" : "doc"
+        case .ligand:     "hexagon"
+        case .structure:  "atom"
         }
     }
 }
@@ -53,29 +55,64 @@ struct ConsoleWindow: View {
     @AppStorage(BottomPanel.storageKey) private var bottomPanel = BottomPanel.terminal
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: DS.Space.m) {
-                if session.isRunning {
-                    ProgressView().controlSize(.mini)
+        Group {
+            if session.isDetached {
+                ConsoleView(session: session)
+            } else {
+                Color(nsColor: TerminalStyle.background)
+            }
+        }
+        .toolbar {
+            if session.isRunning {
+                ToolbarItem(placement: .status) {
+                    ProgressView()
+                        .controlSize(.small)
                         .help("A terminal command is running")
                 }
-                Spacer(minLength: DS.Space.m)
-                TerminalTools(session: session)
-                Divider().frame(height: 12)
-                BarToolButton(title: "Move to Main Window", systemImage: "rectangle.bottomhalf.inset.filled",
-                              help: "Show the terminal in the main window's bottom panel again",
-                              id: "console.attach") {
+            }
+
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button(action: session.chooseAndRunScript) {
+                    Label("Run Script…", systemImage: "play.rectangle")
+                }
+                .disabled(session.isRunning)
+                .help("Run a DruseScript file (.druse)")
+                .accessibilityIdentifier("console.runScript")
+
+                if session.isRunning {
+                    Button(action: session.interrupt) {
+                        Label("Stop", systemImage: "stop.fill")
+                    }
+                    .tint(DS.Color.danger)
+                    .help("Cancel the running command ⌃C")
+                    .accessibilityIdentifier("console.stop")
+                }
+
+                Button { copyToPasteboard(session.plainTranscript) } label: {
+                    Label("Copy All", systemImage: "doc.on.clipboard")
+                }
+                .help("Copy the whole terminal scrollback")
+                .accessibilityIdentifier(AccessibilityID.statusCopyAll)
+
+                Button(action: session.clearScrollback) {
+                    Label("Clear", systemImage: "clear")
+                }
+                .help("Clear the terminal scrollback ⌘K")
+                .accessibilityIdentifier("console.clear")
+            }
+
+            ToolbarSpacer(.fixed, placement: .primaryAction)
+
+            ToolbarItem(placement: .primaryAction) {
+                Button {
                     bottomPanel = .terminal
                     showConsole = true
                     dismissWindow(id: Self.id)
+                } label: {
+                    Label("Move to Main Window", systemImage: "rectangle.bottomhalf.inset.filled")
                 }
-            }
-            .padding(.horizontal, DS.Space.l)
-            .frame(height: DS.Size.debugBar)
-            .background(.bar)
-            Divider()
-            if session.isDetached {
-                ConsoleView(session: session)
+                .help("Show the terminal in the main window's bottom panel again")
+                .accessibilityIdentifier("console.attach")
             }
         }
         .onAppear { session.isDetached = true }

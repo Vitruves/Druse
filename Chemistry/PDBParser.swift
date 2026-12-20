@@ -67,7 +67,6 @@ enum PDBParser {
         var header = PDBHeader()
         var proteinAtoms: [Atom] = []
         var hetAtoms: [Atom] = [] // non-water HETATM
-        var waterCount = 0
         var warnings: [String] = []
 
         // CONECT records: serial → [serial]
@@ -118,10 +117,11 @@ enum PDBParser {
                 let (atom, serial) = parsed
 
                 if record == "HETATM" {
-                    let isWater = atom.residueName == "HOH" || atom.residueName == "WAT" || atom.residueName == "DOD"
-                    if isWater {
-                        waterCount += 1
+                    if Residue.isWaterName(atom.residueName) {
                         // Keep waters in protein atoms for user-controlled removal
+                        allProteinAtoms.append(atom)
+                        allProteinSerials.append(serial)
+                    } else if ProteinPreparation.isStructuralMetalIon(atom) {
                         allProteinAtoms.append(atom)
                         allProteinSerials.append(serial)
                     } else {
@@ -195,6 +195,7 @@ enum PDBParser {
             ssRanges: validatedSSRanges
         )
 
+        let waterCount = countWaterResidues(in: proteinAtoms)
         let result = PDBParseResult(
             protein: proteinData,
             ligands: ligandGroups,
@@ -227,15 +228,11 @@ enum PDBParser {
 
         // Metal ions (Zn²⁺, Mg²⁺, Ca²⁺, etc.) are HETATM records but belong to the
         // protein scaffold for docking — they participate in metal coordination scoring.
-        let metalIonResidues: Set<String> = [
-            "ZN", "MG", "CA", "FE", "MN", "CU", "CO", "NI", "NA", "K"
-        ]
         let proteinSubstructure = buildSubstructure(atoms: resolved.atoms, bonds: resolved.bonds) { atom in
             if !atom.isHetAtom { return true }
-            if isWaterResidueName(atom.residueName) { return true }
+            if Residue.isWaterName(atom.residueName) { return true }
             // Single-atom metal ion HETATM → include in protein
-            let resName = atom.residueName.trimmingCharacters(in: .whitespaces).uppercased()
-            return metalIonResidues.contains(resName)
+            return ProteinPreparation.isStructuralMetalIon(atom)
         }
         let proteinBonds = proteinSubstructure.bonds.isEmpty
             ? BondPerception.perceiveBonds(in: proteinSubstructure.atoms)
@@ -243,9 +240,8 @@ enum PDBParser {
 
         let heterogenSubstructure = buildSubstructure(atoms: resolved.atoms, bonds: resolved.bonds) { atom in
             if !atom.isHetAtom { return false }
-            if isWaterResidueName(atom.residueName) { return false }
-            let resName = atom.residueName.trimmingCharacters(in: .whitespaces).uppercased()
-            return !metalIonResidues.contains(resName)
+            if Residue.isWaterName(atom.residueName) { return false }
+            return !ProteinPreparation.isStructuralMetalIon(atom)
         }
         let heterogenBonds = heterogenSubstructure.bonds.isEmpty
             ? BondPerception.perceiveBonds(in: heterogenSubstructure.atoms)
@@ -279,9 +275,12 @@ enum PDBParser {
         var header = PDBHeader()
         var ssRanges: [SecondaryStructureRange] = []
 
-        for rawLine in content.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
-            let line = String(rawLine)
-            guard line.count >= 6 else { continue }
+        // PDB record names are fixed-width ASCII. Skip coordinate rows
+        // without allocating a String and walking all their graphemes.
+        for bytes in content.utf8.split(whereSeparator: { $0 == 10 || $0 == 13 }) {
+            guard bytes.count >= 6, !bytes.starts(with: "ATOM  ".utf8),
+                  !bytes.starts(with: "HETATM".utf8), !bytes.starts(with: "CONECT".utf8) else { continue }
+            let line = String(decoding: bytes, as: UTF8.self)
             let record = substr(line, 0, 6).trimmingCharacters(in: .whitespaces)
 
             switch record {
@@ -332,21 +331,12 @@ enum PDBParser {
         )
     }
 
-    private static func isWaterResidueName(_ residueName: String) -> Bool {
-        ["HOH", "WAT", "DOD", "H2O"].contains(residueName.uppercased())
-    }
-
     private static func countWaterResidues(in atoms: [Atom]) -> Int {
-        struct WaterKey: Hashable {
-            let chainID: String
-            let residueSeq: Int
-            let residueName: String
+        var waters = Set<Atom.ResidueKey>()
+        for atom in atoms where Residue.isWaterName(atom.residueName) {
+            waters.insert(Atom.ResidueKey(atom))
         }
-
-        return Set(atoms.compactMap { atom -> WaterKey? in
-            guard isWaterResidueName(atom.residueName) else { return nil }
-            return WaterKey(chainID: atom.chainID, residueSeq: atom.residueSeq, residueName: atom.residueName)
-        }).count
+        return waters.count
     }
 
     // MARK: - ATOM/HETATM Line Parsing

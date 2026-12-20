@@ -30,6 +30,7 @@ enum LoopBuilder {
         let bonds: [Bond]
         let gapsBuilt: Int
         let residuesAdded: Int
+        let builtResidueKeys: Set<String>
     }
 
     // MARK: - Main Entry Point
@@ -44,6 +45,7 @@ enum LoopBuilder {
         var workingBonds = bonds
         var gapsBuilt = 0
         var totalResiduesAdded = 0
+        var builtResidueKeys: Set<String> = []
 
         // Build sequence lookup: chainID → [residueName]
         var seqLookup: [String: [String]] = [:]
@@ -140,14 +142,185 @@ enum LoopBuilder {
 
             gapsBuilt += 1
             totalResiduesAdded += residueNames.count
+            for seq in gap.gapStart...gap.gapEnd {
+                builtResidueKeys.insert(FASPRSidechainPacker.residueKey(
+                    chainID: gap.chainID,
+                    residueSeq: seq,
+                    insertionCode: ""
+                ))
+            }
         }
 
         return LoopBuildResult(
             atoms: workingAtoms,
             bonds: workingBonds,
             gapsBuilt: gapsBuilt,
-            residuesAdded: totalResiduesAdded
+            residuesAdded: totalResiduesAdded,
+            builtResidueKeys: builtResidueKeys
         )
+    }
+
+    // MARK: - Indexed Loop Geometry Extraction (O(N + B))
+
+    private struct BackboneKey: Hashable {
+        let chainID: String
+        let residueSeq: Int
+        let insertionCode: String
+    }
+
+    private struct BackboneTriplet {
+        var n: Int?
+        var ca: Int?
+        var c: Int?
+        var o: Int?
+    }
+
+    private static func buildBackboneIndex(atoms: [Atom]) -> [BackboneKey: BackboneTriplet] {
+        var map: [BackboneKey: BackboneTriplet] = [:]
+        map.reserveCapacity(atoms.count / 8)
+        for (i, atom) in atoms.enumerated() where !atom.isHetAtom {
+            let name = atom.name.trimmingCharacters(in: .whitespaces)
+            guard name == "N" || name == "CA" || name == "C" || name == "O" else { continue }
+            let key = BackboneKey(
+                chainID: atom.chainID,
+                residueSeq: atom.residueSeq,
+                insertionCode: atom.insertionCode.trimmingCharacters(in: .whitespaces)
+            )
+            var entry = map[key] ?? BackboneTriplet()
+            switch name {
+            case "N":  entry.n = i
+            case "CA": entry.ca = i
+            case "C":  entry.c = i
+            case "O":  entry.o = i
+            default: break
+            }
+            map[key] = entry
+        }
+        return map
+    }
+
+    /// Extracts all backbone bond angles involving loop atoms in O(N + B):
+    /// - intra-residue N–CA–C (111.2°) and CA–C–O (120.8°) for loop residues
+    /// - inter-residue CA–C–N (116.2°), O–C–N (123.0°), and C–N–CA (121.7°) across
+    ///   every peptide bond touching a loop atom (including N-stem and C-stem junctions).
+    static func extractLoopBackboneAngles(
+        atoms: [Atom],
+        bonds: [Bond],
+        isLoopAtom: [Bool]
+    ) -> [(Int, Int, Int, Float)] {
+        let backboneIndex = buildBackboneIndex(atoms: atoms)
+        var angles: [(Int, Int, Int, Float)] = []
+
+        // Intra-residue N-CA-C and CA-C-O angles for loop residues
+        var seenLoopResidues = Set<BackboneKey>()
+        for i in 0..<atoms.count where i < isLoopAtom.count && isLoopAtom[i] && !atoms[i].isHetAtom {
+            let key = BackboneKey(
+                chainID: atoms[i].chainID,
+                residueSeq: atoms[i].residueSeq,
+                insertionCode: atoms[i].insertionCode.trimmingCharacters(in: .whitespaces)
+            )
+            guard seenLoopResidues.insert(key).inserted,
+                  let bb = backboneIndex[key],
+                  let n = bb.n, let ca = bb.ca, let c = bb.c else { continue }
+            angles.append((n, ca, c, 111.2))
+            if let o = bb.o {
+                angles.append((ca, c, o, 120.8))
+            }
+        }
+
+        // Inter-residue CA-C-N, O-C-N, and C-N-CA angles across peptide bonds touching the loop
+        for bond in bonds {
+            let a = bond.atomIndex1
+            let b = bond.atomIndex2
+            guard a < atoms.count, b < atoms.count,
+                  a < isLoopAtom.count, b < isLoopAtom.count,
+                  isLoopAtom[a] || isLoopAtom[b] else { continue }
+
+            let nameA = atoms[a].name.trimmingCharacters(in: .whitespaces)
+            let nameB = atoms[b].name.trimmingCharacters(in: .whitespaces)
+            let cIdx: Int
+            let nIdx: Int
+            if nameA == "C" && nameB == "N" {
+                cIdx = a; nIdx = b
+            } else if nameA == "N" && nameB == "C" {
+                cIdx = b; nIdx = a
+            } else {
+                continue
+            }
+
+            let cKey = BackboneKey(
+                chainID: atoms[cIdx].chainID,
+                residueSeq: atoms[cIdx].residueSeq,
+                insertionCode: atoms[cIdx].insertionCode.trimmingCharacters(in: .whitespaces)
+            )
+            let nKey = BackboneKey(
+                chainID: atoms[nIdx].chainID,
+                residueSeq: atoms[nIdx].residueSeq,
+                insertionCode: atoms[nIdx].insertionCode.trimmingCharacters(in: .whitespaces)
+            )
+            guard cKey != nKey else { continue }
+
+            if let caPrev = backboneIndex[cKey]?.ca {
+                angles.append((caPrev, cIdx, nIdx, 116.2))
+            }
+            if let oPrev = backboneIndex[cKey]?.o {
+                angles.append((oPrev, cIdx, nIdx, 123.0))
+            }
+            if let caNext = backboneIndex[nKey]?.ca {
+                angles.append((cIdx, nIdx, caNext, 121.7))
+            }
+        }
+
+        return angles
+    }
+
+    /// Extracts all peptide-bond omega torsions (CA–C–N–CA) touching at least one loop atom
+    /// in O(N + B), including both the N-stem and C-stem junctions.
+    static func extractLoopOmegaTorsions(
+        atoms: [Atom],
+        bonds: [Bond],
+        isLoopAtom: [Bool]
+    ) -> [(Int, Int, Int, Int)] {
+        let backboneIndex = buildBackboneIndex(atoms: atoms)
+        var torsions: [(Int, Int, Int, Int)] = []
+
+        for bond in bonds {
+            let a = bond.atomIndex1
+            let b = bond.atomIndex2
+            guard a < atoms.count, b < atoms.count,
+                  a < isLoopAtom.count, b < isLoopAtom.count,
+                  isLoopAtom[a] || isLoopAtom[b] else { continue }
+
+            let nameA = atoms[a].name.trimmingCharacters(in: .whitespaces)
+            let nameB = atoms[b].name.trimmingCharacters(in: .whitespaces)
+            let cIdx: Int
+            let nIdx: Int
+            if nameA == "C" && nameB == "N" {
+                cIdx = a; nIdx = b
+            } else if nameA == "N" && nameB == "C" {
+                cIdx = b; nIdx = a
+            } else {
+                continue
+            }
+
+            let cKey = BackboneKey(
+                chainID: atoms[cIdx].chainID,
+                residueSeq: atoms[cIdx].residueSeq,
+                insertionCode: atoms[cIdx].insertionCode.trimmingCharacters(in: .whitespaces)
+            )
+            let nKey = BackboneKey(
+                chainID: atoms[nIdx].chainID,
+                residueSeq: atoms[nIdx].residueSeq,
+                insertionCode: atoms[nIdx].insertionCode.trimmingCharacters(in: .whitespaces)
+            )
+            guard cKey != nKey,
+                  let caPrev = backboneIndex[cKey]?.ca,
+                  let caNext = backboneIndex[nKey]?.ca else { continue }
+
+            torsions.append((caPrev, cIdx, nIdx, caNext))
+        }
+
+        return torsions
     }
 
     // MARK: - Resolve Residue Names from SEQRES

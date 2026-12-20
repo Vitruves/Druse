@@ -68,6 +68,8 @@ extension AppViewModel {
         var usedSEQRES = false
         /// Refinement that actually ran (`.none` when the requested one was unavailable).
         var refinement: LoopRefinement = .none
+        /// FASPR residue keys for residues constructed by the loop builder.
+        var builtLoopResidueKeys: Set<String> = []
     }
 
     /// Residues whose side chains `packSidechains` repacks.
@@ -264,12 +266,12 @@ extension AppViewModel {
     /// Returns nil without a protein; otherwise a task that completes once hydrogens are placed.
     @discardableResult
     func assignProtonation() -> Task<Void, Never>? {
+        guard !molecules.isMinimizing else { return nil }
         guard let prot = molecules.protein else {
             log.info("[Prep] assignProtonation skipped: no protein loaded", category: .prep)
             return nil
         }
         let pH = molecules.protonationPH
-        molecules.isMinimizing = true
         workspace.statusMessage = "Adding polar hydrogens..."
         log.info("Adding polar hydrogens at pH \(String(format: "%.1f", pH))...", category: .prep)
 
@@ -278,38 +280,39 @@ extension AppViewModel {
         let name = prot.name
         let title = prot.title
         let secondaryStructure = prot.secondaryStructureAssignments
+        let device = computeDevice
 
-        return Task.detached(priority: .userInitiated) {
-            let completed = ProteinPreparation.completePhase23(
-                atoms: atoms, bonds: bonds, pH: pH, polarOnly: true
-            )
+        return startPreparation { [self] in
+            guard !Task.isCancelled else { return }
+            let completed = await Task.detached(priority: .userInitiated) {
+                ProteinPreparation.completePhase23(
+                    atoms: atoms, bonds: bonds, pH: pH, polarOnly: true, device: device)
+            }.value
+            guard !Task.isCancelled, molecules.protein === prot else { return }
             let protonatedResidues = completed.protonation.filter {
                 !$0.atomFormalCharges.isEmpty || !$0.protonatedAtoms.isEmpty
             }.count
 
-            await MainActor.run {
-                let mol = Molecule(name: name, atoms: completed.atoms, bonds: completed.bonds, title: title)
-                mol.secondaryStructureAssignments = secondaryStructure
-                self.molecules.protein = mol
-                self.protonationStates = completed.protonation
-                self.molecules.preparationReport = ProteinPreparation.analyze(atoms: completed.atoms, bonds: completed.bonds)
-                self.pushToRenderer()
+            let mol = Molecule(name: name, atoms: completed.atoms, bonds: completed.bonds, title: title)
+            mol.secondaryStructureAssignments = secondaryStructure
+            molecules.protein = mol
+            protonationStates = completed.protonation
+            molecules.preparationReport = ProteinPreparation.analyze(atoms: completed.atoms, bonds: completed.bonds)
+            pushToRenderer()
 
-                let heavyRebuilt = completed.report.heavyAtomsAdded
-                var parts: [String] = []
-                if heavyRebuilt > 0 { parts.append("rebuilt \(heavyRebuilt) missing heavy atoms") }
-                parts.append("\(protonatedResidues) titratable residues")
-                parts.append("\(completed.report.hydrogensAdded) polar H added")
-                if let nr = completed.report.networkReport, nr.moveableGroups > 0 {
-                    parts.append("\(nr.flipsAccepted) flips, \(nr.rotationsOptimized) rotations optimized")
-                }
-                self.recordPreparation(
-                    "Protonate",
-                    "Polar hydrogens at pH \(String(format: "%.1f", pH)): \(parts.joined(separator: ", "))"
-                )
-                self.workspace.statusMessage = "Polar H at pH \(String(format: "%.1f", pH))"
-                self.molecules.isMinimizing = false
+            let heavyRebuilt = completed.report.heavyAtomsAdded
+            var parts: [String] = []
+            if heavyRebuilt > 0 { parts.append("rebuilt \(heavyRebuilt) missing heavy atoms") }
+            parts.append("\(protonatedResidues) titratable residues")
+            parts.append("\(completed.report.hydrogensAdded) polar H added")
+            if let nr = completed.report.networkReport, nr.moveableGroups > 0 {
+                parts.append("\(nr.flipsAccepted) flips, \(nr.rotationsOptimized) rotations optimized")
             }
+            recordPreparation(
+                "Protonate",
+                "Polar hydrogens at pH \(String(format: "%.1f", pH)): \(parts.joined(separator: ", "))"
+            )
+            workspace.statusMessage = "Polar H at pH \(String(format: "%.1f", pH))"
         }
     }
 
@@ -331,6 +334,7 @@ extension AppViewModel {
     /// when pocket-water retention is requested without a selected pocket.
     @discardableResult
     func runPreparationPipeline(_ options: ProteinPreparationOptions) -> Task<Void, Never>? {
+        guard !molecules.isMinimizing else { return nil }
         guard let prot = molecules.protein else {
             log.info("[Prep] runPreparationPipeline skipped: no protein loaded", category: .prep)
             return nil
@@ -356,7 +360,6 @@ extension AppViewModel {
             keepExistingCaps: true
         )
 
-        molecules.isMinimizing = true
         log.info("Running protein structure cleanup (loops + protonation + charges)...", category: .prep)
         workspace.statusMessage = "Protein cleanup..."
 
@@ -370,7 +373,8 @@ extension AppViewModel {
         let chargeMethod = docking.chargeMethod
         let metalDevice = computeDevice
 
-        return Task {
+        return startPreparation { [self] in
+            guard !Task.isCancelled else { return }
             // Short loops are built before capping — otherwise the gap gets capped off and
             // the loop builder can no longer bridge the anchors.
             let loopOutcome = options.buildLoops
@@ -379,37 +383,48 @@ extension AppViewModel {
                     rawPDBContent: rawPDBContent, metalDevice: metalDevice)
                 : LoopBuildOutcome(atoms: initialAtoms, bonds: initialBonds)
 
+            guard !Task.isCancelled, molecules.protein === prot else { return }
             let staged = await Task.detached(priority: .userInitiated) {
                 let cleanup = ProteinPreparation.cleanupStructure(
                     atoms: loopOutcome.atoms, bonds: loopOutcome.bonds, options: cleanupOptions)
+                let device = metalDevice ?? MTLCreateSystemDefaultDevice()
                 switch options.hydrogens {
                 case .all, .polar:
                     let completed = ProteinPreparation.completePhase23(
                         atoms: cleanup.atoms, bonds: cleanup.bonds, pH: pH,
                         polarOnly: options.hydrogens == .polar,
-                        device: MTLCreateSystemDefaultDevice()
+                        device: device,
+                        extraRebuiltResidueKeys: loopOutcome.builtLoopResidueKeys
                     )
                     return (cleanup: cleanup.report, atoms: completed.atoms, bonds: completed.bonds,
                             heavyAtomsAdded: completed.report.heavyAtomsAdded,
                             hydrogensAdded: completed.report.hydrogensAdded,
                             protonation: completed.protonation)
                 case .none:
+                    let heavy = ProteinPreparation.remapSubstructure(
+                        atoms: cleanup.atoms, bonds: cleanup.bonds,
+                        selectedIndices: cleanup.atoms.indices.filter { cleanup.atoms[$0].element != .H })
                     let rebuilt = Self.reconstructAndRepack(
-                        atoms: cleanup.atoms, bonds: cleanup.bonds, device: MTLCreateSystemDefaultDevice())
+                        atoms: heavy.atoms, bonds: heavy.bonds, device: device,
+                        extraRebuiltResidueKeys: loopOutcome.builtLoopResidueKeys)
                     return (cleanup: cleanup.report, atoms: rebuilt.atoms, bonds: rebuilt.bonds,
                             heavyAtomsAdded: rebuilt.heavyAtomsAdded, hydrogensAdded: 0,
                             protonation: [Protonation.ResiduePrediction]())
                 }
             }.value
 
+            guard !Task.isCancelled, molecules.protein === prot else { return }
             var finalAtoms = staged.atoms
+            var assignedPartialCharges = false
             if options.assignCharges {
-                let charged = await Self.computeProteinCharges(
+                let charged = await ProteinPreparation.assignPartialCharges(
                     atoms: staged.atoms, bonds: staged.bonds,
-                    method: chargeMethod, rawPDBContent: rawPDBContent)
-                finalAtoms = ProteinPreparation.applyElectrostaticFallback(to: charged.atoms)
+                    method: chargeMethod, device: metalDevice)
+                finalAtoms = charged.atoms
+                assignedPartialCharges = charged.assigned
             }
 
+            guard !Task.isCancelled, molecules.protein === prot else { return }
             let mol = Molecule(name: name, atoms: finalAtoms, bonds: staged.bonds, title: title)
             mol.secondaryStructureAssignments = secondaryStructure
             molecules.protein = mol
@@ -439,7 +454,12 @@ extension AppViewModel {
                 staged.hydrogensAdded > 0 ? "\(staged.hydrogensAdded) hydrogens added" : nil,
                 protonationUpdates > 0 ? "\(protonationUpdates) ionization sites updated" : nil
             ].compactMap { $0 }.joined(separator: ", ")
-            let chargeSummary = options.assignCharges ? "charges on \(chargedAtoms) atoms" : "no charges assigned"
+            let chargeSummary: String
+            if assignedPartialCharges {
+                chargeSummary = "\(chargeMethod.rawValue) charges on \(chargedAtoms) atoms"
+            } else {
+                chargeSummary = options.assignCharges ? "charge calculation failed, using formal charges" : "no charges assigned"
+            }
 
             recordPreparation(
                 "Prepare for docking",
@@ -454,7 +474,6 @@ extension AppViewModel {
             }
             workspace.statusMessage = "Cleanup complete"
             molecules.proteinPrepared = true
-            molecules.isMinimizing = false
         }
     }
 
@@ -462,54 +481,19 @@ extension AppViewModel {
     /// with FASPR (when the rotamer library is available): the heavy-atom part of preparation,
     /// used where hydrogens are not wanted.
     nonisolated static func reconstructAndRepack(
-        atoms: [Atom], bonds: [Bond], device: MTLDevice?
+        atoms: [Atom], bonds: [Bond], device: MTLDevice?,
+        extraRebuiltResidueKeys: Set<String> = []
     ) -> (atoms: [Atom], bonds: [Bond], heavyAtomsAdded: Int, residuesPacked: Int) {
         let rebuilt = ProteinPreparation.reconstructMissingHeavyAtoms(atoms: atoms, bonds: bonds)
-        guard DunbrackRotamerLibrary.shared.isLoaded, !rebuilt.sidechainRebuiltResidueKeys.isEmpty else {
+        let keysToPack = rebuilt.sidechainRebuiltResidueKeys.union(extraRebuiltResidueKeys)
+        guard DunbrackRotamerLibrary.shared.isLoaded, !keysToPack.isEmpty else {
             return (rebuilt.atoms, rebuilt.bonds, rebuilt.addedAtomCount, 0)
         }
         let packed = FASPRSidechainPacker.packSidechains(
             atoms: rebuilt.atoms, bonds: rebuilt.bonds, device: device,
-            onlyIncomplete: true, reconstructedResidueKeys: rebuilt.sidechainRebuiltResidueKeys
+            onlyIncomplete: true, reconstructedResidueKeys: keysToPack
         )
         return (packed.atoms, packed.bonds, rebuilt.addedAtomCount, packed.report.residuesPacked)
-    }
-
-    /// Partial charges for a protein with the rules of the docking preparation: Gasteiger
-    /// charges come from RDKit on the original PDB text (≤ 6000 atoms) merged by atom
-    /// identity; EEM, QEq and xTB run on the atoms directly. `assigned` is false when the
-    /// method could not run; the atoms are then returned unchanged. The electrostatic
-    /// fallback is left to the caller.
-    nonisolated static func computeProteinCharges(
-        atoms: [Atom], bonds: [Bond], method: ChargeMethod, rawPDBContent: String?
-    ) async -> (atoms: [Atom], assigned: Bool) {
-        switch method {
-        case .gasteiger:
-            let maxAtomsForRDKitCharges = 6000
-            guard let pdbContent = rawPDBContent, atoms.count <= maxAtomsForRDKitCharges else {
-                return (atoms, false)
-            }
-            let chargeData = await Task.detached { RDKitBridge.computeChargesPDB(pdbContent: pdbContent) }.value
-            guard let chargeData else { return (atoms, false) }
-            let merged = ProteinPreparation.mergeProteinAtoms(
-                currentAtoms: atoms, sourceAtoms: chargeData.atoms
-            ) { current, source in current.charge = source.charge }
-            return (merged.atoms, true)
-        case .eem, .qeq, .xtb:
-            let calculator: ChargeCalculator = switch method {
-            case .eem: EEMChargeCalculator(device: nil)
-            case .qeq: QEqChargeCalculator(device: nil)
-            default: XTBChargeCalculator()
-            }
-            guard let charges = try? await calculator.computeCharges(atoms: atoms, bonds: bonds, totalCharge: 0) else {
-                return (atoms, false)
-            }
-            var charged = atoms
-            for i in 0..<min(charges.count, charged.count) {
-                charged[i].charge = charges[i]
-            }
-            return (charged, true)
-        }
     }
 
     // MARK: - Loop Building
@@ -523,7 +507,7 @@ extension AppViewModel {
         rawPDBContent: String?,
         metalDevice: MTLDevice?
     ) async -> LoopBuildOutcome {
-        let gaps = ProteinPreparation.detectMissingResidues(in: atoms)
+        let gaps = ProteinPreparation.detectMissingResidues(in: atoms, bonds: bonds)
         return await buildLoops(atoms: atoms, bonds: bonds, gaps: gaps, maxLength: maxBuildableLoopLength,
                                 rawPDBContent: rawPDBContent, refinement: .gpu, metalDevice: metalDevice)
     }
@@ -560,6 +544,7 @@ extension AppViewModel {
             outcome.gapsBuilt = result.gapsBuilt
             outcome.residuesAdded = result.residuesAdded
             outcome.usedSEQRES = !chainSequences.isEmpty
+            outcome.builtLoopResidueKeys = result.builtResidueKeys
 
             switch refinement {
             case .none:
@@ -596,12 +581,13 @@ extension AppViewModel {
     /// Returns nil without a protein; otherwise a task that completes once the repair is applied.
     @discardableResult
     func detectAndFixMissingResidues() -> Task<Void, Never>? {
+        guard !molecules.isMinimizing else { return nil }
         guard let prot = molecules.protein else {
             log.info("[Prep] fixMissingResidues skipped: no protein loaded", category: .prep)
             return nil
         }
 
-        let gaps = ProteinPreparation.detectMissingResidues(in: prot.atoms)
+        let gaps = ProteinPreparation.detectMissingResidues(in: prot.atoms, bonds: prot.bonds)
         if gaps.isEmpty {
             log.success("No missing residues detected -- sequence is contiguous", category: .prep)
         } else {
@@ -616,7 +602,6 @@ extension AppViewModel {
             molecules.preparationReport?.missingResidues = gaps
         }
 
-        molecules.isMinimizing = true
         workspace.statusMessage = "Fixing missing residues..."
 
         let atoms = prot.atoms
@@ -630,12 +615,14 @@ extension AppViewModel {
         let capturedChargeMethod = docking.chargeMethod
         let metalDevice = computeDevice
 
-        return Task {
+        return startPreparation { [self] in
+            guard !Task.isCancelled else { return }
             // Phase 1: Build missing loop residues (if gaps exist)
             let loops = await Self.buildLoops(
                 atoms: atoms, bonds: bonds, gaps: gaps, maxLength: Self.maxBuildableLoopLength,
                 rawPDBContent: rawContent, refinement: .gpu, metalDevice: metalDevice)
 
+            guard !Task.isCancelled, molecules.protein === prot else { return }
             let repaired = await Task.detached(priority: .userInitiated) {
                 // Phase 2: Reconstruct missing heavy atoms in existing residues (no hydrogen addition)
                 let reconstructed = ProteinPreparation.reconstructMissingHeavyAtoms(
@@ -661,15 +648,17 @@ extension AppViewModel {
                         protonation: phase23.protonation)
             }.value
 
+            guard !Task.isCancelled, molecules.protein === prot else { return }
             var finalAtoms = repaired.atoms
             if hadHydrogens {
-                let charged = await Self.computeProteinCharges(
+                let charged = await ProteinPreparation.assignPartialCharges(
                     atoms: repaired.atoms, bonds: repaired.bonds,
-                    method: capturedChargeMethod, rawPDBContent: rawContent)
-                finalAtoms = ProteinPreparation.applyElectrostaticFallback(to: charged.atoms)
-                protonationStates = repaired.protonation
+                    method: capturedChargeMethod, device: metalDevice)
+                finalAtoms = charged.atoms
             }
 
+            guard !Task.isCancelled, molecules.protein === prot else { return }
+            if hadHydrogens { protonationStates = repaired.protonation }
             let mol = Molecule(name: name, atoms: finalAtoms, bonds: repaired.bonds, title: title)
             mol.secondaryStructureAssignments = secondaryStructure
             molecules.protein = mol
@@ -688,7 +677,6 @@ extension AppViewModel {
                 recordPreparation("Repair structure", "Fixed: \(messages.joined(separator: ", "))")
                 workspace.statusMessage = messages.joined(separator: ", ")
             }
-            molecules.isMinimizing = false
             molecules.proteinPrepared = true
         }
     }
@@ -700,30 +688,30 @@ extension AppViewModel {
     /// protein; otherwise a task yielding the outcome (nil when there was no gap to build).
     @discardableResult
     func buildMissingLoops(maxLength: Int = maxBuildableLoopLength, refinement: LoopRefinement = .gpu) -> Task<LoopBuildOutcome?, Never>? {
+        guard !molecules.isMinimizing else { return nil }
         guard let prot = molecules.protein else {
             log.info("[Prep] buildMissingLoops skipped: no protein loaded", category: .prep)
             return nil
         }
 
-        let gaps = ProteinPreparation.detectMissingResidues(in: prot.atoms)
+        let gaps = ProteinPreparation.detectMissingResidues(in: prot.atoms, bonds: prot.bonds)
         guard !gaps.isEmpty else {
             log.success("No missing residues detected -- nothing to build", category: .prep)
             workspace.statusMessage = "No gaps to build"
             return Task { nil }
         }
 
-        molecules.isMinimizing = true
         log.info("Building missing residue loops...", category: .prep)
         workspace.statusMessage = "Building loops..."
 
         let rawContent = molecules.rawPDBContent
         let metalDevice = computeDevice
 
-        return Task {
+        return startPreparation { [self] in
             let outcome = await Self.buildLoops(
                 atoms: prot.atoms, bonds: prot.bonds, gaps: gaps, maxLength: maxLength,
                 rawPDBContent: rawContent, refinement: refinement, metalDevice: metalDevice)
-            defer { molecules.isMinimizing = false }
+            guard !Task.isCancelled, molecules.protein === prot else { return nil }
 
             guard outcome.gapsBuilt > 0 else {
                 log.warn("No gaps could be built (anchors missing or gaps longer than \(maxLength) residues)", category: .prep)
@@ -886,34 +874,7 @@ extension AppViewModel {
         bonds: [Bond],
         isLoopAtom: [Bool]
     ) -> [(Int, Int, Int, Float)] {
-        // Find backbone triplets in loop residues
-        var angles: [(Int, Int, Int, Float)] = []
-
-        // Group loop atoms by residue
-        var residueAtoms: [String: [Int]] = [:]  // "chainID_seq" → [atomIndex]
-        for i in 0..<atoms.count where isLoopAtom[i] {
-            let key = "\(atoms[i].chainID)_\(atoms[i].residueSeq)"
-            residueAtoms[key, default: []].append(i)
-        }
-
-        for (_, indices) in residueAtoms {
-            var nIdx: Int?, caIdx: Int?, cIdx: Int?
-            for idx in indices {
-                let name = atoms[idx].name.trimmingCharacters(in: .whitespaces)
-                switch name {
-                case "N": nIdx = idx
-                case "CA": caIdx = idx
-                case "C": cIdx = idx
-                default: break
-                }
-            }
-            // N-CA-C angle
-            if let n = nIdx, let ca = caIdx, let c = cIdx {
-                angles.append((n, ca, c, 111.2))
-            }
-        }
-
-        return angles
+        LoopBuilder.extractLoopBackboneAngles(atoms: atoms, bonds: bonds, isLoopAtom: isLoopAtom)
     }
 
     nonisolated static func extractLoopOmegaTorsions(
@@ -921,50 +882,7 @@ extension AppViewModel {
         bonds: [Bond],
         isLoopAtom: [Bool]
     ) -> [(Int, Int, Int, Int)] {
-        // Find CA-C-N-CA torsions across peptide bonds in loop
-        var torsions: [(Int, Int, Int, Int)] = []
-
-        // Build adjacency for bond lookup
-        var adj: [Int: Set<Int>] = [:]
-        for bond in bonds {
-            adj[bond.atomIndex1, default: []].insert(bond.atomIndex2)
-            adj[bond.atomIndex2, default: []].insert(bond.atomIndex1)
-        }
-
-        // For each C atom in loop region, find bonded N in next residue
-        for i in 0..<atoms.count where isLoopAtom[i] {
-            let name = atoms[i].name.trimmingCharacters(in: .whitespaces)
-            guard name == "C" else { continue }
-
-            let cIdx = i
-            let cResSeq = atoms[i].residueSeq
-            let cChain = atoms[i].chainID
-
-            // Find CA in same residue
-            guard let caIdx = (0..<atoms.count).first(where: {
-                atoms[$0].name.trimmingCharacters(in: .whitespaces) == "CA" &&
-                atoms[$0].residueSeq == cResSeq &&
-                atoms[$0].chainID == cChain
-            }) else { continue }
-
-            // Find bonded N (next residue)
-            guard let nIdx = adj[cIdx]?.first(where: {
-                atoms[$0].name.trimmingCharacters(in: .whitespaces) == "N" &&
-                atoms[$0].residueSeq == cResSeq + 1 &&
-                atoms[$0].chainID == cChain
-            }) else { continue }
-
-            // Find CA in next residue
-            guard let nextCAIdx = (0..<atoms.count).first(where: {
-                atoms[$0].name.trimmingCharacters(in: .whitespaces) == "CA" &&
-                atoms[$0].residueSeq == cResSeq + 1 &&
-                atoms[$0].chainID == cChain
-            }) else { continue }
-
-            torsions.append((caIdx, cIdx, nIdx, nextCAIdx))
-        }
-
-        return torsions
+        LoopBuilder.extractLoopOmegaTorsions(atoms: atoms, bonds: bonds, isLoopAtom: isLoopAtom)
     }
 
     func analyzeMissingAtoms() {
@@ -1068,6 +986,7 @@ extension AppViewModel {
     /// Returns nil without a protein; otherwise a task that completes once hydrogens are added.
     @discardableResult
     func addHydrogens() -> Task<Void, Never>? {
+        guard !molecules.isMinimizing else { return nil }
         guard let prot = molecules.protein else {
             log.info("[Prep] addHydrogens skipped: no protein loaded", category: .prep)
             return nil
@@ -1076,15 +995,28 @@ extension AppViewModel {
         log.info("Adding all hydrogens (polar + nonpolar) from residue templates...", category: .prep)
         workspace.statusMessage = "Adding hydrogens..."
 
-        return Task {
-            let completed = ProteinPreparation.completePhase23(
-                atoms: prot.atoms,
-                bonds: prot.bonds,
-                pH: molecules.protonationPH
-            )
+        let atoms = prot.atoms
+        let bonds = prot.bonds
+        let name = prot.name
+        let title = prot.title
+        let secondaryStructure = prot.secondaryStructureAssignments
+        let pH = molecules.protonationPH
+        let device = computeDevice
 
-            let mol = Molecule(name: prot.name, atoms: completed.atoms, bonds: completed.bonds, title: prot.title)
-            mol.secondaryStructureAssignments = prot.secondaryStructureAssignments
+        return startPreparation { [self] in
+            guard !Task.isCancelled else { return }
+            let completed = await Task.detached(priority: .userInitiated) {
+                ProteinPreparation.completePhase23(
+                    atoms: atoms,
+                    bonds: bonds,
+                    pH: pH,
+                    device: device
+                )
+            }.value
+
+            guard !Task.isCancelled, molecules.protein === prot else { return }
+            let mol = Molecule(name: name, atoms: completed.atoms, bonds: completed.bonds, title: title)
+            mol.secondaryStructureAssignments = secondaryStructure
             molecules.protein = mol
             protonationStates = completed.protonation
             pushToRenderer()
@@ -1118,11 +1050,11 @@ extension AppViewModel {
     /// pH). Returns nil without a protonated protein; otherwise a task yielding the report.
     @discardableResult
     func optimizeHydrogenBondNetwork() -> Task<HBondNetworkOptimizer.NetworkReport, Never>? {
+        guard !molecules.isMinimizing else { return nil }
         guard let prot = molecules.protein, prot.atoms.contains(where: { $0.element == .H }) else {
             log.warn("[Prep] H-bond optimization needs a protonated protein — add hydrogens first", category: .prep)
             return nil
         }
-        molecules.isMinimizing = true
         workspace.statusMessage = "Optimizing H-bond network..."
         let atoms = prot.atoms
         let bonds = prot.bonds
@@ -1130,7 +1062,7 @@ extension AppViewModel {
         let known = protonationStates
         let device = computeDevice
 
-        return Task {
+        return startPreparation { [self] in
             let network = await Task.detached(priority: .userInitiated) {
                 let predictions = known.isEmpty
                     ? Protonation.predictResidueStates(atoms: atoms, bonds: bonds, pH: pH)
@@ -1138,6 +1070,7 @@ extension AppViewModel {
                 return HBondNetworkOptimizer.optimizeNetwork(
                     atoms: atoms, bonds: bonds, predictions: predictions, device: device)
             }.value
+            guard !Task.isCancelled, molecules.protein === prot else { return network.report }
 
             let mol = Molecule(name: prot.name, atoms: network.atoms, bonds: network.bonds, title: prot.title)
             mol.secondaryStructureAssignments = prot.secondaryStructureAssignments
@@ -1152,7 +1085,6 @@ extension AppViewModel {
                 String(format: "%.1f", report.totalEnergyImprovement) + " improvement"
             )
             workspace.statusMessage = "H-bond network optimized"
-            molecules.isMinimizing = false
             return report
         }
     }
@@ -1163,6 +1095,7 @@ extension AppViewModel {
     /// otherwise a task yielding the packing report.
     @discardableResult
     func packSidechains(_ scope: SidechainPackingScope) -> Task<FASPRSidechainPacker.PackingReport, Never>? {
+        guard !molecules.isMinimizing else { return nil }
         guard let prot = molecules.protein else {
             log.info("[Prep] packSidechains skipped: no protein loaded", category: .prep)
             return nil
@@ -1175,13 +1108,12 @@ extension AppViewModel {
             log.error("[Prep] Dunbrack rotamer library is not available", category: .prep)
             return nil
         }
-        molecules.isMinimizing = true
         workspace.statusMessage = "Packing side chains..."
         let atoms = prot.atoms
         let bonds = prot.bonds
         let device = computeDevice
 
-        return Task {
+        return startPreparation { [self] in
             let packed = await Task.detached(priority: .userInitiated) {
                 switch scope {
                 case .incomplete:
@@ -1201,6 +1133,7 @@ extension AppViewModel {
                         onlyIncomplete: true, reconstructedResidueKeys: keys)
                 }
             }.value
+            guard !Task.isCancelled, molecules.protein === prot else { return packed.report }
 
             let mol = Molecule(name: prot.name, atoms: packed.atoms, bonds: packed.bonds, title: prot.title)
             mol.secondaryStructureAssignments = prot.secondaryStructureAssignments
@@ -1218,7 +1151,6 @@ extension AppViewModel {
                 log.info("No side chains needed packing", category: .prep)
                 workspace.statusMessage = "No side chains packed"
             }
-            molecules.isMinimizing = false
             return packed.report
         }
     }
@@ -1229,6 +1161,7 @@ extension AppViewModel {
     /// protein or Metal device; otherwise a task yielding the minimiser output.
     @discardableResult
     func minimizeProtein(maxIterations: Int) -> Task<PreparationMinimizer.MinimizationOutput, Never>? {
+        guard !molecules.isMinimizing else { return nil }
         guard let prot = molecules.protein else {
             log.info("[Prep] minimizeProtein skipped: no protein loaded", category: .prep)
             return nil
@@ -1237,12 +1170,11 @@ extension AppViewModel {
             log.error("[Prep] Restrained minimization needs a Metal device", category: .prep)
             return nil
         }
-        molecules.isMinimizing = true
         workspace.statusMessage = "Minimizing protein..."
         let atoms = prot.atoms
         let bonds = prot.bonds
 
-        return Task {
+        return startPreparation { [self] in
             let result = await Task.detached(priority: .userInitiated) {
                 let regions: [PreparationMinimizer.AtomRegion] = atoms.map { atom in
                     if atom.element == .H { return .hydrogen }
@@ -1254,6 +1186,7 @@ extension AppViewModel {
                     maxIterations: maxIterations
                 )
             }.value
+            guard !Task.isCancelled, molecules.protein === prot else { return result }
 
             var minimized = atoms
             for i in 0..<min(result.positions.count, minimized.count) {
@@ -1269,7 +1202,6 @@ extension AppViewModel {
                 "\(result.iterations) iteration(s)\(result.converged ? ", converged" : ", not converged")"
             )
             workspace.statusMessage = "Protein minimized"
-            molecules.isMinimizing = false
             return result
         }
     }
@@ -1281,10 +1213,7 @@ extension AppViewModel {
     @discardableResult
     func assignCharges() -> Task<Bool, Never>? {
         let method = docking.chargeMethod
-        if method == .gasteiger {
-            return assignGasteigerCharges()
-        }
-
+        guard !molecules.isMinimizing else { return nil }
         guard let prot = molecules.protein else {
             log.info("[Prep] assignCharges skipped: no protein loaded", category: .prep)
             return nil
@@ -1292,79 +1221,85 @@ extension AppViewModel {
         log.info("Computing \(method.rawValue) charges...", category: .prep)
         workspace.statusMessage = "Computing \(method.rawValue) charges..."
 
-        return Task {
-            do {
-                let calculator = ChargeCalculatorFactory.calculator(for: method, device: computeDevice)
-                let charges = try await calculator.computeCharges(
-                    atoms: prot.atoms, bonds: prot.bonds, totalCharge: 0
-                )
-
-                var updatedAtoms = prot.atoms
-                for i in 0..<min(charges.count, updatedAtoms.count) {
-                    updatedAtoms[i].charge = charges[i]
-                }
-
-                let mol = Molecule(name: prot.name, atoms: updatedAtoms, bonds: prot.bonds, title: prot.title)
-                mol.secondaryStructureAssignments = prot.secondaryStructureAssignments
-                molecules.protein = mol
-                pushToRenderer()
-
-                let nonZero = charges.filter { abs($0) > 0.001 }.count
-                recordPreparation("Assign charges", "\(method.rawValue) charges assigned: \(nonZero)/\(charges.count) non-zero")
-                workspace.statusMessage = "\(method.rawValue) charges assigned"
-
-                molecules.preparationReport = ProteinPreparation.analyze(
-                    atoms: updatedAtoms, bonds: prot.bonds
-                )
-                return true
-            } catch {
-                log.warn("Charge calculation failed: \(error.localizedDescription)", category: .prep)
+        return startPreparation { [self] in
+            let result = await ProteinPreparation.assignPartialCharges(
+                atoms: prot.atoms, bonds: prot.bonds, method: method, device: computeDevice)
+            guard !Task.isCancelled, molecules.protein === prot else { return false }
+            guard result.assigned else {
                 workspace.statusMessage = "Charge calculation failed"
                 return false
             }
+            let mol = Molecule(name: prot.name, atoms: result.atoms, bonds: prot.bonds, title: prot.title)
+            mol.secondaryStructureAssignments = prot.secondaryStructureAssignments
+            molecules.protein = mol
+            pushToRenderer()
+            recordPreparation("Assign charges", "\(method.rawValue) charges assigned to \(result.atoms.count) atoms")
+            workspace.statusMessage = "\(method.rawValue) charges assigned"
+            molecules.preparationReport = ProteinPreparation.analyze(atoms: result.atoms, bonds: prot.bonds)
+            return true
         }
     }
 
+    // MARK: - Coupled Protein–Ligand Protonation
+
+    /// Jointly optimize protonation states of active-site protein residues and the placed 3D ligand.
     @discardableResult
-    func assignGasteigerCharges() -> Task<Bool, Never>? {
-        guard let prot = molecules.protein else {
-            log.info("[Prep] assignGasteigerCharges skipped: no protein loaded", category: .prep)
+    func optimizeCoupledProtonation(
+        pH: Double? = nil,
+        cutoff: Float = 6.5,
+        apply: Bool = true
+    ) async -> CoupledProtonationReport? {
+        guard let protein = molecules.protein, let ligand = molecules.ligand else {
+            log.warn("Coupled protonation requires both a protein and a placed 3D ligand", category: .prep)
             return nil
         }
-        log.info("Computing Gasteiger charges via RDKit...", category: .prep)
-        workspace.statusMessage = "Computing charges..."
+        let targetPH = pH ?? Double(molecules.protonationPH)
+        let ligWithSmiles = ensureLigandHasSMILES(ligand)
+        let protAtoms = protein.atoms
+        let ligName = ligWithSmiles.name
+        let ligAtoms = ligWithSmiles.atoms
+        let ligBonds = ligWithSmiles.bonds
+        let ligSMILES = ligWithSmiles.smiles
 
-        guard let pdbContent = molecules.rawPDBContent else {
-            log.warn("[Prep] No raw PDB content available for Gasteiger charges", category: .prep)
-            return nil
-        }
-
-        return Task {
-            let result = await Task.detached {
-                RDKitBridge.computeChargesPDB(pdbContent: pdbContent)
-            }.value
-
-            if let data = result {
-                let merged = mergeProteinAtoms(currentAtoms: prot.atoms, sourceAtoms: data.atoms) { current, source in
-                    current.charge = source.charge
-                }
-                let updated = applyElectrostaticFallback(to: merged.atoms)
-                molecules.protein = Molecule(name: prot.name, atoms: updated, bonds: prot.bonds, title: prot.title)
-                molecules.protein?.secondaryStructureAssignments = prot.secondaryStructureAssignments
-                pushToRenderer()
-                let charged = updated.filter { abs($0.charge) > 0.001 }.count
-                recordPreparation("Assign charges", "Gasteiger charges assigned: \(charged)/\(updated.count) atoms with non-zero charge (\(merged.matchedCount) matched)")
-                workspace.statusMessage = "\(charged) atoms charged"
-            } else {
-                log.error("RDKit charge computation returned nil", category: .prep)
-                workspace.statusMessage = "Charge computation failed"
-            }
-
-            molecules.preparationReport = ProteinPreparation.analyze(
-                atoms: molecules.protein?.atoms ?? prot.atoms,
-                bonds: molecules.protein?.bonds ?? prot.bonds
+        workspace.statusMessage = String(format: "Optimizing coupled protonation (pH %.1f)…", targetPH)
+        let report = await Task.detached(priority: .userInitiated) {
+            CoupledProtonationOptimizer.optimize(
+                proteinAtoms: protAtoms,
+                ligandName: ligName,
+                ligandAtoms: ligAtoms,
+                ligandBonds: ligBonds,
+                ligandSMILES: ligSMILES,
+                pH: targetPH,
+                cutoff: cutoff
             )
-            return result != nil
+        }.value
+
+        guard !Task.isCancelled, molecules.protein === protein, molecules.ligand === ligand else { return nil }
+        guard let report else {
+            workspace.statusMessage = "Coupled protonation failed"
+            log.warn("Coupled protonation failed — check protein and ligand 3D coordinates", category: .prep)
+            return nil
         }
+
+        if apply && !report.residueShifts.isEmpty {
+            let updatedAtoms = CoupledProtonationOptimizer.applyShifts(report.residueShifts, to: protein.atoms)
+            let updatedProt = Molecule(name: protein.name, atoms: updatedAtoms, bonds: protein.bonds, title: protein.title)
+            updatedProt.secondaryStructureAssignments = protein.secondaryStructureAssignments
+            molecules.protein = updatedProt
+            pushToRenderer()
+            molecules.preparationReport = ProteinPreparation.analyze(atoms: updatedAtoms, bonds: protein.bonds)
+        }
+
+        let shiftSummary = report.residueShifts.isEmpty
+            ? "no residue shifts"
+            : "\(report.residueShifts.count) residue shift(s)"
+        recordPreparation(
+            "Coupled protonation",
+            String(format: "pH %.1f: ligand '%@' (%+d), %@, ΔG_stab = %.2f kcal/mol",
+                   report.pH, report.optimalLigandLabel, report.ligandNetCharge,
+                   shiftSummary, report.stabilizationVsUncoupledKcal)
+        )
+        workspace.statusMessage = "Coupled protonation: \(shiftSummary)"
+        return report
     }
 }

@@ -352,39 +352,67 @@ constant int triTable[256][16] = {
 // MARK: - Signed Distance Field for Connolly / SES Surface
 // ============================================================================
 
+constant uint kSurfTileSize = 256u;
+
 /// Compute the probe-inflated distance field for the Connolly surface mode.
 /// Field value at point P = -min over all atoms of (|P - atom_center| - vdw_radius - probe_radius).
 /// The sign is stored inside-positive (positive = inside, negative = outside, isosurface at 0)
 /// so it follows the same convention as the Gaussian field: the marching-cubes kernels treat
 /// `v >= iso` as inside and orient normals along -grad, which must point outward for lighting.
-/// Each thread processes one grid point.
+/// Uses cooperative threadgroup tiling and exact squared-distance culling to skip sqrt().
 kernel void computeDistanceField(
     device float               *distanceField [[buffer(0)]],
-    constant SurfaceAtom       *atoms         [[buffer(1)]],
+    device const SurfaceAtom   *atoms         [[buffer(1)]],
     constant SurfaceGridParams &params        [[buffer(2)]],
-    uint                        tid           [[thread_position_in_grid]])
+    uint                        tid           [[thread_position_in_grid]],
+    uint                        lid           [[thread_position_in_threadgroup]],
+    uint                        tgSize        [[threads_per_threadgroup]])
 {
-    if (tid >= params.totalPoints) return;
+    threadgroup float4 tilePosRad[kSurfTileSize];
 
-    uint nx = params.dims.x;
-    uint ny = params.dims.y;
-    uint iz = tid / (nx * ny);
-    uint iy = (tid - iz * nx * ny) / nx;
-    uint ix = tid - iz * nx * ny - iy * nx;
-
-    float3 gridPos = float3(params.origin) + float3(float(ix), float(iy), float(iz)) * params.spacing;
+    bool active = (tid < params.totalPoints);
+    float3 gridPos = float3(0.0f);
+    if (active) {
+        uint nx = params.dims.x;
+        uint ny = params.dims.y;
+        uint plane = nx * ny;
+        uint iz = tid / plane;
+        uint rem = tid - iz * plane;
+        uint iy = rem / nx;
+        uint ix = rem - iy * nx;
+        gridPos = float3(params.origin) + float3(float(ix), float(iy), float(iz)) * params.spacing;
+    }
 
     float probe = params.probeRadius;
     float minDist = 1e10f;
+    uint numAtoms = params.numAtoms;
 
-    for (uint i = 0; i < params.numAtoms; i++) {
-        float3 atomPos = float3(atoms[i].position);
-        float dist = length(gridPos - atomPos);
-        float sdf = dist - atoms[i].vdwRadius - probe;
-        minDist = min(minDist, sdf);
+    for (uint base = 0u; base < numAtoms; base += kSurfTileSize) {
+        uint tileLen = min(kSurfTileSize, numAtoms - base);
+        for (uint k = lid; k < tileLen; k += tgSize) {
+            SurfaceAtom a = atoms[base + k];
+            tilePosRad[k] = float4(float3(a.position), a.vdwRadius + probe);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (active) {
+            for (uint k = 0u; k < tileLen; k++) {
+                float4 ap = tilePosRad[k];
+                float bound = minDist + ap.w;
+                if (bound <= 0.0f) continue;
+                float3 diff = gridPos - ap.xyz;
+                float distSq = dot(diff, diff);
+                if (distSq < bound * bound) {
+                    minDist = sqrt(distSq) - ap.w;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    distanceField[tid] = -minDist;
+    if (active) {
+        distanceField[tid] = -minDist;
+    }
 }
 
 // ============================================================================
@@ -392,42 +420,116 @@ kernel void computeDistanceField(
 // ============================================================================
 
 /// Compute Gaussian scalar field for molecular surface.
-/// Each thread processes one grid point.
+/// Uses threadgroup AABB culling + SIMD-compacted atom tiling.
 kernel void computeGaussianField(
     device float               *scalarField  [[buffer(0)]],
-    constant SurfaceAtom       *atoms        [[buffer(1)]],
+    device const SurfaceAtom   *atoms        [[buffer(1)]],
     constant SurfaceGridParams &params       [[buffer(2)]],
-    uint                        tid          [[thread_position_in_grid]])
+    uint                        tid          [[thread_position_in_grid]],
+    uint                        lid          [[thread_position_in_threadgroup]],
+    uint                        tgSize       [[threads_per_threadgroup]],
+    uint                        simdLane     [[thread_index_in_simdgroup]],
+    uint                        simdGroup    [[simdgroup_index_in_threadgroup]])
 {
-    if (tid >= params.totalPoints) return;
+    threadgroup float4 tilePosRad[kSurfTileSize];
+    threadgroup float3 tgMinSG[32];
+    threadgroup float3 tgMaxSG[32];
+    threadgroup atomic_uint tgTileCount;
 
-    uint nx = params.dims.x;
-    uint ny = params.dims.y;
-    uint iz = tid / (nx * ny);
-    uint iy = (tid - iz * nx * ny) / nx;
-    uint ix = tid - iz * nx * ny - iy * nx;
-
-    float3 gridPos = float3(params.origin) + float3(float(ix), float(iy), float(iz)) * params.spacing;
-
-    float fieldValue = 0.0f;
-    float alpha = 2.0f;
-    float cutoff = 8.0f;
-    float cutoffSq = cutoff * cutoff;
-
-    for (uint i = 0; i < params.numAtoms; i++) {
-        float3 atomPos = float3(atoms[i].position);
-        float3 diff = gridPos - atomPos;
-        float distSq = dot(diff, diff);
-
-        if (distSq > cutoffSq) continue;
-
-        float dist = sqrt(distSq);
-        float vdwR = atoms[i].vdwRadius;
-        float dr = dist - vdwR;
-        fieldValue += exp(-alpha * dr * dr);
+    bool active = (tid < params.totalPoints);
+    float3 gridPos = float3(0.0f);
+    if (active) {
+        uint nx = params.dims.x;
+        uint ny = params.dims.y;
+        uint plane = nx * ny;
+        uint iz = tid / plane;
+        uint rem = tid - iz * plane;
+        uint iy = rem / nx;
+        uint ix = rem - iy * nx;
+        gridPos = float3(params.origin) + float3(float(ix), float(iy), float(iz)) * params.spacing;
     }
 
-    scalarField[tid] = fieldValue;
+    float3 myMin = active ? gridPos : float3(1e30f);
+    float3 myMax = active ? gridPos : float3(-1e30f);
+    float3 sgMin = simd_min(myMin);
+    float3 sgMax = simd_max(myMax);
+    if (simdLane == 0u) {
+        tgMinSG[simdGroup] = sgMin;
+        tgMaxSG[simdGroup] = sgMax;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (lid == 0u) {
+        uint numSG = (tgSize + 31u) >> 5;
+        float3 bMin = tgMinSG[0];
+        float3 bMax = tgMaxSG[0];
+        for (uint s = 1u; s < numSG; s++) {
+            bMin = min(bMin, tgMinSG[s]);
+            bMax = max(bMax, tgMaxSG[s]);
+        }
+        tgMinSG[0] = bMin;
+        tgMaxSG[0] = bMax;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float3 boxMin = tgMinSG[0];
+    float3 boxMax = tgMaxSG[0];
+
+    float fieldValue = 0.0f;
+    const float negAlpha = -2.0f;
+    const float cutoffSq = 64.0f; // 8.0 * 8.0
+    uint numAtoms = params.numAtoms;
+
+    for (uint base = 0u; base < numAtoms; base += kSurfTileSize) {
+        uint tileLen = min(kSurfTileSize, numAtoms - base);
+        if (lid == 0u) {
+            atomic_store_explicit(&tgTileCount, 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kBase = 0u; kBase < tileLen; kBase += tgSize) {
+            uint k = kBase + lid;
+            bool keep = false;
+            float4 val = float4(0.0f);
+            if (k < tileLen) {
+                SurfaceAtom a = atoms[base + k];
+                float3 ap = float3(a.position);
+                float3 d = ap - clamp(ap, boxMin, boxMax);
+                if (dot(d, d) <= cutoffSq) {
+                    keep = true;
+                    val = float4(ap, a.vdwRadius);
+                }
+            }
+            uint localOff = simd_prefix_exclusive_sum(keep ? 1u : 0u);
+            uint sgTotal = simd_sum(keep ? 1u : 0u);
+            uint sgBase = 0u;
+            if (simdLane == 0u && sgTotal > 0u) {
+                sgBase = atomic_fetch_add_explicit(&tgTileCount, sgTotal, memory_order_relaxed);
+            }
+            sgBase = simd_broadcast_first(sgBase);
+            if (keep) {
+                tilePosRad[sgBase + localOff] = val;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint nTile = atomic_load_explicit(&tgTileCount, memory_order_relaxed);
+        if (active) {
+            for (uint k = 0u; k < nTile; k++) {
+                float4 ap = tilePosRad[k];
+                float3 diff = gridPos - ap.xyz;
+                float distSq = dot(diff, diff);
+                if (distSq > cutoffSq) continue;
+                float dr = sqrt(distSq) - ap.w;
+                fieldValue += exp(negAlpha * dr * dr);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (active) {
+        scalarField[tid] = fieldValue;
+    }
 }
 
 // ============================================================================
@@ -461,19 +563,20 @@ inline float3 computeGradient(
     uint izm = iz > 0 ? iz - 1 : 0;
     uint izp = iz < nz - 1 ? iz + 1 : nz - 1;
 
-    float dx = field[iz * nx * ny + iy * nx + ixp] - field[iz * nx * ny + iy * nx + ixm];
-    float dy = field[iz * nx * ny + iyp * nx + ix] - field[iz * nx * ny + iym * nx + ix];
-    float dz = field[izp * nx * ny + iy * nx + ix] - field[izm * nx * ny + iy * nx + ix];
+    uint plane = nx * ny;
+    uint zOff = iz * plane;
+    uint yOff = iy * nx;
+    float dx = field[zOff + yOff + ixp] - field[zOff + yOff + ixm];
+    float dy = field[zOff + iyp * nx + ix] - field[zOff + iym * nx + ix];
+    float dz = field[izp * plane + yOff + ix] - field[izm * plane + yOff + ix];
 
     float3 grad = float3(dx, dy, dz);
-    float len = length(grad);
-    return len > 1e-8f ? -grad / len : float3(0.0f, 1.0f, 0.0f);
+    float lenSq = dot(grad, grad);
+    return lenSq > 1e-16f ? -grad * rsqrt(lenSq) : float3(0.0f, 1.0f, 0.0f);
 }
 
 /// Compute positions and normals of the isosurface crossings on the voxel edges flagged in
-/// `edges`. Every crossing lies on a voxel edge, so its normal is the linear blend of the
-/// two corner gradients at the same parameter t used for the position. The 8 corner
-/// gradients are evaluated once per voxel and shared by all (up to 12) crossings.
+/// `edges`. Only evaluates corner gradients for corners actually referenced by active edges.
 inline void computeEdgeVertices(
     device const float *field,
     thread const float *v,
@@ -484,22 +587,31 @@ inline void computeEdgeVertices(
     thread float3 *edgeVerts,
     thread float3 *edgeNormals)
 {
-    float3 cornerNormals[8];
-    for (uint c = 0; c < 8; c++) {
-        uint3 o = uint3(kCornerOffsets[c]);
-        cornerNormals[c] = computeGradient(field, ix + o.x, iy + o.y, iz + o.z, nx, ny, nz);
+    uint cornerMask = 0u;
+    for (uint e = 0u; e < 12u; e++) {
+        if ((edges & (1u << e)) != 0u) {
+            cornerMask |= (1u << kEdgeCorners[e].x) | (1u << kEdgeCorners[e].y);
+        }
     }
 
-    for (uint e = 0; e < 12; e++) {
-        if ((edges & (1u << e)) == 0) continue;
+    float3 cornerNormals[8];
+    for (uint c = 0u; c < 8u; c++) {
+        if ((cornerMask & (1u << c)) != 0u) {
+            uint3 o = uint3(kCornerOffsets[c]);
+            cornerNormals[c] = computeGradient(field, ix + o.x, iy + o.y, iz + o.z, nx, ny, nz);
+        }
+    }
+
+    for (uint e = 0u; e < 12u; e++) {
+        if ((edges & (1u << e)) == 0u) continue;
         uint a = kEdgeCorners[e].x;
         uint b = kEdgeCorners[e].y;
         // A flagged edge has exactly one corner >= iso, so v[a] != v[b].
         float t = clamp((iso - v[a]) / (v[b] - v[a]), 0.0f, 1.0f);
         edgeVerts[e] = mix(p[a], p[b], t);
         float3 n = mix(cornerNormals[a], cornerNormals[b], t);
-        float len = length(n);
-        edgeNormals[e] = len > 1e-8f ? n / len : float3(0.0f, 1.0f, 0.0f);
+        float lenSq = dot(n, n);
+        edgeNormals[e] = lenSq > 1e-16f ? n * rsqrt(lenSq) : float3(0.0f, 1.0f, 0.0f);
     }
 }
 
@@ -613,70 +725,78 @@ kernel void marchingCubesSinglePass(
 // MARK: - Two-Pass Marching Cubes (Count + Emit)
 // ============================================================================
 
-/// Pass 1: Count triangles per voxel. Each thread processes one voxel, determines
-/// its cube index, counts the number of triangles from the triTable, and writes
-/// that count to triCountPerVoxel[tid]. Also atomically adds to a single global
-/// total counter (one atomic per voxel, not per triangle — much less contention).
+/// Pass 1: Count triangles per voxel. Aggregates triangle counts across each
+/// threadgroup (via SIMDgroup + TG reduction) so only ONE global atomic is issued
+/// per non-empty threadgroup instead of one per voxel.
 kernel void marchingCubesCount(
     device const float         *scalarField       [[buffer(0)]],
     device uint                *triCountPerVoxel  [[buffer(1)]],
     device atomic_uint         *globalTriCount    [[buffer(2)]],
     constant SurfaceGridParams &params            [[buffer(3)]],
-    uint                        tid               [[thread_position_in_grid]])
+    uint                        tid               [[thread_position_in_grid]],
+    uint                        lid               [[thread_position_in_threadgroup]],
+    uint                        tgSize            [[threads_per_threadgroup]],
+    uint                        simdLane          [[thread_index_in_simdgroup]],
+    uint                        simdGroup         [[simdgroup_index_in_threadgroup]])
 {
+    threadgroup uint tgSGCounts[32];
+
     uint nx = params.dims.x;
     uint ny = params.dims.y;
 
-    uint voxelNx = nx - 1;
-    uint voxelNy = ny - 1;
-    uint voxelNz = params.dims.z - 1;
+    uint voxelNx = nx - 1u;
+    uint voxelNy = ny - 1u;
+    uint voxelNz = params.dims.z - 1u;
     uint totalVoxels = voxelNx * voxelNy * voxelNz;
 
-    if (tid >= totalVoxels) {
-        return;
+    uint numTris = 0u;
+
+    if (tid < totalVoxels) {
+        uint vPlane = voxelNx * voxelNy;
+        uint iz = tid / vPlane;
+        uint rem = tid - iz * vPlane;
+        uint iy = rem / voxelNx;
+        uint ix = rem - iy * voxelNx;
+
+        float iso = params.isovalue;
+        uint plane = nx * ny;
+        uint base0 = iz * plane + iy * nx + ix;
+        uint base1 = base0 + plane;
+
+        uint cubeIndex = 0u;
+        if (scalarField[base0]          >= iso) cubeIndex |= 1u;
+        if (scalarField[base0 + 1u]     >= iso) cubeIndex |= 2u;
+        if (scalarField[base0 + nx + 1u]>= iso) cubeIndex |= 4u;
+        if (scalarField[base0 + nx]     >= iso) cubeIndex |= 8u;
+        if (scalarField[base1]          >= iso) cubeIndex |= 16u;
+        if (scalarField[base1 + 1u]     >= iso) cubeIndex |= 32u;
+        if (scalarField[base1 + nx + 1u]>= iso) cubeIndex |= 64u;
+        if (scalarField[base1 + nx]     >= iso) cubeIndex |= 128u;
+
+        if (edgeTable[cubeIndex] != 0u) {
+            for (int i = 0; triTable[cubeIndex][i] != -1; i += 3) {
+                numTris++;
+            }
+        }
+        triCountPerVoxel[tid] = numTris;
     }
 
-    uint iz = tid / (voxelNx * voxelNy);
-    uint iy = (tid - iz * voxelNx * voxelNy) / voxelNx;
-    uint ix = tid - iz * voxelNx * voxelNy - iy * voxelNx;
-
-    float iso = params.isovalue;
-
-    // 8 corner values of this voxel
-    float v[8];
-    v[0] = scalarField[ iz      * nx * ny +  iy      * nx + ix    ];
-    v[1] = scalarField[ iz      * nx * ny +  iy      * nx + ix + 1];
-    v[2] = scalarField[ iz      * nx * ny + (iy + 1) * nx + ix + 1];
-    v[3] = scalarField[ iz      * nx * ny + (iy + 1) * nx + ix    ];
-    v[4] = scalarField[(iz + 1) * nx * ny +  iy      * nx + ix    ];
-    v[5] = scalarField[(iz + 1) * nx * ny +  iy      * nx + ix + 1];
-    v[6] = scalarField[(iz + 1) * nx * ny + (iy + 1) * nx + ix + 1];
-    v[7] = scalarField[(iz + 1) * nx * ny + (iy + 1) * nx + ix    ];
-
-    // Build cube index from corner signs
-    uint cubeIndex = 0;
-    if (v[0] >= iso) cubeIndex |= 1;
-    if (v[1] >= iso) cubeIndex |= 2;
-    if (v[2] >= iso) cubeIndex |= 4;
-    if (v[3] >= iso) cubeIndex |= 8;
-    if (v[4] >= iso) cubeIndex |= 16;
-    if (v[5] >= iso) cubeIndex |= 32;
-    if (v[6] >= iso) cubeIndex |= 64;
-    if (v[7] >= iso) cubeIndex |= 128;
-
-    if (edgeTable[cubeIndex] == 0) {
-        triCountPerVoxel[tid] = 0;
-        return;
+    uint sgSum = simd_sum(numTris);
+    if (simdLane == 0u) {
+        tgSGCounts[simdGroup] = sgSum;
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Count triangles from triTable
-    uint numTris = 0;
-    for (int i = 0; triTable[cubeIndex][i] != -1; i += 3) {
-        numTris++;
+    if (lid == 0u) {
+        uint numSG = (tgSize + 31u) >> 5;
+        uint tgTotal = 0u;
+        for (uint s = 0u; s < numSG; s++) {
+            tgTotal += tgSGCounts[s];
+        }
+        if (tgTotal > 0u) {
+            atomic_fetch_add_explicit(globalTriCount, tgTotal, memory_order_relaxed);
+        }
     }
-
-    triCountPerVoxel[tid] = numTris;
-    atomic_fetch_add_explicit(globalTriCount, numTris, memory_order_relaxed);
 }
 
 /// Pass 2: Emit triangles using prefix-sum offsets. Each thread processes one voxel,
@@ -790,52 +910,119 @@ kernel void marchingCubesEmit(
 
 /// Compute electrostatic potential (ESP) values for surface vertices using
 /// Coulomb's law with distance-dependent dielectric (Mehler-Solmajer model).
-/// Each thread processes one vertex.
+/// Uses threadgroup AABB culling + SIMD-compacted atom tiling.
 kernel void computeSurfaceESPValues(
     device SurfaceVertex       *vertices    [[buffer(0)]],
-    constant SurfaceAtom       *atoms       [[buffer(1)]],
+    device const SurfaceAtom   *atoms       [[buffer(1)]],
     constant SurfaceGridParams &params      [[buffer(2)]],
     device const uint          *vertexCount [[buffer(3)]],
     device float               *outValues   [[buffer(4)]],
-    uint                        tid         [[thread_position_in_grid]])
+    uint                        tid         [[thread_position_in_grid]],
+    uint                        lid         [[thread_position_in_threadgroup]],
+    uint                        tgSize      [[threads_per_threadgroup]],
+    uint                        simdLane    [[thread_index_in_simdgroup]],
+    uint                        simdGroup   [[simdgroup_index_in_threadgroup]])
 {
+    threadgroup float4 tilePosQ[kSurfTileSize];
+    threadgroup float3 tgMinSG[32];
+    threadgroup float3 tgMaxSG[32];
+    threadgroup atomic_uint tgTileCount;
+
     uint numVerts = vertexCount[0];
-    if (tid >= numVerts) return;
+    bool active = (tid < numVerts);
+    float3 vertPos = active ? float3(vertices[tid].position) : float3(0.0f);
 
-    float3 vertPos = float3(vertices[tid].position);
+    float3 myMin = active ? vertPos : float3(1e30f);
+    float3 myMax = active ? vertPos : float3(-1e30f);
+    float3 sgMin = simd_min(myMin);
+    float3 sgMax = simd_max(myMax);
+    if (simdLane == 0u) {
+        tgMinSG[simdGroup] = sgMin;
+        tgMaxSG[simdGroup] = sgMax;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (lid == 0u) {
+        uint numSG = (tgSize + 31u) >> 5;
+        float3 bMin = tgMinSG[0];
+        float3 bMax = tgMaxSG[0];
+        for (uint s = 1u; s < numSG; s++) {
+            bMin = min(bMin, tgMinSG[s]);
+            bMax = max(bMax, tgMaxSG[s]);
+        }
+        tgMinSG[0] = bMin;
+        tgMaxSG[0] = bMax;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float3 boxMin = tgMinSG[0];
+    float3 boxMax = tgMaxSG[0];
+
     float esp = 0.0f;
-    float cutoff = 20.0f;
-    float cutoffSq = cutoff * cutoff;
-
-    // Coulomb constant in kcal*Angstrom/(mol*e^2)
+    const float cutoffSq = 400.0f; // 20.0 * 20.0
     const float kCoulomb = 332.06f;
+    // Mehler & Solmajer 1991 constants hoisted out of inner loop
+    const float A = -8.5525f;
+    const float B = 78.4f - A;
+    const float kMS = 7.7839f;
+    const float negLambdaB = -0.003627f * B;
+    uint numAtoms = params.numAtoms;
 
-    for (uint i = 0; i < params.numAtoms; i++) {
-        float q = atoms[i].charge;
-        if (abs(q) < 1e-6f) continue;
+    for (uint base = 0u; base < numAtoms; base += kSurfTileSize) {
+        uint tileLen = min(kSurfTileSize, numAtoms - base);
+        if (lid == 0u) {
+            atomic_store_explicit(&tgTileCount, 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        float3 atomPos = float3(atoms[i].position);
-        float3 diff = vertPos - atomPos;
-        float distSq = dot(diff, diff);
+        for (uint kBase = 0u; kBase < tileLen; kBase += tgSize) {
+            uint k = kBase + lid;
+            bool keep = false;
+            float4 val = float4(0.0f);
+            if (k < tileLen) {
+                SurfaceAtom a = atoms[base + k];
+                float q = a.charge;
+                if (abs(q) >= 1e-6f) {
+                    float3 ap = float3(a.position);
+                    float3 d = ap - clamp(ap, boxMin, boxMax);
+                    if (dot(d, d) <= cutoffSq) {
+                        keep = true;
+                        val = float4(ap, q);
+                    }
+                }
+            }
+            uint localOff = simd_prefix_exclusive_sum(keep ? 1u : 0u);
+            uint sgTotal = simd_sum(keep ? 1u : 0u);
+            uint sgBase = 0u;
+            if (simdLane == 0u && sgTotal > 0u) {
+                sgBase = atomic_fetch_add_explicit(&tgTileCount, sgTotal, memory_order_relaxed);
+            }
+            sgBase = simd_broadcast_first(sgBase);
+            if (keep) {
+                tilePosQ[sgBase + localOff] = val;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (distSq > cutoffSq) continue;
+        uint nTile = atomic_load_explicit(&tgTileCount, memory_order_relaxed);
+        if (active) {
+            for (uint k = 0u; k < nTile; k++) {
+                float4 ap = tilePosQ[k];
+                float3 diff = vertPos - ap.xyz;
+                float distSq = dot(diff, diff);
+                if (distSq > cutoffSq) continue;
 
-        float dist = max(sqrt(distSq), 0.5f);
-
-        // Distance-dependent dielectric (Mehler-Solmajer sigmoidal model)
-        // eps(r) = A + B / (1 + k * exp(-lambda * B * r))
-        // Parameters from Mehler & Solmajer 1991
-        float A = -8.5525f;
-        float B = 78.4f - A; // B = epsilon_solvent - A
-        float k = 7.7839f;
-        float lambda = 0.003627f;
-        float eps = A + B / (1.0f + k * exp(-lambda * B * dist));
-        eps = max(eps, 1.0f); // clamp to avoid division issues
-
-        esp += kCoulomb * q / (eps * dist);
+                float dist = max(sqrt(distSq), 0.5f);
+                float eps = max(A + B / (1.0f + kMS * exp(negLambdaB * dist)), 1.0f);
+                esp += (kCoulomb * ap.w) / (eps * dist);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    outValues[tid] = esp;
+    if (active) {
+        outValues[tid] = esp;
+    }
 }
 
 // ============================================================================
@@ -843,42 +1030,60 @@ kernel void computeSurfaceESPValues(
 // ============================================================================
 
 /// Compute smooth per-vertex hydrophobicity values by projecting nearby atom
-/// hydrophobicity scores onto the surface. Each thread processes one vertex.
+/// hydrophobicity scores onto the surface. Uses cooperative threadgroup tiling.
 kernel void computeSurfaceHydrophobicityValues(
     device SurfaceVertex       *vertices    [[buffer(0)]],
-    constant SurfaceAtom       *atoms       [[buffer(1)]],
+    device const SurfaceAtom   *atoms       [[buffer(1)]],
     constant SurfaceGridParams &params      [[buffer(2)]],
     device const uint          *vertexCount [[buffer(3)]],
     device float               *outValues   [[buffer(4)]],
-    uint                        tid         [[thread_position_in_grid]])
+    uint                        tid         [[thread_position_in_grid]],
+    uint                        lid         [[thread_position_in_threadgroup]],
+    uint                        tgSize      [[threads_per_threadgroup]])
 {
-    uint numVerts = vertexCount[0];
-    if (tid >= numVerts) return;
+    threadgroup float4 tilePosH[kSurfTileSize];
 
-    float3 vertPos = float3(vertices[tid].position);
-    float cutoff = 4.5f;
-    float cutoffSq = cutoff * cutoff;
+    uint numVerts = vertexCount[0];
+    bool active = (tid < numVerts);
+    float3 vertPos = active ? float3(vertices[tid].position) : float3(0.0f);
+
+    const float cutoffSq = 20.25f; // 4.5 * 4.5
     float weighted = 0.0f;
     float weightSum = 0.0f;
     float minDistSq = 1e20f;
     float nearestHydrophobicity = 0.0f;
+    uint numAtoms = params.numAtoms;
 
-    for (uint i = 0; i < params.numAtoms; i++) {
-        float3 diff = vertPos - float3(atoms[i].position);
-        float dSq = dot(diff, diff);
-        if (dSq < minDistSq) {
-            minDistSq = dSq;
-            nearestHydrophobicity = atoms[i].hydrophobicity;
+    for (uint base = 0u; base < numAtoms; base += kSurfTileSize) {
+        uint tileLen = min(kSurfTileSize, numAtoms - base);
+        for (uint k = lid; k < tileLen; k += tgSize) {
+            SurfaceAtom a = atoms[base + k];
+            tilePosH[k] = float4(float3(a.position), a.hydrophobicity);
         }
-        if (dSq > cutoffSq) {
-            continue;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (active) {
+            for (uint k = 0u; k < tileLen; k++) {
+                float4 ap = tilePosH[k];
+                float3 diff = vertPos - ap.xyz;
+                float dSq = dot(diff, diff);
+                if (dSq < minDistSq) {
+                    minDistSq = dSq;
+                    nearestHydrophobicity = ap.w;
+                }
+                if (dSq <= cutoffSq) {
+                    float w = 1.0f / max(dSq, 0.25f);
+                    weighted += ap.w * w;
+                    weightSum += w;
+                }
+            }
         }
-        float w = 1.0f / max(dSq, 0.25f);
-        weighted += atoms[i].hydrophobicity * w;
-        weightSum += w;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    outValues[tid] = weightSum > 1e-6f ? weighted / weightSum : nearestHydrophobicity;
+    if (active) {
+        outValues[tid] = weightSum > 1e-6f ? weighted / weightSum : nearestHydrophobicity;
+    }
 }
 
 // ============================================================================
@@ -894,29 +1099,48 @@ kernel void computeSurfaceHydrophobicityValues(
 ///   Charged negative: deep red
 kernel void computeSurfacePharmacophore(
     device SurfaceVertex       *vertices    [[buffer(0)]],
-    constant SurfaceAtom       *atoms       [[buffer(1)]],
+    device const SurfaceAtom   *atoms       [[buffer(1)]],
     constant SurfaceGridParams &params      [[buffer(2)]],
     device const uint          *vertexCount [[buffer(3)]],
-    uint                        tid         [[thread_position_in_grid]])
+    uint                        tid         [[thread_position_in_grid]],
+    uint                        lid         [[thread_position_in_threadgroup]],
+    uint                        tgSize      [[threads_per_threadgroup]])
 {
+    threadgroup float4 tilePosFlags[kSurfTileSize];
+
     uint numVerts = vertexCount[0];
-    if (tid >= numVerts) return;
+    bool active = (tid < numVerts);
+    float3 vertPos = active ? float3(vertices[tid].position) : float3(0.0f);
 
-    float3 vertPos = float3(vertices[tid].position);
-
-    // Find nearest atom
     float minDistSq = 1e20f;
-    uint nearestIdx = 0;
-    for (uint i = 0; i < params.numAtoms; i++) {
-        float3 diff = vertPos - float3(atoms[i].position);
-        float dSq = dot(diff, diff);
-        if (dSq < minDistSq) {
-            minDistSq = dSq;
-            nearestIdx = i;
+    uint nearestFlags = 0u;
+    uint numAtoms = params.numAtoms;
+
+    for (uint base = 0u; base < numAtoms; base += kSurfTileSize) {
+        uint tileLen = min(kSurfTileSize, numAtoms - base);
+        for (uint k = lid; k < tileLen; k += tgSize) {
+            SurfaceAtom a = atoms[base + k];
+            tilePosFlags[k] = float4(float3(a.position), as_type<float>(a.flags));
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (active) {
+            for (uint k = 0u; k < tileLen; k++) {
+                float4 ap = tilePosFlags[k];
+                float3 diff = vertPos - ap.xyz;
+                float dSq = dot(diff, diff);
+                if (dSq < minDistSq) {
+                    minDistSq = dSq;
+                    nearestFlags = as_type<uint>(ap.w);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    uint flags = atoms[nearestIdx].flags;
+    if (!active) return;
+
+    uint flags = nearestFlags;
 
     float3 color;
     if (flags & SURFACE_ATOM_FLAG_POSITIVE) {
@@ -943,18 +1167,4 @@ kernel void computeSurfacePharmacophore(
     }
 
     vertices[tid].color = float4(color, 0.85f);
-}
-
-// Legacy alias using the old kernel name
-kernel void computeESPColoring(
-    device SurfaceVertex       *vertices    [[buffer(0)]],
-    constant SurfaceAtom       *atoms       [[buffer(1)]],
-    constant SurfaceGridParams &params      [[buffer(2)]],
-    device const uint          *vertexCount [[buffer(3)]],
-    uint                        tid         [[thread_position_in_grid]])
-{
-    uint numVerts = vertexCount[0];
-    if (tid >= numVerts) return;
-
-    vertices[tid].color = float4(0.82f, 0.84f, 0.86f, 0.85f);
 }

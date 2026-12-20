@@ -13,6 +13,9 @@
 #include <GraphMol/DistGeomHelpers/Embedder.h>
 #include <GraphMol/FileParsers/FileParsers.h>
 #include <GraphMol/ForceFieldHelpers/MMFF/MMFF.h>
+#include <GraphMol/ForceFieldHelpers/UFF/UFF.h>
+#include <GraphMol/ForceFieldHelpers/UFF/AtomTyper.h>
+#include <GraphMol/MolStandardize/Charge.h>
 #include <GraphMol/MolStandardize/Tautomer.h>
 #include <GraphMol/PartialCharges/GasteigerCharges.h>
 #include <GraphMol/Descriptors/MolDescriptors.h>
@@ -25,6 +28,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <utility>
@@ -43,9 +47,60 @@ struct IonizableGroupDef {
 extern const IonizableGroupDef kIonizableGroups[];
 extern const int kNumIonizableGroups;
 
-const std::vector<std::unique_ptr<ROMol>>& getCompiledPatterns();
+struct IonizableSiteEntry {
+    int atomIdx;
+    int groupIdx;   // -1 when predicted purely by GNN without SMARTS group
+    bool isAcid;
+    double pKa;
+};
+
 std::vector<std::tuple<int, int, bool, double>> detectIonSitesInternal(const ROMol &mol);
-unsigned neighborEnvironmentFingerprint(const ROMol &mol, int atomIdx);
+bool isHighConfidenceAnchorGroup(int groupIdx);
+void applySiteProximityCoupling(const ROMol &mol, std::vector<IonizableSiteEntry> &sites);
+int basicSiteAtom(const ROMol &mol, int atomIdx);
+bool canProtonateBaseSite(const ROMol &mol, int atomIdx);
+bool deprotonateAcidSite(RWMol &mol, int atomIdx);
+bool protonateBaseSite(RWMol &mol, int atomIdx);
+
+constexpr double kDefaultMMFFThreshold = 10.0; // RDKit MMFF default
+
+/// Minimize all conformers with MMFF94, falling back to MMFF94s and then UFF
+/// when MMFF parameters are missing or invalid.
+void minimize_confs_mmff_or_uff(
+    RWMol &mol,
+    std::vector<std::pair<int, double>> &results,
+    int numThreads = 1,
+    int maxIters = 1000,
+    double nonBondedThreshold = kDefaultMMFFThreshold
+);
+
+// A pair missing from the first conformer can be in contact after a ring flip.
+// Use a common all-pairs MMFF objective for the GPU and CPU ring ensembles.
+constexpr double kRingMMFFThreshold = 1.e6;
+/// Number of conformers minimized on Metal, or -1 to retry an untouched ensemble on the CPU.
+int minimize_mmff_metal(RWMol &mol, std::vector<std::pair<int, double>> &results, int iterations);
+
+/// Native Metal 4D->3D multi-conformer Distance Geometry embedding.
+/// Returns accepted conformer IDs added to `mol`; returns empty for unsupported
+/// cages/macrocycles or > 128 atoms so callers seamlessly fall back to RDKit ETKDGv3.
+std::vector<int> embed_multiple_metal(RWMol &mol, int numConfs, unsigned seed = 42);
+
+/// Heavy-atom Kabsch-aligned RMSD (in Angstrom) between two conformers of `mol`.
+double heavy_atom_aligned_rmsd(const ROMol &mol, const Conformer &confA, const Conformer &confB);
+
+/// Compute molecular descriptors directly from an already-parsed ROMol.
+DruseDescriptors compute_descriptors_for_mol(const ROMol &mol);
+
+/// Internal entry point for SMARTS-based ensemble preparation with pre-3D filtering.
+DruseEnsembleResult* druse_prepare_ligand_ensemble_smarts_filtered(
+    const char *smiles, const char *name,
+    double pH, double pkaThreshold,
+    int32_t maxTautomers, int32_t maxProtomers,
+    double energyCutoff, int32_t conformersPerForm,
+    double temperature,
+    double minPopulation,
+    bool dominantOnly
+);
 
 DruseMoleculeResult* make_error(const char *msg);
 /// Heavy-atom pairs more than two bonds apart (beyond 1-3) closer than this are a

@@ -44,6 +44,13 @@ struct Quat {
         )
     }
 
+    /// Spherical interpolation along the shortest arc between two unit quaternions.
+    static func slerp(_ a: Quat, _ b: Quat, _ t: Float) -> Quat {
+        let q = simd_slerp(simd_quatf(ix: a.x, iy: a.y, iz: a.z, r: a.w),
+                           simd_quatf(ix: b.x, iy: b.y, iz: b.z, r: b.w), t)
+        return Quat(w: q.real, x: q.imag.x, y: q.imag.y, z: q.imag.z)
+    }
+
     func rotate(_ v: SIMD3<Float>) -> SIMD3<Float> {
         let qv = SIMD3<Float>(x, y, z)
         let uv = simd_cross(qv, v)
@@ -62,35 +69,6 @@ struct Quat {
             SIMD4<Float>(2*(xz+wy),     2*(yz-wx),     1 - 2*(xx+yy), 0),
             SIMD4<Float>(0,             0,             0,             1)
         ))
-    }
-
-    static func slerp(from q0: Quat, to q1: Quat, t: Float) -> Quat {
-        var dot = q0.w*q1.w + q0.x*q1.x + q0.y*q1.y + q0.z*q1.z
-        var q1 = q1
-        if dot < 0 {
-            q1 = Quat(w: -q1.w, x: -q1.x, y: -q1.y, z: -q1.z)
-            dot = -dot
-        }
-        if dot > 0.9995 {
-            return Quat(
-                w: q0.w + t * (q1.w - q0.w),
-                x: q0.x + t * (q1.x - q0.x),
-                y: q0.y + t * (q1.y - q0.y),
-                z: q0.z + t * (q1.z - q0.z)
-            ).normalized
-        }
-        let theta0 = acosf(dot)
-        let theta = theta0 * t
-        let sinTheta = sinf(theta)
-        let sinTheta0 = sinf(theta0)
-        let s0 = cosf(theta) - dot * sinTheta / sinTheta0
-        let s1 = sinTheta / sinTheta0
-        return Quat(
-            w: s0 * q0.w + s1 * q1.w,
-            x: s0 * q0.x + s1 * q1.x,
-            y: s0 * q0.y + s1 * q1.y,
-            z: s0 * q0.z + s1 * q1.z
-        ).normalized
     }
 }
 

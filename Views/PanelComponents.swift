@@ -15,7 +15,6 @@ enum PanelStyle {
     static let labelColumnWidth: CGFloat = DS.Size.labelColumn
     static let valueColumnWidth: CGFloat = DS.Size.valueColumn
     static let numberFieldWidth: CGFloat = DS.Size.numberField
-    static let buttonHeight: CGFloat = DS.Size.buttonHeight
     static let runButtonHeight: CGFloat = DS.Size.primaryButtonHeight
     static let cardFillOpacity: Double = 0.045
     static let chipFillOpacity: Double = 0.06
@@ -40,26 +39,18 @@ private func dsToneSafe(_ color: Color) -> Color {
 
 // MARK: - Card
 
-struct PanelCard<Content: View>: View {
+struct PanelCard<Accessory: View, Content: View>: View {
     let title: String
     let icon: String
-    let accessory: AnyView?
+    let accessory: Accessory
     @ViewBuilder let content: () -> Content
 
     init(_ title: String, icon: String,
+         @ViewBuilder accessory: () -> Accessory,
          @ViewBuilder content: @escaping () -> Content) {
         self.title = title
         self.icon = icon
-        self.accessory = nil
-        self.content = content
-    }
-
-    init<A: View>(_ title: String, icon: String,
-                  @ViewBuilder accessory: () -> A,
-                  @ViewBuilder content: @escaping () -> Content) {
-        self.title = title
-        self.icon = icon
-        self.accessory = AnyView(accessory())
+        self.accessory = accessory()
         self.content = content
     }
 
@@ -74,12 +65,21 @@ struct PanelCard<Content: View>: View {
                 Text(title)
                     .font(DS.Font.sectionTitle)
                 Spacer(minLength: DS.Space.xs)
-                if let accessory { accessory }
+                if Accessory.self != EmptyView.self {
+                    accessory
+                }
             }
             content()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .dsCard(padding: PanelStyle.cardPadding)
+    }
+}
+
+extension PanelCard where Accessory == EmptyView {
+    init(_ title: String, icon: String,
+         @ViewBuilder content: @escaping () -> Content) {
+        self.init(title, icon: icon, accessory: { EmptyView() }, content: content)
     }
 }
 
@@ -224,50 +224,10 @@ struct PanelLabeledRow<Content: View>: View {
     }
 }
 
-// MARK: - Choice button (segment-style)
+// MARK: - Button grid
 
-struct PanelChoiceButton: View {
-    let title: String
-    var icon: String? = nil
-    let isSelected: Bool
-    var isDisabled: Bool = false
-    var help: String? = nil
-    let action: () -> Void
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: DS.Radius.s, style: .continuous)
-        Button(action: action) {
-            HStack(spacing: DS.Space.xs) {
-                if let icon {
-                    Image(systemName: icon)
-                        .font(DS.Font.secondary.weight(.medium))
-                }
-                Text(title)
-                    .font(DS.Font.label.weight(isSelected ? .semibold : .regular))
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, DS.Space.xs)
-            .frame(maxWidth: .infinity)
-            .frame(height: PanelStyle.buttonHeight)
-            .background(shape.fill(isSelected ? DS.Color.accentSoft : DS.Color.controlFill))
-            .overlay(
-                shape.strokeBorder(isSelected ? DS.Color.accent : DS.Color.hairline,
-                                   lineWidth: isSelected ? 1 : 0.5)
-            )
-            .foregroundStyle(isSelected ? DS.Color.accent : Color.primary)
-            .opacity(isDisabled ? DS.Opacity.disabled : 1.0)
-            .contentShape(shape)
-        }
-        .buttonStyle(.plain)
-        .disabled(isDisabled)
-        .help(help ?? "")
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-    }
-}
-
-// MARK: - Choice grid wrapper
-
-struct PanelChoiceGrid<Content: View>: View {
+/// Equal-width columns of buttons; selections use a native `Picker` instead.
+struct PanelButtonGrid<Content: View>: View {
     var columns: Int = 2
     var spacing: CGFloat = DS.Space.s
     @ViewBuilder let content: () -> Content
@@ -338,41 +298,6 @@ struct PanelHint: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-    }
-}
-
-// MARK: - Stat cell (dashboard-style number + caption)
-
-struct PanelStat: View {
-    let label: String
-    let value: String
-    var unit: String? = nil
-    var color: Color = .primary
-
-    var body: some View {
-        let tint = dsToneSafe(color)
-        VStack(spacing: DS.Space.xxs) {
-            HStack(alignment: .firstTextBaseline, spacing: DS.Space.xxs) {
-                Text(value)
-                    .font(DS.Font.metric)
-                    .foregroundStyle(tint)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                if let unit {
-                    Text(unit)
-                        .font(DS.Font.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            Text(label)
-                .font(DS.Font.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-        .padding(DS.Space.m)
-        .frame(maxWidth: .infinity)
-        .background(RoundedRectangle(cornerRadius: DS.Radius.s, style: .continuous).fill(DS.Color.cardFill))
-        .accessibilityElement(children: .combine)
     }
 }
 
@@ -516,16 +441,6 @@ struct PanelHighlightRow<Content: View>: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(shape.fill(color.opacity(0.06)))
             .overlay(shape.strokeBorder(color.opacity(0.22), lineWidth: 0.5))
-    }
-}
-
-// MARK: - Tag chip (residue names, etc.)
-
-struct PanelChip: View {
-    let text: String
-    var color: Color = .accentColor
-    var body: some View {
-        DSTag(text, tint: dsToneSafe(color), monospaced: true)
     }
 }
 

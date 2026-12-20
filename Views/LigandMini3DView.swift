@@ -19,6 +19,7 @@ import MetalKit
 // Everything else in the database window is invisible to this struct.
 
 struct LigandMini3DView: View {
+    var entryID: UUID? = nil
     let atoms: [Atom]
     let bonds: [Bond]
     let conformers: [LigandDatabaseWindow.ConformerEntry]
@@ -28,7 +29,30 @@ struct LigandMini3DView: View {
     /// Prepares the compound from the empty state; nil hides the button.
     var onPrepare: (() -> Void)? = nil
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var renderer: Renderer?
+
+    /// Structure identity key covering entry ID, atom/bond counts, and endpoint coordinates
+    /// so switching between constitutional/stereo isomers always refreshes the 3D scene.
+    private var structureIdentity: Int {
+        var hasher = Hasher()
+        hasher.combine(entryID)
+        hasher.combine(atoms.count)
+        hasher.combine(bonds.count)
+        if let first = atoms.first {
+            hasher.combine(first.element.rawValue)
+            hasher.combine(Int((first.position.x * 1000).rounded()))
+            hasher.combine(Int((first.position.y * 1000).rounded()))
+            hasher.combine(Int((first.position.z * 1000).rounded()))
+        }
+        if let last = atoms.last {
+            hasher.combine(last.element.rawValue)
+            hasher.combine(Int((last.position.x * 1000).rounded()))
+            hasher.combine(Int((last.position.y * 1000).rounded()))
+            hasher.combine(Int((last.position.z * 1000).rounded()))
+        }
+        return hasher.finalize()
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -63,52 +87,23 @@ struct LigandMini3DView: View {
                     .onAppear { initRenderer() }
             }
 
-            // Conformer navigation bar — chevrons + counter + energy
+            // Integrated clickable conformer energy strip
             if !conformers.isEmpty {
                 Divider()
-                HStack(spacing: DS.Space.s) {
-                    Button(action: { stepConformer(by: -1) }) {
-                        Image(systemName: "chevron.left")
-                    }
-                    .buttonStyle(.borderless)
-                    .help("Previous conformer")
-                    .accessibilityLabel("Previous conformer")
-
-                    Text("Conformer \(selectedConformerIndex + 1) of \(conformers.count)")
-                        .font(DS.Font.secondary.weight(.medium))
-                        .monospacedDigit()
-
-                    Button(action: { stepConformer(by: 1) }) {
-                        Image(systemName: "chevron.right")
-                    }
-                    .buttonStyle(.borderless)
-                    .help("Next conformer")
-                    .accessibilityLabel("Next conformer")
-
-                    Spacer(minLength: DS.Space.s)
-
-                    if selectedConformerIndex < conformers.count,
-                       let minEnergy = conformers.map(\.energy).min() {
-                        // Absolute force-field energies have no physical
-                        // meaning on their own — report strain vs the lowest conformer.
-                        let energy = conformers[selectedConformerIndex].energy
-                        let delta = energy - minEnergy
-                        Text(delta < 0.05 ? "lowest energy" : String(format: "ΔE +%.1f kcal/mol", delta))
-                            .font(DS.Font.monoSmall)
-                            .foregroundStyle(delta < 0.05 ? DS.Color.success : .secondary)
-                            .help(String(format: "Force-field energy %.1f kcal/mol (relative to the lowest of %d conformers)",
-                                         energy, conformers.count))
-                    }
-                }
-                .font(DS.Font.secondary)
-                .padding(.horizontal, DS.Space.m)
-                .frame(height: DS.Size.rowHeight + DS.Space.xs)
-                .background(.bar)
+                conformerEnergyStrip
             }
         }
-        .onChange(of: atoms.count) { _, _ in
-            // New molecule (or atom-count change) — re-fit camera.
-            updateRenderer(atoms: atoms, bonds: bonds, fit: true)
+        .onChange(of: colorScheme) { _, scheme in
+            renderer?.themeMode = scheme == .light ? 1 : 0
+        }
+        .onChange(of: structureIdentity) { _, _ in
+            if atoms.isEmpty {
+                // Keep Renderer and its compiled Metal pipelines alive; clear only geometry.
+                renderer?.updateMoleculeData(atoms: [], bonds: [])
+            } else {
+                // New molecule or re-prepared coordinates — update and re-fit camera.
+                updateRenderer(atoms: atoms, bonds: bonds, fit: true)
+            }
         }
         .onChange(of: selectedConformerIndex) { _, newIdx in
             guard newIdx >= 0, newIdx < conformers.count else { return }
@@ -116,6 +111,102 @@ struct LigandMini3DView: View {
             // Geometry-only update — preserve camera angle.
             updateRenderer(atoms: conf.molecule.atoms, bonds: conf.molecule.bonds, fit: false)
         }
+    }
+
+    @ViewBuilder
+    private var conformerEnergyStrip: some View {
+        let clampedIdx = min(max(selectedConformerIndex, 0), max(conformers.count - 1, 0))
+        let minEnergy = conformers.map(\.energy).min() ?? 0
+        let maxDelta = max(conformers.map { $0.energy - minEnergy }.max() ?? 0, 0.5)
+        let activeDelta = clampedIdx < conformers.count ? conformers[clampedIdx].energy - minEnergy : 0
+
+        HStack(spacing: DS.Space.s) {
+            HStack(spacing: DS.Space.xxs) {
+                Button(action: { stepConformer(by: -1) }) {
+                    Image(systemName: "chevron.left")
+                        .font(DS.Font.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderless)
+                .disabled(conformers.count <= 1)
+                .help("Previous conformer")
+                .accessibilityLabel("Previous conformer")
+
+                Text("\(clampedIdx + 1)/\(conformers.count)")
+                    .font(DS.Font.monoSmall.weight(.medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 28, alignment: .center)
+
+                Button(action: { stepConformer(by: 1) }) {
+                    Image(systemName: "chevron.right")
+                        .font(DS.Font.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderless)
+                .disabled(conformers.count <= 1)
+                .help("Next conformer")
+                .accessibilityLabel("Next conformer")
+            }
+
+            if conformers.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .bottom, spacing: 3) {
+                        ForEach(Array(conformers.enumerated()), id: \.offset) { idx, conf in
+                            let delta = max(0, conf.energy - minEnergy)
+                            let fraction = min(1.0, delta / maxDelta)
+                            let barHeight = 5 + CGFloat(fraction) * 11
+                            let isSelected = idx == clampedIdx
+                            Button {
+                                selectedConformerIndex = idx
+                            } label: {
+                                VStack(spacing: 0) {
+                                    Spacer(minLength: 0)
+                                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                        .fill(conformerBarColor(delta: delta, isSelected: isSelected))
+                                        .frame(width: conformers.count > 12 ? 6 : 9, height: barHeight)
+                                }
+                                .frame(height: 18)
+                                .padding(.horizontal, 1)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                        .fill(isSelected ? DS.Color.accentSoft : .clear)
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(delta < 0.05
+                                  ? "Conformer \(idx + 1): lowest energy"
+                                  : String(format: "Conformer %d: ΔE +%.1f kcal/mol", idx + 1, delta))
+                            .accessibilityLabel("Conformer \(idx + 1)")
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        }
+                    }
+                    .padding(.horizontal, DS.Space.xxs)
+                }
+                .frame(maxWidth: .infinity)
+            } else {
+                Spacer(minLength: DS.Space.s)
+            }
+
+            Text(activeDelta < 0.05 ? "lowest" : String(format: "+%.1f kcal", activeDelta))
+                .font(DS.Font.monoSmall.weight(.medium))
+                .monospacedDigit()
+                .foregroundStyle(activeDelta < 0.05 ? DS.Color.success : activeDelta < 2.5 ? .secondary : DS.Color.warning)
+                .lineLimit(1)
+                .help(clampedIdx < conformers.count
+                      ? String(format: "Force-field energy %.1f kcal/mol (ΔE %.2f kcal/mol vs lowest of %d conformers)",
+                               conformers[clampedIdx].energy, activeDelta, conformers.count)
+                      : "")
+        }
+        .padding(.horizontal, DS.Space.s)
+        .frame(height: DS.Size.rowHeight + DS.Space.s)
+        .background(.bar)
+    }
+
+    private func conformerBarColor(delta: Double, isSelected: Bool) -> Color {
+        if isSelected { return DS.Color.accent }
+        if delta < 0.05 { return DS.Color.success.opacity(0.75) }
+        if delta < 2.5 { return Color.secondary.opacity(0.45) }
+        return DS.Color.warning.opacity(0.75)
     }
 
     private func initRenderer() {
@@ -131,6 +222,7 @@ struct LigandMini3DView: View {
         tempView.sampleCount = 4
 
         guard let r = Renderer(mtkView: tempView) else { return }
+        r.themeMode = colorScheme == .light ? 1 : 0
         r.updateMoleculeData(atoms: atoms, bonds: bonds)
         r.fitToContent()
         renderer = r
@@ -141,6 +233,7 @@ struct LigandMini3DView: View {
             initRenderer()
             return
         }
+        r.themeMode = colorScheme == .light ? 1 : 0
         r.updateMoleculeData(atoms: atoms, bonds: bonds)
         if fit { r.fitToContent() }
     }

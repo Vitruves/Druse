@@ -25,6 +25,7 @@ extension DruseInterpreter {
         let type: ConsoleValueType
         /// Accepted bounds of numeric settings (checked by the binder).
         var range: ClosedRange<Double>?
+        var completion: ConsoleCompletionHint = .automatic
         let value: @MainActor (AppSettings) -> String
         let defaultValue: @MainActor () -> String
         let reset: @MainActor (AppSettings) -> Void
@@ -56,10 +57,12 @@ extension DruseInterpreter {
                 reset: { $0.consoleAutosuggestions = true }),
             SettingDescriptor(
                 name: "pdb-cache", summary: "Folder for downloaded PDB entries (kept 7 days)", type: .path,
+                completion: .path(extensions: [], directoriesOnly: true),
                 value: { $0.pdbCacheDirectory }, defaultValue: { AppSettings.defaultPDBCacheDirectory },
                 reset: { $0.pdbCacheDirectory = AppSettings.defaultPDBCacheDirectory }),
             SettingDescriptor(
                 name: "project-dir", summary: "Folder the Save Project panel starts in", type: .path,
+                completion: .path(extensions: [], directoriesOnly: true),
                 value: { $0.defaultProjectDirectory }, defaultValue: { AppSettings.defaultProjectDirectoryPath },
                 reset: { $0.defaultProjectDirectory = AppSettings.defaultProjectDirectoryPath })
         ]
@@ -77,7 +80,9 @@ extension DruseInterpreter {
                 ConsoleForm(
                     path: ["set"],
                     summary: "Change one or more settings; they are saved and shared with the GUI and the terminal",
-                    options: settingDescriptors.map { ConsoleParameter(name: $0.name, type: $0.type, summary: $0.summary, range: $0.range) }
+                    options: settingDescriptors.map {
+                        ConsoleParameter(name: $0.name, type: $0.type, summary: $0.summary, range: $0.range, completion: $0.completion)
+                    }
                 ) { inv in
                     try applySettings(inv)
                 },

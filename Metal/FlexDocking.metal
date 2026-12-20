@@ -36,77 +36,64 @@ inline float flexWrapAngle(float v) {
     return v - 2.0f * M_PI_F * floor((v + M_PI_F) / (2.0f * M_PI_F));
 }
 
-/// Pairwise Vina energy between the ligand and the flex atoms at `flexPositions`.
-inline float flexLigandPairEnergy(
-    thread float3               *ligPositions,
-    constant DockLigandAtom     *ligandAtoms,
-    uint                         numLigAtoms,
-    thread float3               *flexPositions,
-    constant FlexSidechainAtom  *flexAtoms,
-    uint                         numFlexAtoms)
+/// Cooperatively transform ligand atoms into threadgroup SRAM across 32 SIMD lanes.
+static inline void flexTransformLigandSIMD(
+    threadgroup float3      *tg_ligPos,
+    constant DockLigandAtom *ligandAtoms,
+    uint                     nLig,
+    device const DockPose   &pose,
+    constant TorsionEdge    *torsionEdges,
+    constant int32_t        *movingIndices,
+    uint                     nTorsions,
+    uint                     lane)
 {
-    float total = 0.0f;
-    for (uint fa = 0; fa < numFlexAtoms; fa++) {
-        int flexType = flexAtoms[fa].vinaType;
-        if (flexType < 0) continue; // backbone pivots are not scored
-        float3 fp = flexPositions[fa];
-        for (uint la = 0; la < numLigAtoms; la++) {
-            total += vinaPairEnergy(flexType, ligandAtoms[la].vinaType, distance(fp, ligPositions[la]));
-        }
+    float3x3 rotMat = quatToMat3(pose.rotation);
+    float3 trans = pose.translation;
+    for (uint a = lane; a < nLig; a += 32u) {
+        tg_ligPos[a] = rotMat * ligandAtoms[a].position + trans;
     }
-    return total;
-}
+    simdgroup_barrier(mem_flags::mem_threadgroup);
 
-/// Gradient dE/dpos of the flex-ligand pair energy on each flex atom (piecewise Vina
-/// derivative, consistent with flexLigandPairEnergy used for accept/reject).
-inline void flexLigandGradient(
-    thread float3               *ligPositions,
-    constant DockLigandAtom     *ligandAtoms,
-    uint                         numLigAtoms,
-    thread float3               *flexPositions,
-    thread float3               *flexGrad,
-    constant FlexSidechainAtom  *flexAtoms,
-    uint                         numFlexAtoms)
-{
-    for (uint fa = 0; fa < numFlexAtoms; fa++) {
-        flexGrad[fa] = float3(0);
-        int flexType = flexAtoms[fa].vinaType;
-        if (flexType < 0) continue;
-        float3 fp = flexPositions[fa];
-
-        for (uint la = 0; la < numLigAtoms; la++) {
-            float3 diff = fp - ligPositions[la];
-            float r = length(diff);
-            if (r < 1e-6f || r >= 8.0f) continue;
-
-            float dEdr;
-            vinaPairEnergyWithDeriv(flexType, ligandAtoms[la].vinaType, r, dEdr);
-            flexGrad[fa] += dEdr * diff / r;
+    for (uint t = 0; t < nTorsions; t++) {
+        float angle = pose.torsions[t];
+        if (abs(angle) < 1e-6f) continue;
+        TorsionEdge edge = torsionEdges[t];
+        if (edge.movingCount <= 0 || edge.atom1 < 0 || uint(edge.atom1) >= nLig ||
+            edge.atom2 < 0 || uint(edge.atom2) >= nLig) continue;
+        float3 pivot = tg_ligPos[edge.atom1];
+        float3 axisVec = tg_ligPos[edge.atom2] - pivot;
+        float axisLen2 = dot(axisVec, axisVec);
+        if (axisLen2 < 1e-12f) continue;
+        float3 axis = axisVec * rsqrt(axisLen2);
+        float cosA;
+        float sinA = sincos(angle, cosA);
+        float oneMinusCos = 1.0f - cosA;
+        for (int i = int(lane); i < edge.movingCount; i += 32) {
+            int atomIdx = movingIndices[edge.movingStart + i];
+            if (atomIdx < 0 || uint(atomIdx) >= nLig) continue;
+            float3 v = tg_ligPos[atomIdx] - pivot;
+            tg_ligPos[atomIdx] = pivot + v * cosA + cross(axis, v) * sinA + axis * (dot(axis, v) * oneMinusCos);
         }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
-// ============================================================================
-// MARK: - Position Flex Sidechain Atoms
-// ============================================================================
-
-/// Apply chi angle rotations to flexible sidechain atoms, producing positioned coordinates.
-/// Similar to `applyTorsions` for ligand atoms but for protein sidechains.
-inline void positionFlexAtoms(
-    thread float3               *outPositions,
-    constant FlexSidechainAtom  *flexAtoms,
-    uint                         numFlexAtoms,
-    constant FlexTorsionEdge    *flexEdges,
-    constant int32_t            *flexMovingIndices,
-    device const DockPose       &pose,
-    uint                         numFlexTorsions)
+/// Cooperatively apply chi angle rotations to flexible sidechain atoms into threadgroup SRAM.
+static inline void flexPositionAtomsSIMD(
+    threadgroup float3         *tg_flexPos,
+    constant FlexSidechainAtom *flexAtoms,
+    uint                        numFlexAtoms,
+    constant FlexTorsionEdge   *flexEdges,
+    constant int32_t           *flexMovingIndices,
+    float                       laneChi,
+    uint                        numFlexTorsions,
+    uint                        lane)
 {
-    // Start from reference (rigid) positions
-    for (uint i = 0; i < numFlexAtoms; i++) {
-        outPositions[i] = float3(flexAtoms[i].referencePosition);
+    for (uint i = lane; i < numFlexAtoms; i += 32u) {
+        tg_flexPos[i] = float3(flexAtoms[i].referencePosition);
     }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Apply each chi angle rotation (root → leaf order)
     for (uint t = 0; t < numFlexTorsions; t++) {
         constant FlexTorsionEdge &edge = flexEdges[t];
         int chiSlot = edge.chiSlot;
@@ -114,262 +101,452 @@ inline void positionFlexAtoms(
         if (edge.pivotAtom < 0 || uint(edge.pivotAtom) >= numFlexAtoms ||
             edge.axisAtom < 0 || uint(edge.axisAtom) >= numFlexAtoms) continue;
 
-        float angle = pose.chiAngles[chiSlot];
-        if (abs(angle) < 1e-6f) continue;  // no rotation needed
+        float angle = simd_broadcast(laneChi, ushort(chiSlot));
+        if (abs(angle) < 1e-6f) continue;
 
-        float3 pivot = outPositions[edge.pivotAtom];
-        float3 axisVec = outPositions[edge.axisAtom] - pivot;
-        float axisLen = length(axisVec);
-        if (axisLen < 1e-6f) continue;
-        float3 axis = axisVec / axisLen;
+        float3 pivot = tg_flexPos[edge.pivotAtom];
+        float3 axisVec = tg_flexPos[edge.axisAtom] - pivot;
+        float axisLen2 = dot(axisVec, axisVec);
+        if (axisLen2 < 1e-12f) continue;
+        float3 axis = axisVec * rsqrt(axisLen2);
 
-        float cosA = cos(angle);
-        float sinA = sin(angle);
+        float cosA;
+        float sinA = sincos(angle, cosA);
+        float oneMinusCos = 1.0f - cosA;
 
         uint start = uint(max(edge.movingStart, 0));
         uint count = uint(max(edge.movingCount, 0));
-        for (uint m = start; m < start + count; m++) {
-            int atomIdx = flexMovingIndices[m];
+        for (uint k = lane; k < count; k += 32u) {
+            int atomIdx = flexMovingIndices[start + k];
             if (atomIdx < 0 || uint(atomIdx) >= numFlexAtoms) continue;
-
-            float3 rel = outPositions[atomIdx] - pivot;
-            // Rodrigues rotation
-            float3 rotated = rel * cosA + cross(axis, rel) * sinA + axis * dot(axis, rel) * (1.0f - cosA);
-            outPositions[atomIdx] = pivot + rotated;
+            float3 rel = tg_flexPos[atomIdx] - pivot;
+            tg_flexPos[atomIdx] = pivot + rel * cosA + cross(axis, rel) * sinA + axis * (dot(axis, rel) * oneMinusCos);
         }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
-// ============================================================================
-// MARK: - Score Flex-Ligand Interactions
-// ============================================================================
-
-/// Compute the delta Vina energy from rotating flex sidechains:
-///   delta = pairwise(ligand, flex_rotated) - pairwise(ligand, flex_reference)
-/// When chi = 0 (no rotation), positions match reference and delta = 0.
-/// The grid already includes flex atoms at reference positions, so this delta
-/// captures exactly the energy change from sidechain rotation.
-inline float scoreFlexLigandDelta(
-    thread float3               *ligPositions,
-    constant DockLigandAtom     *ligandAtoms,
-    uint                         numLigAtoms,
-    thread float3               *flexPositions,
-    constant FlexSidechainAtom  *flexAtoms,
-    uint                         numFlexAtoms)
+/// Pairwise Vina energy between the ligand and flex atoms (SIMD-cooperative, r2 < 64 early reject).
+static inline float flexLigandPairEnergySIMD(
+    threadgroup const float3   *tg_ligPos,
+    constant DockLigandAtom    *ligandAtoms,
+    uint                        numLigAtoms,
+    threadgroup const float3   *tg_flexPos,
+    constant FlexSidechainAtom *flexAtoms,
+    uint                        numFlexAtoms,
+    uint                        lane)
 {
-    float delta = 0.0f;
-    for (uint fa = 0; fa < numFlexAtoms; fa++) {
+    float laneTotal = 0.0f;
+    for (uint fa = lane; fa < numFlexAtoms; fa += 32u) {
         int flexType = flexAtoms[fa].vinaType;
-        if (flexType < 0) continue; // skip backbone pivots
-        float3 rotatedPos = flexPositions[fa];
+        if (flexType < 0) continue;
+        float3 fp = tg_flexPos[fa];
+        for (uint la = 0; la < numLigAtoms; la++) {
+            float r2 = distance_squared(fp, tg_ligPos[la]);
+            if (r2 >= 64.0f) continue;
+            laneTotal += vinaPairEnergy(flexType, ligandAtoms[la].vinaType, sqrt(r2));
+        }
+    }
+    return simd_sum(laneTotal);
+}
+
+/// Delta Vina energy from rotating flex sidechains vs reference (SIMD-cooperative).
+static inline float scoreFlexLigandDeltaSIMD(
+    threadgroup const float3   *tg_ligPos,
+    constant DockLigandAtom    *ligandAtoms,
+    uint                        numLigAtoms,
+    threadgroup const float3   *tg_flexPos,
+    constant FlexSidechainAtom *flexAtoms,
+    uint                        numFlexAtoms,
+    uint                        lane)
+{
+    float laneDelta = 0.0f;
+    for (uint fa = lane; fa < numFlexAtoms; fa += 32u) {
+        int flexType = flexAtoms[fa].vinaType;
+        if (flexType < 0) continue;
+        float3 rotatedPos = tg_flexPos[fa];
         float3 refPos = float3(flexAtoms[fa].referencePosition);
+        if (distance_squared(rotatedPos, refPos) < 1e-12f) continue;
         for (uint la = 0; la < numLigAtoms; la++) {
             int ligType = ligandAtoms[la].vinaType;
-            delta += vinaPairEnergy(flexType, ligType, distance(rotatedPos, ligPositions[la]))
-                   - vinaPairEnergy(flexType, ligType, distance(refPos, ligPositions[la]));
+            float3 lp = tg_ligPos[la];
+            float r2Rot = distance_squared(rotatedPos, lp);
+            float r2Ref = distance_squared(refPos, lp);
+            if (r2Rot < 64.0f) laneDelta += vinaPairEnergy(flexType, ligType, sqrt(r2Rot));
+            if (r2Ref < 64.0f) laneDelta -= vinaPairEnergy(flexType, ligType, sqrt(r2Ref));
         }
     }
-    return delta;
+    return simd_sum(laneDelta);
+}
+
+/// Gradient dE/dpos of the flex-ligand pair energy on each flex atom (SIMD-cooperative).
+static inline void flexLigandGradientSIMD(
+    threadgroup const float3   *tg_ligPos,
+    constant DockLigandAtom    *ligandAtoms,
+    uint                        numLigAtoms,
+    threadgroup const float3   *tg_flexPos,
+    threadgroup float3         *tg_flexGrad,
+    constant FlexSidechainAtom *flexAtoms,
+    uint                        numFlexAtoms,
+    float                       ligScale,
+    uint                        lane)
+{
+    for (uint fa = lane; fa < numFlexAtoms; fa += 32u) {
+        int flexType = flexAtoms[fa].vinaType;
+        if (flexType < 0) {
+            tg_flexGrad[fa] = float3(0.0f);
+            continue;
+        }
+        float3 fp = tg_flexPos[fa];
+        float3 gAcc = float3(0.0f);
+        for (uint la = 0; la < numLigAtoms; la++) {
+            float3 diff = fp - tg_ligPos[la];
+            float r2 = dot(diff, diff);
+            if (r2 < 1e-12f || r2 >= 64.0f) continue;
+            float invR = rsqrt(r2);
+            float r = r2 * invR;
+            float dEdr;
+            vinaPairEnergyWithDeriv(flexType, ligandAtoms[la].vinaType, r, dEdr);
+            gAcc += (dEdr * invR) * diff;
+        }
+        tg_flexGrad[fa] = gAcc * ligScale;
+    }
 }
 
 // ============================================================================
-// MARK: - Flex-Aware Scoring Kernel
+// MARK: - Flex-vs-Rigid Clash & Rotamer Prior Helpers
+// ============================================================================
+
+constant float kFlexRotamerPriorK  = 0.15f; // kcal/mol/rad² gentle harmonic prior toward native chi=0
+constant float kFlexClashWeight    = 1.0f;  // weight for flex-vs-rigid-receptor steric clash penalty
+constant float kFlexTrustAngle     = 0.35f; // rad, trust-region cap per chi step in localSearchFlex
+
+static inline float flexReceptorClashEnergySIMD(
+    threadgroup const float3   *tg_flexPos,
+    constant FlexSidechainAtom *flexAtoms,
+    uint                        numFlexAtoms,
+    device const half          *affinityMaps,
+    device const int32_t       *typeIndexLookup,
+    constant GridParams        &gridParams,
+    bool                        excludedFromGrid,
+    uint                        lane)
+{
+    if (gridParams.numAffinityTypes == 0u) return 0.0f;
+    float laneClash = 0.0f;
+    for (uint fa = lane; fa < numFlexAtoms; fa += 32u) {
+        int flexType = flexAtoms[fa].vinaType;
+        if (flexType < 0) continue;
+        float3 fp = tg_flexPos[fa];
+        if (!insideGrid(fp, gridParams)) continue;
+        float gRot = sampleTypedAffinityMap(affinityMaps, typeIndexLookup, flexType, fp, gridParams);
+        if (excludedFromGrid) {
+            if (gRot > 0.0f) laneClash += gRot;
+        } else {
+            float3 refPos = float3(flexAtoms[fa].referencePosition);
+            if (distance_squared(fp, refPos) > 1.0f && gRot > 0.0f) {
+                float gRef = insideGrid(refPos, gridParams)
+                    ? max(sampleTypedAffinityMap(affinityMaps, typeIndexLookup, flexType, refPos, gridParams), 0.0f)
+                    : 0.0f;
+                laneClash += max(gRot - gRef, 0.0f);
+            }
+        }
+    }
+    return kFlexClashWeight * simd_sum(laneClash);
+}
+
+static inline void flexReceptorClashGradSIMD(
+    threadgroup const float3   *tg_flexPos,
+    threadgroup float3         *tg_flexGrad,
+    constant FlexSidechainAtom *flexAtoms,
+    uint                        numFlexAtoms,
+    device const half          *affinityMaps,
+    device const int32_t       *typeIndexLookup,
+    constant GridParams        &gridParams,
+    bool                        excludedFromGrid,
+    uint                        lane)
+{
+    if (gridParams.numAffinityTypes == 0u) return;
+    for (uint fa = lane; fa < numFlexAtoms; fa += 32u) {
+        int flexType = flexAtoms[fa].vinaType;
+        if (flexType < 0) continue;
+        float3 fp = tg_flexPos[fa];
+        if (!insideGrid(fp, gridParams)) continue;
+        float3 grad;
+        float gRot = sampleTypedAffinityMapWithGrad(affinityMaps, typeIndexLookup, flexType, fp, gridParams, grad);
+        if (excludedFromGrid) {
+            if (gRot > 0.0f) tg_flexGrad[fa] += kFlexClashWeight * grad;
+        } else {
+            float3 refPos = float3(flexAtoms[fa].referencePosition);
+            if (distance_squared(fp, refPos) > 1.0f && gRot > 0.0f) {
+                float gRef = insideGrid(refPos, gridParams)
+                    ? max(sampleTypedAffinityMap(affinityMaps, typeIndexLookup, flexType, refPos, gridParams), 0.0f)
+                    : 0.0f;
+                if (gRot > gRef) tg_flexGrad[fa] += kFlexClashWeight * grad;
+            }
+        }
+    }
+}
+
+static inline float flexRotamerPriorEnergySIMD(
+    float laneChi, constant FlexTorsionEdge *flexEdges, uint nFlexTor, uint lane)
+{
+    bool hasSlot = false;
+    ushort idx = 0u;
+    if (lane < nFlexTor) {
+        int slot = flexEdges[lane].chiSlot;
+        if (slot >= 0 && slot < 24) {
+            hasSlot = true;
+            idx = ushort(slot);
+        }
+    }
+    // Use simd_shuffle (non-uniform lane index) outside divergent branch.
+    float a = simd_shuffle(laneChi, idx);
+    float prior = hasSlot ? (0.5f * kFlexRotamerPriorK * a * a) : 0.0f;
+    return simd_sum(prior);
+}
+
+// ============================================================================
+// MARK: - Flex-Aware Scoring Kernel (SIMD-Cooperative: 32 lanes / pose)
 // ============================================================================
 
 /// Adds flexible sidechain contribution to poses that have already been scored
-/// against the grid. This kernel runs AFTER the main scorePoses kernel.
-/// It positions the flex sidechains using chi angles, scores them against the
-/// ligand, and adds the (N_rot-normalized) energy delta to the total.
+/// against the grid. Dispatch `populationSize` threadgroups of 32 threads.
 kernel void scoreFlexSidechains(
-    device DockPose             *poses          [[buffer(0)]],
-    constant DockLigandAtom     *ligandAtoms    [[buffer(1)]],
-    constant FlexSidechainAtom  *flexAtoms      [[buffer(2)]],
-    constant FlexTorsionEdge    *flexEdges      [[buffer(3)]],
-    constant int32_t            *flexMoving     [[buffer(4)]],
-    constant FlexParams         &flexParams     [[buffer(5)]],
-    constant GAParams           &gaParams       [[buffer(6)]],
-    constant TorsionEdge        *torsionEdges   [[buffer(7)]],
-    constant int32_t            *movingIndices  [[buffer(8)]],
-    uint                         tid            [[thread_position_in_grid]])
+    device DockPose             *poses           [[buffer(0)]],
+    constant DockLigandAtom     *ligandAtoms     [[buffer(1)]],
+    constant FlexSidechainAtom  *flexAtoms       [[buffer(2)]],
+    constant FlexTorsionEdge    *flexEdges       [[buffer(3)]],
+    constant int32_t            *flexMoving      [[buffer(4)]],
+    constant FlexParams         &flexParams      [[buffer(5)]],
+    constant GAParams           &gaParams        [[buffer(6)]],
+    constant TorsionEdge        *torsionEdges    [[buffer(7)]],
+    constant int32_t            *movingIndices   [[buffer(8)]],
+    device const half           *affinityMaps    [[buffer(9)]],
+    device const int32_t        *typeIndexLookup [[buffer(10)]],
+    constant GridParams         &gridParams      [[buffer(11)]],
+    uint                         tgIdx           [[threadgroup_position_in_grid]],
+    uint                         lane            [[thread_index_in_threadgroup]])
 {
-    if (tid >= gaParams.populationSize) return;
+    if (tgIdx >= gaParams.populationSize) return;
     if (flexParams.numFlexAtoms == 0 || flexParams.numFlexResidues == 0) return;
 
-    device DockPose &pose = poses[tid];
+    device DockPose &pose = poses[tgIdx];
     uint nLig = min(gaParams.numLigandAtoms, 128u);
     uint nFlex = min(flexParams.numFlexAtoms, 64u);
     uint nFlexTor = min(flexParams.numFlexTorsions, 24u);
     uint nTorsions = min(gaParams.numTorsions, 32u);
 
-    // Position ligand atoms
-    float3 ligPositions[128];
-    transformAtoms(ligPositions, ligandAtoms, nLig, pose, torsionEdges, movingIndices, nTorsions);
+    threadgroup float3 tg_ligPos[128];
+    threadgroup float3 tg_flexPos[64];
 
-    // Position flex sidechain atoms
-    float3 flexPositions[64];
-    positionFlexAtoms(flexPositions, flexAtoms, nFlex, flexEdges, flexMoving, pose, nFlexTor);
+    float laneChi = (lane < 24u) ? pose.chiAngles[lane] : 0.0f;
 
-    // Score flex-ligand interactions
-    float flexE = scoreFlexLigandDelta(
-        ligPositions, ligandAtoms, nLig,
-        flexPositions, flexAtoms, nFlex
-    );
+    flexTransformLigandSIMD(tg_ligPos, ligandAtoms, nLig, pose, torsionEdges, movingIndices, nTorsions, lane);
+    flexPositionAtomsSIMD(tg_flexPos, flexAtoms, nFlex, flexEdges, flexMoving, laneChi, nFlexTor, lane);
 
-    // Intermolecular term: same conf-independent normalization as the grid score.
-    pose.energy += flexParams.flexWeight * vinaRotNormalization(float(nTorsions)) * flexE;
+    bool excluded = flexParams.excludedFromGrid != 0u;
+    float flexLigE = excluded
+        ? flexLigandPairEnergySIMD(tg_ligPos, ligandAtoms, nLig, tg_flexPos, flexAtoms, nFlex, lane)
+        : scoreFlexLigandDeltaSIMD(tg_ligPos, ligandAtoms, nLig, tg_flexPos, flexAtoms, nFlex, lane);
+
+    float clashE = flexReceptorClashEnergySIMD(
+        tg_flexPos, flexAtoms, nFlex, affinityMaps, typeIndexLookup, gridParams, excluded, lane);
+    float priorE = flexRotamerPriorEnergySIMD(laneChi, flexEdges, nFlexTor, lane);
+
+    if (lane == 0u) {
+        pose.energy += flexParams.flexWeight * vinaRotNormalization(float(nTorsions)) * flexLigE + clashE + priorE;
+    }
 }
 
 // ============================================================================
 // MARK: - GA Evolution for Chi Angles
 // ============================================================================
 
-/// Mutate and crossover chi angles alongside ligand torsions.
+/// Mutate chi angles alongside ligand torsions, preserving elites and mixing runSeed.
 /// This kernel runs AFTER the main gaEvolve/mcPerturb kernel and modifies
-/// only the chi angle portion of the offspring poses.
+/// only the chi angle portion of non-elite offspring poses.
 kernel void evolveChiAngles(
     device DockPose         *offspring   [[buffer(0)]],
     device const DockPose   *population  [[buffer(1)]],
     constant GAParams       &gaParams    [[buffer(2)]],
     constant FlexParams     &flexParams  [[buffer(3)]],
-    uint                     tid         [[thread_position_in_grid]])
+    uint                     tid         [[thread_position_in_grid]],
+    uint                     lid         [[thread_index_in_threadgroup]],
+    uint                     tgSize      [[threads_per_threadgroup]])
 {
-    if (tid >= gaParams.populationSize) return;
-    if (flexParams.numFlexResidues == 0) return;
+    uint popSize = gaParams.populationSize;
+    bool active = (tid < popSize) && (flexParams.numFlexResidues > 0u);
+
+    // Cooperative tiled elite rank check (matches gaEvolve so elites keep their chi angles intact)
+    float myE = (tid < popSize && isfinite(population[tid].energy) && population[tid].energy < 1e9f)
+        ? population[tid].energy : 1e30f;
+    uint rank = 0u;
+    threadgroup float tileE[256];
+    uint tileSpan = min(tgSize, 256u);
+    for (uint base = 0u; base < popSize; base += tileSpan) {
+        uint count = min(tileSpan, popSize - base);
+        if (lid < count) {
+            float e = population[base + lid].energy;
+            tileE[lid] = (isfinite(e) && e < 1e9f) ? e : 1e30f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (active) {
+            for (uint j = 0u; j < count; j++) {
+                float e = tileE[j];
+                uint idx = base + j;
+                if (e < myE || (e == myE && idx < tid)) rank++;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (!active) return;
 
     uint nChi = min(uint(flexParams.numFlexTorsions), 24u);
-
     device DockPose &child = offspring[tid];
+    child.numChiAngles = int(nChi);
 
-    // Use a simple hash-based RNG seeded from pose state + generation
-    uint seed = tid * 2654435761u + gaParams.generation * 1664525u + 1013904223u;
+    // Preserve elite poses untouched
+    uint numElite = max(popSize / 50u, 1u);
+    if (rank < numElite) return;
 
-    // Per-chi-angle mutation (same rate as torsion angles).
-    // Draws use the high 16 bits of the LCG state: the low bits of a power-of-two
-    // modulus LCG have very short periods (bit k repeats every 2^(k+1) steps).
+    uint seed = tid * 2654435761u + gaParams.generation * 1664525u + gaParams.runSeed * 747796405u + 1013904223u;
     float chiStep = flexParams.chiStep > 0.0f ? flexParams.chiStep : 0.6f;
     for (uint c = 0; c < nChi; c++) {
-        seed = seed * 1664525u + 1013904223u;
-        float r = float(seed >> 16) / 65536.0f;
-        if (r < gaParams.mutationRate) {
-            seed = seed * 1664525u + 1013904223u;
-            float delta = (float(seed >> 16) / 65536.0f * 2.0f - 1.0f) * chiStep;
+        if (gpuRandom(seed, c * 2u) < gaParams.mutationRate) {
+            float delta = (gpuRandom(seed, c * 2u + 1u) * 2.0f - 1.0f) * chiStep;
             child.chiAngles[c] = flexWrapAngle(child.chiAngles[c] + delta);
         }
     }
-
-    child.numChiAngles = int(nChi);
 }
 
 // ============================================================================
-// MARK: - Flex-Aware Local Search
+// MARK: - Flex-Aware Local Search (SIMD-Cooperative: 32 lanes / pose)
 // ============================================================================
 
-/// Local search with analytical chi angle gradients. Runs AFTER the main local search
-/// and AFTER scoreFlexSidechains, which has already added the flex delta for the entry
-/// chi angles to pose.energy; this kernel adds only the change produced by the search.
-/// Uses torque projection (gradient · cross(axis, arm)) instead of finite differences.
+/// Local search with analytical chi angle gradients, flex-vs-rigid clash avoidance,
+/// rotamer harmonic prior, and clamped trust-region steps.
+/// Dispatch `populationSize` threadgroups of 32 threads (eliminates 4.3 KB/thread stack spill
+/// and skips redundant gradient recomputation on rejected backtracking steps).
 kernel void localSearchFlex(
-    device DockPose             *poses          [[buffer(0)]],
-    constant DockLigandAtom     *ligandAtoms    [[buffer(1)]],
-    constant FlexSidechainAtom  *flexAtoms      [[buffer(2)]],
-    constant FlexTorsionEdge    *flexEdges      [[buffer(3)]],
-    constant int32_t            *flexMoving     [[buffer(4)]],
-    constant FlexParams         &flexParams     [[buffer(5)]],
-    constant GAParams           &gaParams       [[buffer(6)]],
-    constant TorsionEdge        *torsionEdges   [[buffer(7)]],
-    constant int32_t            *movingIndices  [[buffer(8)]],
-    device const half           *affinityMaps   [[buffer(9)]],
+    device DockPose             *poses           [[buffer(0)]],
+    constant DockLigandAtom     *ligandAtoms     [[buffer(1)]],
+    constant FlexSidechainAtom  *flexAtoms       [[buffer(2)]],
+    constant FlexTorsionEdge    *flexEdges       [[buffer(3)]],
+    constant int32_t            *flexMoving      [[buffer(4)]],
+    constant FlexParams         &flexParams      [[buffer(5)]],
+    constant GAParams           &gaParams        [[buffer(6)]],
+    constant TorsionEdge        *torsionEdges    [[buffer(7)]],
+    constant int32_t            *movingIndices   [[buffer(8)]],
+    device const half           *affinityMaps    [[buffer(9)]],
     device const int32_t        *typeIndexLookup [[buffer(10)]],
-    constant GridParams         &gridParams     [[buffer(11)]],
-    constant uint32_t           *intraPairs     [[buffer(12)]],
-    uint                         tid            [[thread_position_in_grid]])
+    constant GridParams         &gridParams      [[buffer(11)]],
+    constant uint32_t           *intraPairs      [[buffer(12)]],
+    uint                         tgIdx           [[threadgroup_position_in_grid]],
+    uint                         lane            [[thread_index_in_threadgroup]])
 {
-    if (tid >= gaParams.populationSize) return;
+    if (tgIdx >= gaParams.populationSize) return;
     if (flexParams.numFlexAtoms == 0 || flexParams.numFlexResidues == 0) return;
 
-    device DockPose &pose = poses[tid];
+    device DockPose &pose = poses[tgIdx];
     uint nLig = min(gaParams.numLigandAtoms, 128u);
     uint nFlex = min(flexParams.numFlexAtoms, 64u);
     uint nFlexTor = min(flexParams.numFlexTorsions, 24u);
     uint nTorsions = min(gaParams.numTorsions, 32u);
+    bool excluded = flexParams.excludedFromGrid != 0u;
+    float ligScale = flexParams.flexWeight * vinaRotNormalization(float(nTorsions));
 
-    float3 ligPositions[128];
-    float3 flexPositions[64];
-    float3 flexGrad[64];
+    threadgroup float3 tg_ligPos[128];
+    threadgroup float3 tg_flexPos[64];
+    threadgroup float3 tg_flexGrad[64];
 
-    float stepSize = 0.3f;
+    float laneChi = (lane < 24u) ? pose.chiAngles[lane] : 0.0f;
+    float stepSize = 0.25f;
     uint maxSteps = min(gaParams.localSearchSteps, 15u);
 
-    // Transform ligand once (doesn't change during chi optimization)
-    transformAtoms(ligPositions, ligandAtoms, nLig, pose, torsionEdges, movingIndices, nTorsions);
+    flexTransformLigandSIMD(tg_ligPos, ligandAtoms, nLig, pose, torsionEdges, movingIndices, nTorsions, lane);
+    flexPositionAtomsSIMD(tg_flexPos, flexAtoms, nFlex, flexEdges, flexMoving, laneChi, nFlexTor, lane);
 
-    // The reference-position term of the delta is constant during the search and cancels
-    // in (final - initial), so only the rotated pair energy is tracked.
-    positionFlexAtoms(flexPositions, flexAtoms, nFlex, flexEdges, flexMoving, pose, nFlexTor);
-    float initialE = flexLigandPairEnergy(ligPositions, ligandAtoms, nLig, flexPositions, flexAtoms, nFlex);
+    float initialE = ligScale * flexLigandPairEnergySIMD(tg_ligPos, ligandAtoms, nLig, tg_flexPos, flexAtoms, nFlex, lane)
+                   + flexReceptorClashEnergySIMD(tg_flexPos, flexAtoms, nFlex, affinityMaps, typeIndexLookup, gridParams, excluded, lane)
+                   + flexRotamerPriorEnergySIMD(laneChi, flexEdges, nFlexTor, lane);
     float currentE = initialE;
 
+    float laneGradChi = 0.0f; // indexed by chiSlot (lane < 24)
+    float maxAbsGrad = 0.0f;
+    bool gradValid = false;
+
     for (uint step = 0; step < maxSteps; step++) {
-        flexLigandGradient(ligPositions, ligandAtoms, nLig, flexPositions, flexGrad, flexAtoms, nFlex);
+        if (!gradValid) {
+            flexLigandGradientSIMD(tg_ligPos, ligandAtoms, nLig, tg_flexPos, tg_flexGrad, flexAtoms, nFlex, ligScale, lane);
+            flexReceptorClashGradSIMD(tg_flexPos, tg_flexGrad, flexAtoms, nFlex, affinityMaps, typeIndexLookup, gridParams, excluded, lane);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Project gradients onto chi angle axes via torque
-        float gradChi[24];
-        bool anyGrad = false;
-        for (uint c = 0; c < nFlexTor; c++) {
-            constant FlexTorsionEdge &edge = flexEdges[c];
-            gradChi[c] = 0.0f;
-            if (edge.chiSlot < 0 || edge.chiSlot >= 24) continue;
-            if (edge.pivotAtom < 0 || uint(edge.pivotAtom) >= nFlex ||
-                edge.axisAtom < 0 || uint(edge.axisAtom) >= nFlex) continue;
+            laneGradChi = 0.0f;
+            for (uint c = 0; c < nFlexTor; c++) {
+                constant FlexTorsionEdge &edge = flexEdges[c];
+                int slot = edge.chiSlot;
+                if (slot < 0 || slot >= 24) continue;
+                if (edge.pivotAtom < 0 || uint(edge.pivotAtom) >= nFlex ||
+                    edge.axisAtom < 0 || uint(edge.axisAtom) >= nFlex) continue;
 
-            float3 pivot = flexPositions[edge.pivotAtom];
-            float3 axisVec = flexPositions[edge.axisAtom] - pivot;
-            float axisLen = length(axisVec);
-            if (axisLen < 1e-6f) continue;
-            float3 axis = axisVec / axisLen;
+                float3 pivot = tg_flexPos[edge.pivotAtom];
+                float3 axisVec = tg_flexPos[edge.axisAtom] - pivot;
+                float axisLen2 = dot(axisVec, axisVec);
+                if (axisLen2 < 1e-12f) continue;
+                float3 axis = axisVec * rsqrt(axisLen2);
 
-            // dE/dchi = sum over moving atoms of: dot(cross(arm, grad), axis)
-            float torque = 0.0f;
-            uint start = uint(max(edge.movingStart, 0));
-            uint count = uint(max(edge.movingCount, 0));
-            for (uint m = start; m < start + count; m++) {
-                int atomIdx = flexMoving[m];
-                if (atomIdx < 0 || uint(atomIdx) >= nFlex) continue;
-                float3 arm = flexPositions[atomIdx] - pivot;
-                torque += dot(cross(arm, flexGrad[atomIdx]), axis);
+                float laneTorque = 0.0f;
+                uint start = uint(max(edge.movingStart, 0));
+                uint count = uint(max(edge.movingCount, 0));
+                for (uint k = lane; k < count; k += 32u) {
+                    int atomIdx = flexMoving[start + k];
+                    if (atomIdx < 0 || uint(atomIdx) >= nFlex) continue;
+                    laneTorque += dot(cross(tg_flexPos[atomIdx] - pivot, tg_flexGrad[atomIdx]), axis);
+                }
+                float totalTorque = simd_sum(laneTorque);
+                if (lane == uint(slot)) {
+                    laneGradChi = totalTorque + kFlexRotamerPriorK * laneChi;
+                }
             }
-            gradChi[c] = torque;
-            if (abs(torque) > 1e-6f) anyGrad = true;
+            maxAbsGrad = simd_max(abs(laneGradChi));
+            gradValid = true;
         }
 
-        if (!anyGrad) break;
+        if (maxAbsGrad < 1e-6f) break;
 
-        // Save chi angles for rollback, then step along negative gradient
-        float oldChi[24];
-        for (uint c = 0; c < nFlexTor; c++) {
-            int slot = flexEdges[c].chiSlot;
-            if (slot < 0 || slot >= 24) continue;
-            oldChi[c] = pose.chiAngles[slot];
-            pose.chiAngles[slot] = flexWrapAngle(oldChi[c] - stepSize * gradChi[c]);
+        float effScale = stepSize;
+        if (effScale * maxAbsGrad > kFlexTrustAngle) {
+            effScale = kFlexTrustAngle / maxAbsGrad;
         }
 
-        // Accept only on improvement of the exact (piecewise) pair energy
-        positionFlexAtoms(flexPositions, flexAtoms, nFlex, flexEdges, flexMoving, pose, nFlexTor);
-        float newE = flexLigandPairEnergy(ligPositions, ligandAtoms, nLig, flexPositions, flexAtoms, nFlex);
+        float oldChi = laneChi;
+        if (lane < 24u && laneGradChi != 0.0f) {
+            float delta = clamp(-effScale * laneGradChi, -kFlexTrustAngle, kFlexTrustAngle);
+            laneChi = flexWrapAngle(oldChi + delta);
+        }
+
+        flexPositionAtomsSIMD(tg_flexPos, flexAtoms, nFlex, flexEdges, flexMoving, laneChi, nFlexTor, lane);
+        float newE = ligScale * flexLigandPairEnergySIMD(tg_ligPos, ligandAtoms, nLig, tg_flexPos, flexAtoms, nFlex, lane)
+                   + flexReceptorClashEnergySIMD(tg_flexPos, flexAtoms, nFlex, affinityMaps, typeIndexLookup, gridParams, excluded, lane)
+                   + flexRotamerPriorEnergySIMD(laneChi, flexEdges, nFlexTor, lane);
 
         if (newE < currentE) {
             currentE = newE;
-            stepSize *= 1.2f;
+            stepSize = min(stepSize * 1.2f, 0.5f);
+            gradValid = false;
         } else {
-            for (uint c = 0; c < nFlexTor; c++) {
-                int slot = flexEdges[c].chiSlot;
-                if (slot >= 0 && slot < 24) pose.chiAngles[slot] = oldChi[c];
-            }
+            laneChi = oldChi;
             stepSize *= 0.5f;
             if (stepSize < 0.001f) break;
-            positionFlexAtoms(flexPositions, flexAtoms, nFlex, flexEdges, flexMoving, pose, nFlexTor);
+            // Keep gradValid = true so the next smaller step reuses the exact same gradient!
         }
     }
 
-    pose.energy += flexParams.flexWeight * vinaRotNormalization(float(nTorsions)) * (currentE - initialE);
+    if (lane < 24u) {
+        pose.chiAngles[lane] = laneChi;
+    }
+    if (lane == 0u) {
+        pose.energy += (currentE - initialE);
+    }
 }

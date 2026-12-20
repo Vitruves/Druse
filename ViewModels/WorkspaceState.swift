@@ -5,9 +5,10 @@ import SwiftUI
 import MetalKit
 
 /// UI/rendering/selection/surface state extracted from AppViewModel.
-/// Value type — stored as a property on @Observable AppViewModel so SwiftUI
-/// bindings (`$vm.workspace.showHydrogens`) chain correctly.
-struct WorkspaceState {
+/// `@Observable` reference type so SwiftUI tracks access per leaf property rather than
+/// invalidating every view when an unrelated workspace field changes.
+@Observable
+final class WorkspaceState {
     // Render state
     var renderMode: RenderMode = .ballAndStick
     var showHydrogens: Bool = true
@@ -15,6 +16,8 @@ struct WorkspaceState {
     var showLigand: Bool = true
     var hiddenChainIDs: Set<String> = []
     var useDirectionalLighting: Bool = false
+    /// Dim geometry behind the view centre, so the far side of the scene recedes.
+    var depthCueing: Bool = true
 
     /// Which residue side chains to show as ball-and-stick in ribbon mode.
     var sideChainDisplay: SideChainDisplay = .none
@@ -23,9 +26,13 @@ struct WorkspaceState {
     /// so the ligand "pops" visually in the binding site.
     var uniformProteinColor: SIMD3<Float>? = nil
 
-    /// Ligand carbon color override. nil = standard CPK gray. Set to yellow for the ligand-focus scheme.
-    /// Only affects carbon atoms in the ligand, not heteroatoms.
+    /// A nil override follows the global scheme, including gold in Ligand Focus.
     var ligandCarbonColor: SIMD3<Float>? = nil
+    var effectiveLigandCarbonColor: SIMD3<Float>? {
+        ligandCarbonColor ?? colorScheme.ligandCarbon
+    }
+    static let cpkCarbon = SIMD3(Element.C.color.x, Element.C.color.y, Element.C.color.z)
+    static let focusGold = SIMD3<Float>(0.85, 0.78, 0.20)
 
     /// Predefined color schemes
     enum MoleculeColorScheme: String, CaseIterable {
@@ -43,7 +50,7 @@ struct WorkspaceState {
         var ligandCarbon: SIMD3<Float>? {
             switch self {
             case .element: return nil
-            case .ligandFocus: return SIMD3<Float>(0.85, 0.78, 0.20) // gold/yellow
+            case .ligandFocus: return WorkspaceState.focusGold
             case .chainColored: return nil
             }
         }

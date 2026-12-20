@@ -14,8 +14,11 @@ extension DruseInterpreter {
 
     /// `export`: every file the workflow produces (poses, results, structures, interactions, analogs, hits, batch ranking, session log).
     static func exportCommands() -> [ConsoleCommand] {
-        let file = { (kind: String) in ConsoleParameter(name: "file", type: .path, summary: "Output file (\(kind))") }
-        let poseNumber = ConsoleParameter(name: "n", type: .int, summary: "1-based pose rank from 'results'")
+        let file = { (kind: String, extensions: [String]) in
+            ConsoleParameter(name: "file", type: .path, summary: "Output file (\(kind))",
+                             completion: .path(extensions: extensions))
+        }
+        let poseNumber = ConsoleParameter(name: "n", type: .int, summary: "1-based pose rank from 'results'", completion: .pose())
         // `export ligands` is `ligand db export` under the export verb: same arguments, options and code.
         let ligandExport = ligandCommands().first { $0.name == "ligand" }?.forms.first { $0.path == ["db", "export"] }
         let selection = [
@@ -24,22 +27,29 @@ extension DruseInterpreter {
         ]
         var forms: [ConsoleForm] = [
             ConsoleForm(path: ["poses"], summary: "Ranked docked poses: SDF with every score term, or multi-model PDB (default top \(AppViewModel.exportedPoseLimit))",
-                        arguments: [file(".sdf or .pdb")],
+                        arguments: [file(".sdf or .pdb", ["sdf", "pdb"])],
                         options: selection + [
                             ConsoleParameter(name: "protein", type: .bool, summary: "PDB only: write the protein once, poses as residues of chain X (default off)")
                         ]) { inv in
                 try exportPoses(inv)
             },
+            ConsoleForm(path: ["drusml1"], summary: "DrusML1 inputs computed on Metal from the most recent rigid docking run",
+                        arguments: [file(".json", ["json"])], options: selection + [
+                            ConsoleParameter(name: "reference", type: .choice(["off", "metal", "openmm"]),
+                                             summary: "Include minimized pocket interaction energies in kcal/mol (default off)")
+                        ]) { inv in
+                try await exportDrusML1(inv)
+            },
             ConsoleForm(path: ["results"], summary: "Results table as CSV: score, every term incl. intra-and-other, cluster, validity, refinement",
-                        arguments: [file(".csv")], options: selection) { inv in
+                        arguments: [file(".csv", ["csv"])], options: selection) { inv in
                 try exportResults(inv)
             },
             ConsoleForm(path: ["pose"], summary: "One docked ligand pose without the protein (.sdf with scores, or .pdb)",
-                        arguments: [poseNumber, file(".sdf or .pdb")]) { inv in
+                        arguments: [poseNumber, file(".sdf or .pdb", ["sdf", "mol", "pdb"])]) { inv in
                 try exportPose(inv)
             },
             ConsoleForm(path: ["complex"], summary: "One docked pose together with the protein as a single PDB",
-                        arguments: [poseNumber, file(".pdb")]) { inv in
+                        arguments: [poseNumber, file(".pdb", ["pdb"])]) { inv in
                 let vm = inv.viewModel
                 let url = inv.requiredURL("file")
                 try requireExtension(url, ["pdb", "ent"], what: "complex")
@@ -49,7 +59,7 @@ extension DruseInterpreter {
                 inv.emit(.success, "Wrote pose #\(index + 1) with \(vm.molecules.protein?.name ?? "the protein") to \(url.path)")
             },
             ConsoleForm(path: ["protein"], summary: "The current (prepared) protein as PDB",
-                        arguments: [file(".pdb")],
+                        arguments: [file(".pdb", ["pdb"])],
                         options: [
                             ConsoleParameter(name: "hydrogens", type: .bool, summary: "Include hydrogen atoms (default on)"),
                             ConsoleParameter(name: "ligand", type: .bool, summary: "Append the active ligand at its current coordinates as HETATM (default off)")
@@ -57,20 +67,35 @@ extension DruseInterpreter {
                 try exportProtein(inv)
             },
             ConsoleForm(path: ["ligand"], summary: "The active ligand at its current coordinates (.sdf/.mol with all atoms, or .pdb)",
-                        arguments: [file(".sdf, .mol or .pdb")]) { inv in
+                        arguments: [file(".sdf, .mol or .pdb", ["sdf", "mol", "pdb"])]) { inv in
                 try exportActiveLigand(inv)
             },
             ConsoleForm(path: ["interactions"], summary: "Protein–ligand interactions of one pose as CSV (type, distance, atoms, residue)",
-                        arguments: [file(".csv")],
+                        arguments: [file(".csv", ["csv"])],
                         options: [
-                            ConsoleParameter(name: "pose", type: .int, summary: "1-based pose rank (default 1)"),
+                            ConsoleParameter(name: "pose", type: .int, summary: "1-based pose rank (default 1)", completion: .pose()),
                             ConsoleParameter(name: "types", type: .choice(["all", "scored"]),
                                              summary: "all detected contact types, or only those the scoring function accounts for (default all)")
                         ]) { inv in
                 try exportInteractions(inv)
             },
+            ConsoleForm(path: ["breakdown"], summary: "Per-residue energy breakdown of one pose as CSV",
+                        arguments: [file(".csv", ["csv"])],
+                        options: [
+                            ConsoleParameter(name: "pose", type: .int, summary: "1-based pose rank (default 1)", completion: .pose()),
+                            ConsoleParameter(name: "mode", type: .choice(["drusina", "gbsa"]), summary: "Model: drusina (default) or gbsa")
+                        ]) { inv in
+                try exportBreakdown(inv)
+            },
+            ConsoleForm(path: ["report"], summary: "Reproducible post-analysis report as self-contained HTML or Markdown (.html or .md)",
+                        arguments: [file(".html or .md", ["html", "md"])],
+                        options: [
+                            ConsoleParameter(name: "pose", type: .int, summary: "1-based pose rank (default 1)", completion: .pose())
+                        ]) { inv in
+                try await exportAnalysisReport(inv)
+            },
             ConsoleForm(path: ["analogs"], summary: "Lead-optimization analogs: CSV (properties, deltas, ADMET, score) or SDF (3D, docked pose when available)",
-                        arguments: [file(".csv or .sdf")],
+                        arguments: [file(".csv or .sdf", ["csv", "sdf"])],
                         options: [
                             ConsoleParameter(name: "status", type: .choice(["all", "passed", "docked"]),
                                              summary: "all, passed (not filtered or failed) or docked analogs only (default all)")
@@ -78,16 +103,16 @@ extension DruseInterpreter {
                 try await exportAnalogs(inv)
             },
             ConsoleForm(path: ["hits"], summary: "Virtual-screening hits from 'screen': CSV table or SDF with best poses",
-                        arguments: [file(".csv or .sdf")],
+                        arguments: [file(".csv or .sdf", ["csv", "sdf"])],
                         options: [ConsoleParameter(name: "top", type: .int, summary: "SDF only: the N best hits (default 100)")]) { inv in
                 try exportScreeningHits(inv)
             },
             ConsoleForm(path: ["batch"], summary: "Batch-docking ranking from 'dock batch' as CSV (best pose terms per ligand)",
-                        arguments: [file(".csv")]) { inv in
+                        arguments: [file(".csv", ["csv"])]) { inv in
                 try exportBatchRanking(inv)
             },
             ConsoleForm(path: ["session-log"], summary: "This session's command history and activity log as text",
-                        arguments: [file(".txt or .log")]) { inv in
+                        arguments: [file(".txt or .log", ["log", "txt"])]) { inv in
                 try exportSessionLog(inv)
             }
         ]
@@ -111,6 +136,8 @@ extension DruseInterpreter {
                     "export protein out/prepared.pdb hydrogens=off",
                     "export ligands out/library.sdf subset=prepared",
                     "export interactions out/contacts.csv pose=1",
+                    "export breakdown out/pose1_breakdown.csv pose=1",
+                    "export report out/pose1_report.html pose=1",
                     "export analogs out/analogs.csv status=docked",
                     "export session-log out/session.log"
                 ]
@@ -142,6 +169,50 @@ extension DruseInterpreter {
         return ligand
     }
 
+    private static func exportDrusML1(_ inv: ConsoleInvocation) async throws {
+        let url = inv.requiredURL("file")
+        try requireExtension(url, ["json"], what: "DrusML1 inputs")
+        let vm = inv.viewModel
+        let poses = try selectedPoses(inv, defaultTop: nil).map(\.result)
+        guard let ligand = vm.docking.originalDockingLigand,
+              let cache = vm.docking.preparedProteinCache, let engine = vm.docking.dockingEngine,
+              !vm.docking.isDocking, !vm.docking.isBatchDocking, !vm.leadOpt.isDocking,
+              !engine.isRunning, engine.proteinStructure === cache.protein,
+              let pocket = vm.docking.resultPocket,
+              let (features, inputs) = await engine.drusML1Features(poses: poses, ligand: ligand, pocket: pocket) else {
+            throw ConsoleError("DrusML1 inputs unavailable. Run rigid docking with a prepared receptor first.")
+        }
+        let reference = PocketRefinement(rawValue: inv.string("reference") ?? "off") ?? .off
+        var energy: [Float]?, atomEnergy: [Float]?
+        var solvers: [String]?
+        if reference != .off {
+            let refiner = OpenMMPocketRefiner.shared
+            let values = await refiner.refine(receptor: inputs.receptor, poses: inputs.sites, backend: reference)
+            if let failed = values.firstIndex(where: { $0 == nil }) {
+                throw ConsoleError("DrusML1 receptor minimization failed for pose \(failed + 1)")
+            }
+            let complete = values.compactMap { $0 }
+            guard complete.count == poses.count,
+                  let labels = await engine.drusML1?.relaxedLabels(complete, inputs: inputs, queue: engine.commandQueue)
+            else { throw ConsoleError("Could not verify per-atom DrusML1 reference energies") }
+            energy = complete.map(\.interactionEnergyKcal)
+            atomEnergy = labels
+            solvers = complete.map { $0.backend.rawValue }
+        }
+        let template = SDFWriter.heavyAtomTemplate(ligand)
+        let payload = DrusML1.Export(
+            pH: cache.pH, chargeMethod: cache.chargeMethod.rawValue,
+            preparedAtoms: cache.protein.atoms.count, hydrogens: cache.protein.atoms.count - inputs.receptor.atoms.count,
+            atomicNumbers: template.atoms.map { $0.element.rawValue },
+            bonds: template.bonds.map { [$0.atomIndex1, $0.atomIndex2] },
+            poseCount: poses.count, positions: poses.flatMap { $0.transformedAtomPositions.flatMap { [$0.x, $0.y, $0.z] } },
+            featuresF32LE: Data(bytes: features.values.contents(), count: features.values.length),
+            reference: reference.rawValue, solvers: solvers, interactionEnergyKcal: energy, atomEnergyKcal: atomEnergy
+        )
+        try writeFile(url) { try JSONEncoder().encode(payload).write(to: url, options: .atomic) }
+        inv.emit(.success, "Wrote DrusML1 inputs for \(poses.count) poses to \(url.path)")
+    }
+
     /// Writes the ranked poses as SDF with every score term, or as a multi-model PDB.
     private static func exportPoses(_ inv: ConsoleInvocation) throws {
         let vm = inv.viewModel
@@ -149,7 +220,7 @@ extension DruseInterpreter {
         let format = try requireExtension(url, ["sdf", "pdb", "ent"], what: "poses")
         let poses = try selectedPoses(inv, defaultTop: AppViewModel.exportedPoseLimit)
         let ligand = try dockedLigand(vm)
-        let method = vm.docking.scoringMethod
+        let method = vm.docking.resultScoringMethod
         if format == "sdf" {
             if inv.has("protein") { inv.emit(.warning, "protein= applies to PDB output only — ignored for SDF") }
             try writeFile(url) { try SDFWriter.save(SDFWriter.writeDockingPoses(poses, ligand: ligand, method: method), to: url) }
@@ -157,7 +228,7 @@ extension DruseInterpreter {
             let models = poses.map { pose in
                 (rank: pose.rank, positions: pose.result.transformedAtomPositions,
                  scoreLine: String(format: "Druse pose #%d  score=%.2f %@  cluster=%d", pose.rank,
-                                   pose.result.displayScore(method: method), method.unitLabel, pose.result.clusterID))
+                                   pose.result.energy, method.unitLabel, pose.result.clusterID))
             }
             let title = "Druse docking poses of \(ligand.name) (\(ConsoleNames.scoring(method)))"
             let pdb = inv.bool("protein") == true
@@ -174,14 +245,9 @@ extension DruseInterpreter {
         let url = inv.requiredURL("file")
         try requireExtension(url, ["csv"], what: "results")
         let poses = try selectedPoses(inv, defaultTop: nil)
-        let method = vm.docking.scoringMethod
+        let method = vm.docking.resultScoringMethod
         let ligandName = (try? dockedLigand(vm))?.name ?? "ligand"
-        var rows: [[String]] = []
-        for pose in poses {
-            let fields = DockingPoseRecord.fields(rank: pose.rank, result: pose.result, method: method)
-            if rows.isEmpty { rows.append(["Ligand"] + fields.map(\.name)) }
-            rows.append([ligandName] + fields.map(\.value))
-        }
+        let rows = DockingPoseRecord.rows(poses, ligandName: ligandName, method: method)
         try writeFile(url) { try CSV.text(rows).write(to: url, atomically: true, encoding: .utf8) }
         inv.emit(.success, "Wrote \(poses.count) results (\(rows.first?.count ?? 0) columns) to \(url.path)")
     }
@@ -208,9 +274,9 @@ extension DruseInterpreter {
         let index = try poseIndex(inv)
         let ligand = try dockedLigand(vm)
         let result = vm.docking.dockingResults[index]
-        let method = vm.docking.scoringMethod
+        let method = vm.docking.resultScoringMethod
         if format == "pdb" || format == "ent" {
-            let title = String(format: "Druse pose %d  score=%.2f %@", index + 1, result.displayScore(method: method), method.unitLabel)
+            let title = String(format: "Druse pose %d  score=%.2f %@", index + 1, result.energy, method.unitLabel)
             let pdb = PDBWriter.combinedPose(protein: nil, ligandTemplate: ligand,
                                              ligandPositions: result.transformedAtomPositions, title: title)
             try writeFile(url) { try PDBWriter.save(pdb, to: url) }
@@ -285,7 +351,7 @@ extension DruseInterpreter {
         let template = SDFWriter.heavyAtomTemplate(ligand)
         let proteinAtoms = protein.atoms.filter { $0.element != .H }
         // Drusina accounts for every interaction type, so it serves as "report all types".
-        let method: ScoringMethod = inv.string("types") == "scored" ? vm.docking.scoringMethod : .drusina
+        let method: ScoringMethod = inv.string("types") == "scored" ? vm.docking.resultScoringMethod : .drusina
         let interactions = InteractionDetector.detect(
             ligandAtoms: template.atoms, ligandPositions: result.transformedAtomPositions,
             proteinAtoms: proteinAtoms, ligandBonds: template.bonds, scoringMethod: method
@@ -310,6 +376,77 @@ extension DruseInterpreter {
         let counts = Dictionary(grouping: interactions, by: \.type.label).map { "\($0.value.count) \($0.key)" }.sorted()
         inv.emit(.success, "Wrote \(interactions.count) interactions of pose #\(index + 1) to \(url.path)"
                  + (counts.isEmpty ? "" : " (" + counts.joined(separator: ", ") + ")"))
+    }
+
+    private static func exportBreakdown(_ inv: ConsoleInvocation) throws {
+        let vm = inv.viewModel
+        let url = inv.requiredURL("file")
+        try requireExtension(url, ["csv"], what: "breakdown")
+        try requireProtein(vm)
+        let index: Int? = vm.docking.dockingResults.isEmpty ? nil : (try poseIndex(inv, argument: "pose"))
+        let mode: EnergyBreakdownMode = (inv.string("mode") ?? "drusina").lowercased() == "gbsa" ? .gbsa : .drusina
+        guard let report = vm.analyzePoseEnergyBreakdown(pose: index, mode: mode) else {
+            throw ConsoleError("no pose or ligand available for breakdown")
+        }
+        var rows: [[String]] = [["Residue", "Chain", "Seq", "Total", "Steric", "Hydrophobic", "HBond", "Electrostatic", "Special", "Desolvation", "Closest_Dist"]]
+        for r in report.residueContributions {
+            rows.append([
+                r.displayLabel, r.chainID, "\(r.residueSeq)",
+                String(format: "%.3f", r.total), String(format: "%.3f", r.steric),
+                String(format: "%.3f", r.hydrophobic), String(format: "%.3f", r.hbond),
+                String(format: "%.3f", r.electrostatic), String(format: "%.3f", r.special),
+                String(format: "%.3f", r.desolvation), String(format: "%.2f", r.closestDistance)
+            ])
+        }
+        try writeFile(url) { try CSV.text(rows).write(to: url, atomically: true, encoding: .utf8) }
+        inv.emit(.success, "Wrote \(report.residueContributions.count) residue breakdown rows (\(mode.rawValue)) to \(url.path)")
+    }
+
+    private static func exportAnalysisReport(_ inv: ConsoleInvocation) async throws {
+        let vm = inv.viewModel
+        let url = inv.requiredURL("file")
+        let ext = try requireExtension(url, ["html", "md"], what: "report")
+        try requireProtein(vm)
+        let index: Int? = vm.docking.dockingResults.isEmpty ? nil : (try poseIndex(inv, argument: "pose"))
+        guard let protein = vm.molecules.protein,
+              let placement = vm.ligandPlacement(pose: index),
+              let breakdown = vm.analyzePoseEnergyBreakdown(pose: index) else {
+            throw ConsoleError("no pose or ligand available for report export")
+        }
+        let result = index.flatMap { vm.docking.dockingResults.indices.contains($0) ? vm.docking.dockingResults[$0] : nil }
+        let ligName = (vm.docking.originalDockingLigand ?? vm.molecules.ligand)?.name ?? placement.label
+        let smiles = (vm.docking.originalDockingLigand ?? vm.molecules.ligand)?.smiles ?? ""
+        let plif = PLIFAnalyzer.computeFingerprint(
+            proteinAtoms: protein.atoms,
+            ligandHeavyAtoms: placement.atoms,
+            ligandPositions: placement.positions,
+            poseIndex: index ?? 0,
+            ligandName: ligName,
+            score: result?.energy ?? 0
+        )
+        let svg = smiles.isEmpty ? nil : await RDKitBridge.moleculeToSVG(smiles: smiles, width: 320, height: 220)
+        let method = vm.docking.resultScoringMethod
+        let pH = vm.molecules.protonationPH
+        let snippet = "prep pH=\(String(format: "%.1f", pH)); dock set scoring=\(ConsoleNames.scoring(method)); dock; breakdown pose=\((index ?? 0) + 1); bupa pose=\((index ?? 0) + 1)"
+        let input = AnalysisReportInput(
+            receptorName: protein.name,
+            ligandName: ligName,
+            ligandSMILES: smiles,
+            prepPH: pH,
+            scoringMethod: method,
+            poseRank: (index ?? 0) + 1,
+            result: result,
+            breakdown: breakdown,
+            plifBits: Array(plif.bits),
+            stability: nil,
+            svgDepiction: svg,
+            druseScriptSnippet: snippet,
+            generatedAt: Date()
+        )
+        let format: AnalysisReportFormat = ext == "md" ? .markdown : .html
+        let content = AnalysisReportExporter.render(input, format: format)
+        try writeFile(url) { try content.write(to: url, atomically: true, encoding: .utf8) }
+        inv.emit(.success, "Wrote \(format.rawValue.uppercased()) post-analysis report to \(url.path)")
     }
 
     // MARK: Analogs
@@ -386,7 +523,7 @@ extension DruseInterpreter {
         guard !ranked.isEmpty else { throw ConsoleError("no batch results — run 'dock batch' first") }
         let url = inv.requiredURL("file")
         try requireExtension(url, ["csv"], what: "batch")
-        let method = vm.docking.scoringMethod
+        let method = vm.docking.batchScoringMethod
         var rows: [[String]] = []
         for (i, entry) in ranked.enumerated() {
             guard let best = entry.results.first else { continue }
@@ -436,24 +573,14 @@ extension DruseInterpreter {
 
 // MARK: - CSV and analog records
 
-/// RFC 4180 CSV text: fields containing a comma, quote or line break are quoted.
-private enum CSV {
-    static func text(_ rows: [[String]]) -> String {
-        rows.map { $0.map(field).joined(separator: ",") }.joined(separator: "\n") + "\n"
-    }
-
-    private static func field(_ value: String) -> String {
-        guard value.contains(where: { $0 == "," || $0 == "\"" || $0.isNewline }) else { return value }
-        return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
-    }
-}
-
 /// Columns of an exported lead-optimization analog, shared by the CSV rows and the SDF properties.
 private enum AnalogRecord {
     /// Column names, in the order of `row`.
     static let header = [
-        "Name", "SMILES", "Status", "Score", "Score_Unit", "Delta_MW", "Delta_LogP", "Delta_TPSA", "Delta_RotBonds",
-        "MW", "LogP", "TPSA", "HBD", "HBA", "RotBonds", "Lipinski", "Veber",
+        "Name", "SMILES", "Status", "Score", "Score_Unit", "Core_RMSD", "Docked_State",
+        "Delta_MW", "Delta_LogP", "Delta_TPSA", "Delta_RotBonds",
+        "MW", "LogP", "TPSA", "HBD", "HBA", "RotBonds", "Fsp3", "QED", "SA_Score", "PAINS", "Brenk",
+        "Lipinski", "Veber",
         "hERG", "CYP2D6", "CYP3A4", "BBB", "Metabolic_Stability", "LogS", "Drug_Likeness"
     ]
 
@@ -470,11 +597,15 @@ private enum AnalogRecord {
         case .filtered: status = "filtered"
         case .failed: status = "failed"
         }
+        let mc = analog.medChem
         return [
             analog.name, analog.smiles, status, f2(analog.bestScore), analog.bestScore == nil ? "" : method.unitLabel,
+            f2(analog.coreRMSD), analog.dockedStateLabel ?? "",
             f2(analog.deltaMW), f2(analog.deltaLogP), f2(analog.deltaTPSA), analog.deltaRotBonds.map { "\($0)" } ?? "",
             f2(d?.molecularWeight), f2(d?.logP), f2(d?.tpsa), d.map { "\($0.hbd)" } ?? "", d.map { "\($0.hba)" } ?? "",
-            d.map { "\($0.rotatableBonds)" } ?? "", d.map { $0.lipinski ? "pass" : "fail" } ?? "", d.map { $0.veber ? "pass" : "fail" } ?? "",
+            d.map { "\($0.rotatableBonds)" } ?? "", f2(d?.fractionCSP3),
+            f2(mc?.qed), f2(mc?.saScore), mc.map { "\($0.painsCount)" } ?? "", mc.map { "\($0.brenkCount)" } ?? "",
+            d.map { $0.lipinski ? "pass" : "fail" } ?? "", d.map { $0.veber ? "pass" : "fail" } ?? "",
             f2(a?.hergLiability), f2(a?.cyp2d6Inhibition), f2(a?.cyp3a4Inhibition), f2(a?.bbbPermeability),
             f2(a?.metabolicStability), f2(a?.aqueousSolubility), a.map { String(format: "%.2f", $0.drugLikeness) } ?? ""
         ]

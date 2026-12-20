@@ -13,7 +13,7 @@ Prerequisites: a prepared receptor and a selected pocket (see [Preparation.md](P
 | Input | A `.smi`/`.smiles`/`.txt` or `.sdf`/`.mol` library file | Entries of the Ligand Database |
 | Preparation | RDKit 3D embedding inside the pipeline, in parallel batches | Whatever the Ligand Database holds (`ligand prep`) |
 | Search | GPU pre-score, then a batched GA on a shortlist | The full single-ligand docking pipeline, one ligand after another |
-| Scoring | Vina affinity grids | Any session scoring function (`scoring=vina\|drusina\|druseaf\|pignet2`) |
+| Scoring | Vina affinity grids | Any session scoring function (`scoring=vina\|drusina\|drusml1\|pignet2`) |
 | Output | Ranked `screeningHits` with descriptors | One `DockingResult` list per ligand, ranked by best pose |
 | Scale | Up to `max` molecules (default 100 000) | Tens to hundreds of prepared entries |
 
@@ -26,7 +26,7 @@ Prerequisites: a prepared receptor and a selected pocket (see [Preparation.md](P
 1. **Prepare** — the library is truncated to `max` molecules and processed in batches of 256. Each batch goes to `RDKitBridge.batchProcess` off the main actor, which embeds, minimises and charges the molecules in parallel through TBB in the C++ core, and descriptors are computed per molecule. Progress 0 → 0.3.
 2. **Pre-score** — a batched Metal kernel pair scores random rigid poses for every prepared ligand against the shared grids. Progress 0.3 → 0.4.
 3. **Shortlist and GA** — the best-prescoring fraction is docked flexibly with a batched GA. Progress 0.3 → 0.8.
-4. **Optional post-processing** — MMFF94 strain penalty, OpenMM pocket minimisation, GFN2-xTB single points.
+4. **Optional post-processing** — MMFF94 strain penalty, Metal or OpenMM pocket minimisation, GFN2-xTB single points.
 5. **ADMET annotation** — predictions for the top hits when the models are installed.
 
 Library parsing: a SMILES file is read as one molecule per line, `SMILES [name]` (whitespace- or tab-separated), skipping blank lines and lines starting with `#`; unnamed lines become `Mol_N`. An SDF uses each molecule's recorded SMILES, or one derived from its connection table, and unnamed records become `Mol_N`.
@@ -59,7 +59,8 @@ All optional, applied after the hits are sorted by energy:
 | Step | Option | Default | Effect |
 |---|---|---|---|
 | MMFF94 strain | `strain=on\|off` | off | Computes docked − relaxed MMFF energy per hit and, when strain exceeds 6 kcal/mol, adds `0.5 × (strain − 6)` to the score. Off by default to keep Vina screening scorer-pure. |
-| OpenMM | `openmm-top=N` | 25 | Pocket minimisation of the top N hits. The force-field interaction energy is recorded as an **annotation only** — it is on a different scale and must not feed the ranking. Skipped with a log note when OpenMM is not compiled in. |
+| Pocket minimisation | `pocket-refine=metal\|openmm\|off` | metal | Metal processes up to eight hits together and retries failed poses with OpenMM when available. Choose `openmm` for the CPU reference. |
+| Number of relaxed hits | `openmm-top=N` | 25 | Applies to either backend. Set to 0 to skip relaxation. Interaction energies are annotations and leave the order unchanged. |
 | GFN2-xTB | `gfn2-top=N` | 0 (off) | Single-point GFN2-xTB energy of the top N hits with water solvation. |
 | ADMET | `admet=on\|off` | on | Predictions for at most the first **1000** hits, and only when the CoreML ADMET models are installed. |
 
@@ -69,13 +70,13 @@ Lipinski and Veber are **not** generation-time filters in screening: every prepa
 
 ## Scoring function
 
-`screen` always ranks on the Vina-typed affinity grids used by the batched kernels; the session's `scoring=` setting does not change it. To screen with Drusina, DruseAFv4 or Vina + PIGNet2, import the library into the Ligand Database and use `dock batch scoring=…`, which runs the full per-ligand pipeline. See [Scoring.md](Scoring.md).
+`screen` always ranks on the Vina-typed affinity grids used by the batched kernels; the session's `scoring=` setting does not change it. To screen with Drusina, DrusML1 or Vina + PIGNet2, import the library into the Ligand Database and use `dock batch scoring=…`, which runs the full per-ligand pipeline. See [Scoring.md](Scoring.md).
 
 ## Progress and cancellation
 
 The pipeline publishes a `ScreeningState` (`preparing`, `docking`, `complete`, `failed`) and a 0–1 progress value, polled every 500 ms into the Results step and into the console's progress line (`Screening: preparing ligands (37%)`).
 
-Cancellation uses an atomic flag held in heap memory so the same token can be shared between Swift tasks and the C++ TBB `parallel_for` that prepares the ligands. `screen stop` (or the GUI cancel) sets it; the flag is checked between preparation batches, between pre-score batches, between GA batches, and during strain and OpenMM post-processing, so a cancelled run stops within a batch rather than at the end.
+Cancellation uses an atomic flag held in heap memory so the same token can be shared between Swift tasks and the C++ TBB `parallel_for` that prepares the ligands. `screen stop` (or the GUI cancel) sets it; the flag is checked between preparation batches, between pre-score batches, between GA batches, and during strain and pocket post-processing, so a cancelled run stops within a batch rather than at the end.
 
 ## Practical scale
 
@@ -84,7 +85,7 @@ Hard limits and shapes that the code imposes:
 - `max` molecules per run, default **100 000**; everything beyond the cut is never read.
 - **128 heavy atoms** per ligand is the GPU limit, in both the screening pre-score and `dock batch`; larger molecules are skipped.
 - Flexible docking is capped at `shortlist-max` = **4096** ligands, with at least `shortlist-min` = **128**.
-- ADMET annotation covers at most the first **1000** hits; OpenMM the top 25 by default.
+- ADMET annotation covers at most the first **1000** hits; pocket minimisation covers the top 25 by default.
 - SDF export writes the top 100 hits by default; the CSV always lists every hit.
 
 In other words, a hundred-thousand-molecule library is prepared and rigid-pre-scored in full, and roughly a third of it (bounded by 4096) is docked flexibly. For libraries larger than that, split them or lower `max`.
@@ -97,7 +98,7 @@ Export:
 
 | File | Contents |
 |---|---|
-| `.csv` | Every hit: rank, name, SMILES, energy, strain, pre-score energy, OpenMM energy, ML score, composite score, MW, cLogP, HBD, HBA, TPSA, rotatable bonds, Lipinski, drug-likeness |
+| `.csv` | Every hit: rank, name, SMILES, energy, strain, pre-score energy, pocket interaction energy (`OpenMMEnergy` for compatibility), ML score, composite score, MW, cLogP, HBD, HBA, TPSA, rotatable bonds, Lipinski, drug-likeness |
 | `.sdf` | The top `top=` hits (default 100) with their docked heavy-atom geometry, and properties Name, SMILES, Energy, CompositeScore, plus PrescreenEnergy, OpenMMEnergy and ML_Score when present |
 
 The GUI's "Export Hits (CSV + SDF)" writes the CSV and, next to it, a `.sdf` with the top 100. The `ML_Score` column exists for an ML re-ranking stage that the current pipeline does not populate, so it reads `N/A`.

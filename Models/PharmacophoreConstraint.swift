@@ -326,6 +326,26 @@ enum ConstraintAtomResolver {
 
 extension PharmacophoreConstraintDef {
 
+    /// Validation and encoding must count the same targets, including expanded residues.
+    func gpuPositions(atoms: [Atom], residues: [Residue]) -> [SIMD3<Float>] {
+        if !targetPositions.isEmpty { return targetPositions }
+        if sourceType == .ligand { return [.zero] }
+        return ConstraintAtomResolver.resolveTargetPositions(constraint: self, atoms: atoms, residues: residues)
+    }
+
+    static func validationIssue(_ constraints: [Self], atoms: [Atom], residues: [Residue]) -> String? {
+        var count = 0
+        for constraint in constraints where constraint.isEnabled {
+            let targets = constraint.gpuPositions(atoms: atoms, residues: residues)
+            guard !targets.isEmpty, targets.allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.z.isFinite }) else {
+                return "No valid target for \(constraint.targetLabel). Check the selected structure."
+            }
+            count += targets.count
+        }
+        let limit = Int(MAX_PHARMACOPHORE_CONSTRAINTS)
+        return count > limit ? "\(count) active target positions exceed the GPU limit of \(limit). Disable or remove some constraints." : nil
+    }
+
     /// Convert a set of constraint definitions into GPU-ready structs.
     /// Residue-scope constraints are expanded into multiple GPU constraints sharing a groupID.
     /// Returns (constraints, params) ready for Metal buffer creation.
@@ -338,20 +358,7 @@ extension PharmacophoreConstraintDef {
         var currentGroupID: UInt16 = 0
 
         for def in constraints where def.isEnabled {
-            let positions: [SIMD3<Float>]
-            if !def.targetPositions.isEmpty {
-                // Use pre-resolved positions if available
-                positions = def.targetPositions
-            } else if def.sourceType == .ligand {
-                // Ligand-side: use a dummy position (the constraint checks ligand atom → protein)
-                positions = [SIMD3<Float>(0, 0, 0)]
-            } else {
-                // Resolve from protein structure
-                positions = ConstraintAtomResolver.resolveTargetPositions(
-                    constraint: def, atoms: atoms, residues: residues
-                )
-            }
-
+            let positions = def.gpuPositions(atoms: atoms, residues: residues)
             guard !positions.isEmpty else { continue }
 
             for pos in positions {

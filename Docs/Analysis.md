@@ -18,6 +18,8 @@ A multi-run GA / Monte-Carlo search ends with thousands of final-population pose
 4. **Explicit rerank of cluster representatives.** With rigid-receptor Vina scoring and reranking enabled, Metal evaluates each final walker against explicit receptor atoms before the first selection. The engine refines up to `explicitRerankTopClusters` representatives (default 12), using `explicitRerankVariantsPerCluster` seeds (default 4) and `explicitRerankLocalSearchSteps` grid optimization steps (default 20). It scores the variants explicitly and repeats output selection on the original walkers and refined variants together.
 5. **Vina intra-energy re-referencing** (plain Vina scoring, rigid receptor only). The GPU kernels subtract the input conformer's intramolecular energy, which makes absolute scores depend on the input geometry. Each reported score is shifted onto the best pose's own intra energy, as Vina's `eval_adjusted` does. The shift is a per-run constant, so ranking, the energy window and clustering are unaffected.
 
+Known-site Vina ranking and DrusML1 use a wider candidate set before final clustering. The first pass allows an 8 kcal/mol window, 0.45 Å duplicates and up to 128 clusters. DrusML1 scores up to 64 poses in analytical site order. See [Scoring](Scoring.md#drusml1) for the distinction between pose order and interaction energy.
+
 Each surviving pose carries `clusterID` (the binding mode) and `clusterRank` (0 for the representative). The Results step reports "Kept N of M poses"; the activity log records the same numbers together with the thresholds used.
 
 RMSD here is heavy-atom RMSD in the ligand's own atom order, with **no symmetry correction**, computed as `Σ|a_i − b_i|² < t²·N` with early exit. Clustering evaluates only leader-versus-candidate distances rather than materialising the full n(n−1)/2 matrix, runs off the main actor, and is parallelised across CPU workers once a leader has 2048 or more candidates.
@@ -37,13 +39,15 @@ RMSD here is heavy-atom RMSD in the ligand's own atom order, with **no symmetry 
 | `drusinaCorrection` | `Drusina_Correction` | Drusina's π, halogen, metal and salt-bridge extensions |
 | `constraintPenalty` | `Constraint_Penalty` | Pharmacophore constraint penalty (0 = all satisfied) |
 | `strainEnergy` | `Strain_Energy` | MMFF94 ligand strain, docked minus relaxed |
-| `refinementEnergy` | `Refinement_Energy` | OpenMM pocket interaction energy — annotation only, never part of the ranking |
+| `refinementEnergy` | `Refinement_Energy` | Metal or OpenMM pocket interaction energy, recorded separately from the docking score |
 | `gfn2Energy`, `gfn2DispersionEnergy`, `gfn2SolvationEnergy` | `GFN2_*` | GFN2-xTB total, D4 dispersion and implicit-solvation components |
 | `formLabel`, `formPopulation` | `Form`, `Form_Population` | Ensemble multi-start metadata (tautomer/protomer label and Boltzmann fraction) |
 
-For DruseAFv4 the stored "terms" are not energies: the pKd sits in `stericEnergy` and the model confidence (0–1) in `hydrophobicEnergy`, so `results` prints pKd and a confidence percentage instead of a term breakdown, and the ranking energy is −pKd × confidence.
+For DrusML1, `Energy` is the predicted interaction in kcal/mol. When ranking by geometry, `Pose_Rank_Delta` gives the difference in quality from the first pose. The preferred pose has zero difference. Use the exported order to preserve this ranking.
 
-`results show <n>` prints everything known about one pose: score and its terms, cluster and member index, strain, OpenMM and GFN2-xTB annotations, RMSD to the input pose, chemical form, validity, pose centroid, torsion count and the generation in which it was found.
+For legacy DruseAFv4 the stored "terms" are not energies: the pKd sits in `stericEnergy` and the model confidence (0–1) in `hydrophobicEnergy`, so `results` prints pKd and a confidence percentage instead of a term breakdown, and the ranking energy is −pKd × confidence.
+
+`results show <n>` prints everything known about one pose: score and its terms, cluster and member index, strain, pocket relaxation and GFN2-xTB annotations, RMSD to the input pose, chemical form, validity, pose centroid, torsion count and the generation in which it was found.
 
 ## Interactions
 
@@ -54,7 +58,8 @@ Interaction detection is geometric and runs after the pose is chosen; it is inde
 | Vina | H-bond, hydrophobic |
 | Drusina | all ten types |
 | Vina + PIGNet2 | H-bond, hydrophobic, metal coordination |
-| DruseAFv4 | none — a learned scorer has no per-interaction terms, so lines are hidden |
+| DrusML1 | H-bond, hydrophobic, salt bridge, metal coordination |
+| Legacy DruseAFv4 | none — a learned scorer has no per-interaction terms, so lines are hidden |
 
 `interactions ... all=on` and `export interactions ... types=all` bypass the gate and report every type the detector knows.
 
@@ -83,9 +88,19 @@ In the 3D view, interactions are drawn as colour-coded lines between the two end
 
 ## 2D interaction diagram
 
-The Interaction Diagram window is a radial schematic: a flat skeletal depiction of the ligand in the centre, interacting residues arranged around it, and one styled connector per interaction (dashed for H-bonds, a double dashed pair for salt bridges, an arc for hydrophobic contacts). It is opened per pose from the Results step, from the Results Database toolbar, or from a pose row's diagram button.
+Open **Interaction Diagram** from Results or the Results Database. The window shows the ligand in the centre and the contacting residues around it. The pose picker switches the active result. In **Lead Opt**, the selected docked analog has its own diagram and pose picker. You can inspect each saved pose without changing the parent in Results.
 
-The depiction comes from RDKit 2D coordinates of the ligand SMILES (the recorded SMILES when there is one, otherwise derived from the atom graph) and is matched back onto the docked heavy atoms, falling back to SMILES order when the graphs cannot be aligned. The window supports zoom (0.3×–5×) and pan, double-click to reset, hover tooltips listing each contact of a residue with its distance, a legend with per-type counts, ligand-atom pharmacophore halos and residue classes (polar, acidic, basic, hydrophobic), and PNG (2× scale) or PDF export always rendered on white paper regardless of the app appearance. When RDKit cannot produce a 2D layout at all, the window shows the contacts as a residue table sorted by closest distance instead.
+- Filter by interaction type in the toolbar. Hover over a residue for distances or click it to keep it selected.
+- Open **Contacts** to search by residue, chain or interaction. Rows are ordered by closest contact. Select one and choose **Show in 3D** to centre the viewport on it.
+- The diagram opens fitted to the window. Zoom from 30% to 500% with ⌘+ and ⌘− and drag to pan; the centre button reads **Fit** while the diagram is fitted and the zoom percentage otherwise, and double-clicking the diagram or clicking that button fits it again.
+- Each interaction type has its own line pattern and weight as well as its own colour (dashed hydrogen bonds, dash-dot salt bridges, dotted π contacts, a solid metal coordination line), so the key stays readable in greyscale. The distance sits at the middle of its line, on a pill in the interaction's colour, with the line showing on both sides.
+- The ligand is drawn in full ink with heavier bonds; residue skeletons are grey, their heteroatoms in element colours, so the ligand reads first.
+- A residue shows the group that makes the contact, drawn from its label (which stands for Cα): the side chain, or the backbone N–H or C=O with the peptide bond cut by a wavy line. Bonds have one length and regular angles, and the contact leaves an atom along its free valence. Hydrogens and charges follow the structure: where the residue carries hydrogens they decide the histidine tautomer and whether an acid, amine or thiol is charged (each hydrogen is read on the atom its PDB name points at, so a strained geometry does not move it); otherwise the residue name does (`HID`/`HIE`/`HIP`, `ASH`, `GLH`, `LYN`, `CYM`; a plain name is the standard state at neutral pH). A disulfide or a covalently bound atom is drawn as a cut bond.
+- A residue with hydrophobic contacts only sits beside the ligand atoms it touches most closely, the two marked by facing eyelashes; its other contacts stay in the tooltip and the Contacts list.
+- Residues are placed so that nothing overlaps: each one takes the direction and distance that keep it clear of the ligand, of the other residues and of their lines, and lines do not cross where that can be avoided.
+- **Export** writes the filtered diagram on white in PNG, PDF or SVG. **Legend** toggles the key on screen. From the console, `interactions diagram <file>` writes the same figure for a docked pose or for the loaded ligand where it stands.
+
+Druse matches RDKit's 2D coordinates to the docked heavy-atom graph. If the recorded SMILES describes a different form, it retries with a SMILES derived from the displayed atoms and bonds. If the mapping still fails, a distance-sorted contact list replaces the drawing. Ligand charges are made to fit the drawn bonds, so a nitro group, an N-oxide or an azide reads charge-separated even when the ligand file carried no charges.
 
 ## Pose validity
 
@@ -132,7 +147,7 @@ A separate window (⇧⌘R, or the Database button in the Results step) for brow
 
 | What | File | Contents |
 |---|---|---|
-| Ranked poses | `.sdf` | One record per pose with every `DockingPoseRecord` field: rank, scoring function, score and unit, the five energy terms, Drusina correction, constraint penalty, cluster and cluster rank, generation, validity and failures, minimum protein distance, strain, OpenMM, GFN2 energies, chemical form and population |
+| Ranked poses | `.sdf` | One record per pose with every `DockingPoseRecord` field: rank, scoring function, score and unit, the five energy terms, Drusina correction, constraint penalty, cluster and cluster rank, generation, validity and failures, minimum protein distance, strain, pocket interaction and GFN2 energies, chemical form and population |
 | Ranked poses | `.pdb` | Multi-model PDB, one `MODEL` per pose with a score remark; `protein=on` instead writes the protein once and the poses as residues of chain X |
 | Results table | `.csv` | The same fields as columns, prefixed by the ligand name |
 | One pose | `.sdf` / `.pdb` | The ligand alone at its docked coordinates |
@@ -163,11 +178,12 @@ Interactions and contacts of a pose, of the crystal ligand, or restricted to one
 interactions
 interactions pose=3 type=hbond
 interactions ligand=on all=on
+interactions diagram out/pose1.png
 contacts pose=2 cutoff=4.5
 fingerprint top=10
 ```
 
-RMSD and validity:
+RMSD, validity, energy breakdown, BUPA, pocket complementarity, enrichment, consensus, diversity & mini-MD stability:
 
 ```
 rmsd 1 2
@@ -175,6 +191,14 @@ rmsd matrix top=5
 rmsd reference top=10
 validity top=20
 validity ligand=on
+breakdown pose=1 top=15 atoms=on color=on
+bupa pose=1 burial=0.70
+complementarity pose=1
+enrichment threshold=6.0
+consensus mode=zscore top=15
+diverse top=20 per-scaffold=1
+crossdock top=15
+stability pose=1 ps=50 gbsa=on
 ```
 
 Export:
@@ -186,6 +210,8 @@ export results out/results.csv
 export pose 3 out/pose3.sdf
 export complex 1 out/best_complex.pdb
 export interactions out/contacts.csv pose=1 types=all
+export breakdown out/breakdown.csv pose=1
+export report out/report.html pose=1
 ```
 
 A full post-run script:

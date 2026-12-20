@@ -13,6 +13,7 @@ final class AppViewModel {
     var molecules = MoleculeManager()
     var docking = DockingCoordinator()
     var leadOpt = LeadOptimizationState()
+    var qsar = QSARState()
 
     // MARK: - Shared services
 
@@ -27,6 +28,59 @@ final class AppViewModel {
 
     /// In-flight RCSB text search (cancelled when a new search starts).
     @ObservationIgnored var pdbSearchTask: Task<Void, Never>?
+    @ObservationIgnored var loadingTask: Task<Bool, Never>?
+    var pocketDetectionTask: Task<Void, Never>?
+    @ObservationIgnored var surfaceTask: Task<Void, Never>?
+    @ObservationIgnored var demoTask: Task<Void, Never>?
+    @ObservationIgnored private var cachedRibbonKey: Int?
+    @ObservationIgnored private var cachedRibbonVerts: [RibbonVertex] = []
+    @ObservationIgnored private var cachedRibbonIdxs: [UInt32] = []
+    @ObservationIgnored private var cachedRibbonCAPoints: [(position: SIMD3<Float>, atomID: Int)] = []
+    @ObservationIgnored var ssEvaluatedProteinID: UUID?
+    @ObservationIgnored private var preparationRevision = 0
+    @ObservationIgnored private var cancelPreparationTask: (() -> Void)?
+
+    func cancelLoading() {
+        loadingTask?.cancel()
+        loadingTask = nil
+        workspace.isLoading = false
+        workspace.loadingMessage = ""
+    }
+
+    func startPreparation<T: Sendable>(_ operation: @escaping @MainActor () async -> T) -> Task<T, Never> {
+        preparationRevision += 1
+        let revision = preparationRevision
+        molecules.isMinimizing = true
+        let task = Task {
+            defer {
+                if preparationRevision == revision {
+                    molecules.isMinimizing = false
+                    cancelPreparationTask = nil
+                }
+            }
+            return await operation()
+        }
+        cancelPreparationTask = { task.cancel() }
+        return task
+    }
+
+    func cancelPreparation() {
+        preparationRevision += 1
+        cancelPreparationTask?()
+        cancelPreparationTask = nil
+        molecules.isMinimizing = false
+    }
+
+    func cancelPocketDetection() {
+        pocketDetectionTask?.cancel()
+        pocketDetectionTask = nil
+    }
+
+    func cancelSearch() {
+        pdbSearchTask?.cancel()
+        pdbSearchTask = nil
+        workspace.isSearching = false
+    }
 
     /// Preparation steps applied to the current protein, oldest first (shown by `prep report`).
     /// Cleared whenever a new protein replaces the current one.
@@ -39,9 +93,18 @@ final class AppViewModel {
     /// Activity log
     let log = ActivityLog.shared
 
-    // ML models (detection/ADMET)
-    let pocketDetectorML = PocketDetectorInference()
-    let admetPredictor = ADMETPredictor()
+    // Load each optional model once, only for workflows that need it.
+    @ObservationIgnored private(set) lazy var pocketDetectorML: PocketDetectorInference = {
+        let detector = PocketDetectorInference()
+        detector.loadModel()
+        return detector
+    }()
+
+    @ObservationIgnored private(set) lazy var admetPredictor: ADMETPredictor = {
+        let predictor = ADMETPredictor()
+        predictor.loadModels()
+        return predictor
+    }()
 
     // MARK: - Guided Demo
 
@@ -80,7 +143,18 @@ final class AppViewModel {
         return t
     }
 
-    init() {}
+    init() {
+        molecules.onSurfaceMoleculeChanged = { [weak self] in
+            guard let self, self.workspace.showSurface else { return }
+            self.cancelSurface()
+        }
+        ligandDB.onPreparedEntriesReplaced = { [weak self] replaced, best in
+            guard let self, let active = self.activeLigandEntryID, replaced.contains(active) else { return }
+            let molecule = Molecule(name: best.name, atoms: best.atoms, bonds: best.bonds,
+                                    title: best.smiles, smiles: best.smiles)
+            self.setLigandForDocking(molecule, entryID: best.id)
+        }
+    }
 
     // MARK: - Ligand Management (Single Entry Point)
 
@@ -108,13 +182,9 @@ final class AppViewModel {
                                          bonds: molecule.bonds, title: molecule.title,
                                          smiles: molecule.smiles)
 
+        resetLigandPresentation()
         molecules.ligand = normalizedLigand
         activeLigandEntryID = entryID
-        docking.originalDockingLigand = nil
-        docking.dockingResults = []
-        docking.dockingPosesEvaluated = 0
-        docking.currentInteractions = []
-        renderer?.updateInteractionLines([])
         pushToRenderer()
         // Only fit camera when no protein is loaded (i.e., ligand-only view).
         // When protein is present, preserve the user's current camera orientation
@@ -145,6 +215,10 @@ final class AppViewModel {
         guard index >= 0, index < workspace.ligandConformers.count else { return }
         let conf = workspace.ligandConformers[index]
         workspace.activeConformerIndex = index
+        docking.activePoseIndex = nil
+        docking.currentInteractions = []
+        renderer?.updateInteractionLines([])
+        renderer?.clearGhostPose()
         let name = molecules.ligand?.name ?? "Ligand"
         let smiles = molecules.ligand?.smiles
         molecules.ligand = Molecule(name: name, atoms: conf.atoms, bonds: conf.bonds, title: molecules.ligand?.title ?? "", smiles: smiles)
@@ -324,60 +398,111 @@ final class AppViewModel {
         return removed
     }
 
-    /// Clear the entire protein.
-    func clearProtein() {
-        let name = molecules.protein?.name ?? "protein"
-        molecules.protein = nil
-        resetPreparationHistory()
-        molecules.rawPDBContent = nil
-        molecules.preparationReport = nil
+    private func resetLigandPresentation() {
+        activeLigandEntryID = nil
+        setLigandConformers([])
+        docking.pharmacophoreConstraints.removeAll { $0.sourceType == .ligand }
+        resetPosePresentation()
+        let offset = molecules.protein?.atoms.count ?? 0
+        workspace.hiddenAtomIndices = workspace.hiddenAtomIndices.filter { $0 < offset }
+        workspace.selectedAtomIndices = workspace.selectedAtomIndices.filter { $0 < offset }
+        if let index = workspace.selectedAtomIndex, index >= offset { workspace.selectedAtomIndex = nil }
+    }
+
+    private func resetPosePresentation() {
+        docking.originalDockingLigand = nil
+        docking.dockingResults = []
+        docking.dockingPosesEvaluated = 0
+        docking.activePoseIndex = nil
+        docking.currentInteractions = []
+        docking.selectedPoseIndices = []
+        docking.dockingBestEnergy = .infinity
+        docking.resultsHasInitializedCutoffs = false
+        renderer?.updateInteractionLines([])
+        renderer?.clearGhostPose()
+    }
+
+    /// Commit only after successful parsing. Pose navigation does not replace the input.
+    func replaceReceptor(_ protein: Molecule?, rawPDB: String? = nil) {
+        cancelPreparation()
+        cancelPocketDetection()
+        cancelSurface()
+        if docking.screeningTask != nil { cancelScreening() }
+        if docking.isBatchDocking { cancelBatchDocking() } else if docking.isDocking { stopDocking() }
+        if leadOpt.isDocking || leadOpt.isGenerating { cancelLeadOptimization() }
+        leadOpt = LeadOptimizationState()
+        docking.liveScoringTask?.cancel()
+        docking.liveScoringTask = nil
+        docking.batchResults = []
+        docking.batchProteinID = nil
+        docking.batchPocket = nil
+        docking.batchQueue = []
+        docking.screeningHits = []
+        docking.screeningState = .idle
+        docking.preparedProteinCache = nil
+        docking.pharmacophoreConstraints = []
+        docking.flexibleResidueConfig = FlexibleResidueConfig()
+        docking.receptorEnsemble = []
+        docking.templateConfig = TemplateDockingConfig()
+        docking.activeDisplaceableWaters = []
+        docking.gridInitialized = false
+        docking.gridCenter = .zero
+        docking.gridHalfSize = SIMD3(repeating: 10)
         docking.detectedPockets = []
         docking.selectedPocket = nil
-        workspace.hiddenChainIDs.removeAll()
+        workspace.selectedAtomIndex = nil
+        workspace.selectedAtomIndices = []
+        workspace.selectedResidueIndices = []
+        workspace.hiddenAtomIndices = []
+        workspace.hiddenChainIDs = []
+        workspace.chainColorModes = [:]
+        workspace.chainColorOverrides = [:]
+        workspace.chainColorScopes = [:]
+        workspace.residueSubsets = []
+        workspace.showProtein = true
+        renderer?.clearGridBox()
+        renderer?.clearConstraintIndicators()
+        resetPreparationHistory()
+        molecules.keptWaterKeys = []
+        molecules.proteinPrepared = false
+        molecules.preparationReport = nil
+        molecules.rawPDBContent = rawPDB
+        molecules.protein = protein
+        if protein != nil {
+            molecules.ligand = nil
+            resetLigandPresentation()
+        } else {
+            // Removing just the receptor leaves the active ligand available.
+            resetPosePresentation()
+        }
+    }
+
+    func clearProtein() {
+        let name = molecules.protein?.name ?? "protein"
+        replaceReceptor(nil)
         pushToRenderer()
         log.info("Cleared \(name)", category: .molecule)
         workspace.statusMessage = "No protein loaded"
     }
 
-    /// Clear the active ligand.
     func clearLigand() {
         let name = molecules.ligand?.name ?? "ligand"
         molecules.ligand = nil
-        activeLigandEntryID = nil
-        docking.originalDockingLigand = nil
-        docking.dockingResults = []
-        docking.dockingPosesEvaluated = 0
-        docking.currentInteractions = []
-        docking.selectedPoseIndices = []
-        renderer?.updateInteractionLines([])
-        renderer?.clearGhostPose()
+        docking.batchQueue = []
+        resetLigandPresentation()
         pushToRenderer()
         log.info("Cleared \(name)", category: .molecule)
         workspace.statusMessage = "No ligand loaded"
     }
 
-    /// Remove ligand from the 3D view and from the ligand database.
-    /// Also clears any ghost poses and interaction lines.
+    /// Unload the ligand without deleting compounds from the database.
     func removeLigandFromView() {
-        let name = molecules.ligand?.name ?? "ligand"
-
-        // Remove from database using the tracked entry ID (robust),
-        // falling back to name match for legacy callers.
-        if let entryID = activeLigandEntryID {
-            ligandDB.removeWithChildren(id: entryID)
-        } else if let entry = ligandDB.entries.first(where: { $0.name == name }) {
-            ligandDB.removeWithChildren(id: entry.id)
+        if docking.dockingResults.isEmpty {
+            clearLigand()
+        } else {
+            clearPosesFromView()
         }
-
-        molecules.ligand = nil
-        activeLigandEntryID = nil
-        docking.currentInteractions = []
-        docking.selectedPoseIndices = []
-        renderer?.updateInteractionLines([])
-        renderer?.clearGhostPose()
-        pushToRenderer()
-        log.info("Removed \(name) from view and database", category: .molecule)
-        workspace.statusMessage = "Ligand removed"
+        setLigandConformers([])
     }
 
     // MARK: - Side Chain Helpers
@@ -417,39 +542,56 @@ final class AppViewModel {
 
         var allPositions: [SIMD3<Float>] = []
         if workspace.showProtein, let prot = molecules.protein {
-            if workspace.hiddenChainIDs.isEmpty {
+            if workspace.hiddenChainIDs.isEmpty && workspace.hiddenAtomIndices.isEmpty {
                 allPositions.append(contentsOf: prot.atoms.map(\.position))
             } else {
-                allPositions.append(contentsOf: prot.atoms.filter { !workspace.hiddenChainIDs.contains($0.chainID) }.map(\.position))
+                for (idx, atom) in prot.atoms.enumerated() where !workspace.hiddenChainIDs.contains(atom.chainID)
+                    && !workspace.hiddenAtomIndices.contains(idx) {
+                    allPositions.append(atom.position)
+                }
             }
         }
         // During docking, exclude ligand from camera fitting positions
         // (the ghost pose handles visualization; original ligand coords are stale)
         if workspace.showLigand, !docking.isDocking, let lig = molecules.ligand {
-            allPositions.append(contentsOf: lig.atoms.map(\.position))
+            let offset = molecules.protein?.atoms.count ?? 0
+            for (idx, atom) in lig.atoms.enumerated() where !workspace.hiddenAtomIndices.contains(offset + idx) {
+                allPositions.append(atom.position)
+            }
         }
         renderer.updateAllMoleculePositions(allPositions)
 
         var allAtoms: [Atom] = []
         var allBonds: [Bond] = []
 
+        // Both rendering paths build ligand instances using global atom IDs.
+        renderer.proteinAtomCount = molecules.protein?.atoms.count ?? 0
+        renderer.ligandVisible = workspace.showLigand && !docking.isDocking && molecules.ligand != nil
+        renderer.ligandRenderMode = workspace.effectiveLigandRenderMode
+        renderer.ligandCarbonColor = workspace.effectiveLigandCarbonColor
+        renderer.ligandColorCarbonsOnly = workspace.ligandColorCarbonsOnly
+
         // Ribbon mode
         if workspace.renderMode == .ribbon, let prot = molecules.protein, workspace.showProtein {
+            if prot.secondaryStructureAssignments.isEmpty {
+                ensureSecondaryStructure(pushUpdate: false)
+            }
             let visibleProt: Molecule
-            if workspace.hiddenChainIDs.isEmpty {
+            if workspace.hiddenChainIDs.isEmpty && workspace.hiddenAtomIndices.isEmpty {
                 visibleProt = prot
             } else {
                 // Map by array position (bond.atomIndex is an array position)
                 var posToNew: [Int: Int] = [:]
                 var remapped: [Atom] = []
                 for (origIdx, atom) in prot.atoms.enumerated() {
-                    if workspace.hiddenChainIDs.contains(atom.chainID) { continue }
+                    if workspace.hiddenChainIDs.contains(atom.chainID) || workspace.hiddenAtomIndices.contains(origIdx) { continue }
                     posToNew[origIdx] = remapped.count
                     remapped.append(Atom(
                         id: remapped.count, element: atom.element, position: atom.position,
                         name: atom.name, residueName: atom.residueName, residueSeq: atom.residueSeq,
                         chainID: atom.chainID, charge: atom.charge, formalCharge: atom.formalCharge,
-                        isHetAtom: atom.isHetAtom, occupancy: atom.occupancy, tempFactor: atom.tempFactor
+                        isHetAtom: atom.isHetAtom, occupancy: atom.occupancy, tempFactor: atom.tempFactor,
+                        altLoc: atom.altLoc, insertionCode: atom.insertionCode
                     ))
                 }
                 var remappedBonds: [Bond] = []
@@ -477,26 +619,45 @@ final class AppViewModel {
                     return "\(residue.chainID)|\(residue.sequenceNumber)"
                 }
             )
-            let (ribbonVerts, ribbonIdxs) = RibbonMeshGenerator.generateForMolecule(
-                visibleProt,
-                chainColorMap: ribbonChainColors,
-                selectedResidueKeys: selectedResidueKeys
-            )
-            renderer.updateRibbonMesh(vertices: ribbonVerts, indices: ribbonIdxs)
+            var ribbonKeyHasher = Hasher()
+            ribbonKeyHasher.combine(prot.id)
+            ribbonKeyHasher.combine(prot.atoms.count)
+            ribbonKeyHasher.combine(prot.secondaryStructureAssignments.count)
+            ribbonKeyHasher.combine(workspace.colorScheme)
+            ribbonKeyHasher.combine(workspace.hiddenChainIDs)
+            ribbonKeyHasher.combine(workspace.hiddenAtomIndices)
+            ribbonKeyHasher.combine(selectedResidueKeys)
+            let ribbonKey = ribbonKeyHasher.finalize()
 
-            // Same Cα selection as RibbonMeshGenerator: element C (excludes calcium ions
-            // named "CA") and only the first alternate location per residue.
-            var caControlPoints: [(position: SIMD3<Float>, atomID: Int)] = []
-            var seenCAResidues = Set<String>()
-            for atom in prot.atoms {
-                if workspace.hiddenChainIDs.contains(atom.chainID) { continue }
-                guard atom.element == .C,
-                      atom.name.trimmingCharacters(in: .whitespaces) == "CA",
-                      seenCAResidues.insert("\(atom.chainID)|\(atom.residueSeq)|\(atom.insertionCode)").inserted
-                else { continue }
-                caControlPoints.append((position: atom.position, atomID: atom.id))
+            if cachedRibbonKey == ribbonKey && !cachedRibbonVerts.isEmpty {
+                renderer.updateRibbonMesh(vertices: cachedRibbonVerts, indices: cachedRibbonIdxs)
+                renderer.updateRibbonCAControlPoints(cachedRibbonCAPoints)
+            } else {
+                let (ribbonVerts, ribbonIdxs) = RibbonMeshGenerator.generateForMolecule(
+                    visibleProt,
+                    chainColorMap: ribbonChainColors,
+                    selectedResidueKeys: selectedResidueKeys
+                )
+                // Same Cα selection as RibbonMeshGenerator: element C (excludes calcium ions
+                // named "CA") and only the first alternate location per residue.
+                var caControlPoints: [(position: SIMD3<Float>, atomID: Int)] = []
+                var seenCAResidues = Set<String>()
+                for (origIdx, atom) in prot.atoms.enumerated() {
+                    if workspace.hiddenAtomIndices.contains(origIdx) { continue }
+                    if workspace.hiddenChainIDs.contains(atom.chainID) { continue }
+                    guard atom.element == .C,
+                          atom.name.trimmingCharacters(in: .whitespaces) == "CA",
+                          seenCAResidues.insert("\(atom.chainID)|\(atom.residueSeq)|\(atom.insertionCode)").inserted
+                    else { continue }
+                    caControlPoints.append((position: atom.position, atomID: origIdx))
+                }
+                cachedRibbonKey = ribbonKey
+                cachedRibbonVerts = ribbonVerts
+                cachedRibbonIdxs = ribbonIdxs
+                cachedRibbonCAPoints = caControlPoints
+                renderer.updateRibbonMesh(vertices: ribbonVerts, indices: ribbonIdxs)
+                renderer.updateRibbonCAControlPoints(caControlPoints)
             }
-            renderer.updateRibbonCAControlPoints(caControlPoints)
 
             // Non-protein chains (nucleic acid, ions, etc.) as ball-and-stick overlay
             // so they remain visible in ribbon mode
@@ -507,9 +668,10 @@ final class AppViewModel {
                     if proteinChainIDs.contains(atom.chainID) { continue } // skip protein chains (have ribbon)
                     if workspace.hiddenChainIDs.contains(atom.chainID) { continue }
                     if !workspace.showHydrogens && atom.element == .H { continue }
+                    if workspace.hiddenAtomIndices.contains(origIdx) { continue }
                     npPosToNew[origIdx] = allAtoms.count
                     allAtoms.append(Atom(
-                        id: allAtoms.count, element: atom.element, position: atom.position,
+                        id: origIdx, element: atom.element, position: atom.position,
                         name: atom.name, residueName: atom.residueName, residueSeq: atom.residueSeq,
                         chainID: atom.chainID, charge: atom.charge, formalCharge: atom.formalCharge,
                         isHetAtom: atom.isHetAtom, occupancy: atom.occupancy, tempFactor: atom.tempFactor
@@ -583,7 +745,7 @@ final class AppViewModel {
                         guard residueIdx < prot.residues.count else { continue }
                         let residue = prot.residues[residueIdx]
                         for atomIdx in residue.atomIndices {
-                            guard atomIdx < prot.atoms.count else { continue }
+                            guard atomIdx < prot.atoms.count, !workspace.hiddenAtomIndices.contains(atomIdx) else { continue }
                             let atom = prot.atoms[atomIdx]
                             if workspace.hiddenChainIDs.contains(atom.chainID) { continue }
                             if !workspace.showHydrogens && atom.element == .H { continue }
@@ -594,10 +756,10 @@ final class AppViewModel {
                                 && !interactingPositions.contains(PosKey(atom.position)) { continue }
                             scPosToNew[atomIdx] = allAtoms.count
                             if workspace.selectedResidueIndices.contains(residueIdx) {
-                                selectedRibbonResidueAtomIDs.insert(allAtoms.count)
+                                selectedRibbonResidueAtomIDs.insert(atomIdx)
                             }
                             allAtoms.append(Atom(
-                                id: allAtoms.count, element: atom.element, position: atom.position,
+                                id: atomIdx, element: atom.element, position: atom.position,
                                 name: atom.name, residueName: atom.residueName, residueSeq: atom.residueSeq,
                                 chainID: atom.chainID, charge: atom.charge, formalCharge: atom.formalCharge,
                                 isHetAtom: atom.isHetAtom, occupancy: atom.occupancy, tempFactor: atom.tempFactor
@@ -608,13 +770,13 @@ final class AppViewModel {
                     // the sidechain set (e.g. contacts just outside the 5 Å cutoff)
                     if !interactingPositions.isEmpty {
                         for (atomIdx, atom) in prot.atoms.enumerated() {
-                            guard scPosToNew[atomIdx] == nil else { continue }
+                            guard scPosToNew[atomIdx] == nil, !workspace.hiddenAtomIndices.contains(atomIdx) else { continue }
                             if workspace.hiddenChainIDs.contains(atom.chainID) { continue }
                             if atom.element == .H { continue }
                             if interactingPositions.contains(PosKey(atom.position)) {
                                 scPosToNew[atomIdx] = allAtoms.count
                                 allAtoms.append(Atom(
-                                    id: allAtoms.count, element: atom.element, position: atom.position,
+                                    id: atomIdx, element: atom.element, position: atom.position,
                                     name: atom.name, residueName: atom.residueName, residueSeq: atom.residueSeq,
                                     chainID: atom.chainID, charge: atom.charge, formalCharge: atom.formalCharge,
                                     isHetAtom: atom.isHetAtom, occupancy: atom.occupancy, tempFactor: atom.tempFactor
@@ -632,16 +794,15 @@ final class AppViewModel {
                 }
             }
 
-            let ribbonProteinAtomCount = allAtoms.count
-
             if workspace.showLigand, !docking.isDocking, let lig = molecules.ligand {
                 // Map by array position (bond.atomIndex is an array position, not atom.id)
                 var ligPosToNew: [Int: Int] = [:]
                 for (origIdx, atom) in lig.atoms.enumerated() {
                     if !workspace.showHydrogens && atom.element == .H { continue }
+                    if workspace.hiddenAtomIndices.contains(prot.atoms.count + origIdx) { continue }
                     ligPosToNew[origIdx] = allAtoms.count
                     allAtoms.append(Atom(
-                        id: allAtoms.count, element: atom.element, position: atom.position,
+                        id: prot.atoms.count + origIdx, element: atom.element, position: atom.position,
                         name: atom.name, residueName: atom.residueName, residueSeq: atom.residueSeq,
                         chainID: atom.chainID, charge: atom.charge, formalCharge: atom.formalCharge,
                         isHetAtom: atom.isHetAtom, occupancy: atom.occupancy, tempFactor: atom.tempFactor
@@ -655,12 +816,10 @@ final class AppViewModel {
             }
 
             renderer.selectedAtomIndex = workspace.selectedAtomIndex ?? -1
-            renderer.selectedResidueAtomIndices = selectedRibbonResidueAtomIDs
+            renderer.selectedResidueAtomIndices = selectedRibbonResidueAtomIDs.union(workspace.selectedAtomIndices)
             renderer.renderMode = .ballAndStick
-            renderer.ligandRenderMode = workspace.effectiveLigandRenderMode
-            renderer.proteinAtomCount = ribbonProteinAtomCount
-            renderer.ligandVisible = workspace.showLigand && !docking.isDocking && molecules.ligand != nil
             renderer.updateMoleculeData(atoms: allAtoms, bonds: allBonds)
+            updateIndicators(renderer)
             return
         }
 
@@ -676,7 +835,7 @@ final class AppViewModel {
                 if workspace.hiddenAtomIndices.contains(origIdx) { continue }
                 protPosToNew[origIdx] = allAtoms.count
                 allAtoms.append(Atom(
-                    id: allAtoms.count, element: atom.element, position: atom.position,
+                    id: origIdx, element: atom.element, position: atom.position,
                     name: atom.name, residueName: atom.residueName, residueSeq: atom.residueSeq,
                     chainID: atom.chainID, charge: atom.charge, formalCharge: atom.formalCharge,
                     isHetAtom: atom.isHetAtom, occupancy: atom.occupancy, tempFactor: atom.tempFactor
@@ -698,7 +857,7 @@ final class AppViewModel {
                 if workspace.hiddenAtomIndices.contains(origIdx + ligOffset) { continue }
                 ligPosToNew[origIdx] = allAtoms.count
                 allAtoms.append(Atom(
-                    id: allAtoms.count, element: atom.element, position: atom.position,
+                    id: ligOffset + origIdx, element: atom.element, position: atom.position,
                     name: atom.name, residueName: atom.residueName, residueSeq: atom.residueSeq,
                     chainID: atom.chainID, charge: atom.charge, formalCharge: atom.formalCharge,
                     isHetAtom: atom.isHetAtom, occupancy: atom.occupancy, tempFactor: atom.tempFactor
@@ -712,7 +871,7 @@ final class AppViewModel {
         }
 
         renderer.selectedAtomIndex = workspace.selectedAtomIndex ?? -1
-        renderer.selectedResidueAtomIndices = Set(
+        renderer.selectedResidueAtomIndices = workspace.selectedAtomIndices.union(
             workspace.selectedResidueIndices.flatMap { resIdx -> [Int] in
                 if let prot = molecules.protein, resIdx < prot.residues.count {
                     return prot.residues[resIdx].atomIndices
@@ -721,7 +880,6 @@ final class AppViewModel {
             }
         )
         renderer.renderMode = workspace.renderMode
-        renderer.ligandRenderMode = workspace.effectiveLigandRenderMode
 
         renderer.enableClipping = workspace.enableClipping
         renderer.clipNearZ = workspace.clipNearZ
@@ -767,31 +925,14 @@ final class AppViewModel {
             renderer.chainColorCarbonsOnly = []
         }
 
-        // Ligand carbon color: user override from inspector, otherwise from color scheme.
-        // Scope (carbons-only vs all atoms) is user-controlled via the inspector.
-        if let userLigColor = workspace.ligandCarbonColor {
-            renderer.ligandCarbonColor = userLigColor
-        } else {
-            renderer.ligandCarbonColor = workspace.colorScheme.ligandCarbon
-        }
-        renderer.ligandColorCarbonsOnly = workspace.ligandColorCarbonsOnly
-
-        // Track how many protein atoms are in the buffer so Renderer can distinguish them
-        let protCount = workspace.showProtein ? (molecules.protein?.atoms.filter { atom in
-            if !workspace.showHydrogens && atom.element == .H { return false }
-            if workspace.hiddenChainIDs.contains(atom.chainID) { return false }
-            return true
-        }.count ?? 0) : 0
-        renderer.proteinAtomCount = protCount
-
-        // Track ligand visibility so renderer can hide interaction lines/grid when ligand is hidden
-        renderer.ligandVisible = workspace.showLigand && !docking.isDocking && molecules.ligand != nil
-
         renderer.updateMoleculeData(atoms: allAtoms, bonds: allBonds)
 
-        // Update constraint indicators
+        updateIndicators(renderer)
+    }
+
+    private func updateIndicators(_ renderer: Renderer) {
         if !docking.pharmacophoreConstraints.isEmpty {
-            renderer.updateConstraintIndicators(docking.pharmacophoreConstraints, atoms: allAtoms)
+            renderer.updateConstraintIndicators(docking.pharmacophoreConstraints, protein: molecules.protein?.atoms ?? [], ligand: molecules.ligand?.atoms ?? [])
         } else {
             renderer.clearConstraintIndicators()
         }
@@ -799,11 +940,21 @@ final class AppViewModel {
 
     // MARK: - Computed Properties
 
+    /// O(1) global atom lookup across protein + ligand without allocating a concatenated array.
+    func atom(at globalIndex: Int, includeLigand: Bool = true) -> Atom? {
+        guard globalIndex >= 0 else { return nil }
+        let protAtoms = molecules.protein?.atoms ?? []
+        if globalIndex < protAtoms.count {
+            return protAtoms[globalIndex]
+        }
+        guard includeLigand, let ligAtoms = molecules.ligand?.atoms else { return nil }
+        let ligIdx = globalIndex - protAtoms.count
+        return ligIdx < ligAtoms.count ? ligAtoms[ligIdx] : nil
+    }
+
     var selectedAtom: Atom? {
         guard let idx = workspace.selectedAtomIndex else { return nil }
-        let allAtoms = (molecules.protein?.atoms ?? []) + (molecules.ligand?.atoms ?? [])
-        guard idx < allAtoms.count else { return nil }
-        return allAtoms[idx]
+        return atom(at: idx)
     }
 
     var proteinHasHydrogens: Bool {
@@ -854,6 +1005,8 @@ final class AppViewModel {
     struct ProteinAtomIdentity: Hashable {
         let chainID: String
         let residueSeq: Int
+        let insertionCode: String
+        let altLoc: String
         let residueName: String
         let atomName: String
         let atomicNumber: Int
@@ -864,6 +1017,8 @@ final class AppViewModel {
         ProteinAtomIdentity(
             chainID: atom.chainID,
             residueSeq: atom.residueSeq,
+            insertionCode: atom.insertionCode,
+            altLoc: atom.altLoc,
             residueName: atom.residueName,
             atomName: atom.name.trimmingCharacters(in: .whitespaces),
             atomicNumber: atom.element.rawValue,

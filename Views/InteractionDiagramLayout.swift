@@ -5,14 +5,14 @@ import SwiftUI
 
 // MARK: - Side Chain Templates
 //
-// Each residue is drawn as: a colored core box (residue name + seq number)
-// with a side chain rendered in classical skeletal style next to it. The
-// interaction line connects to the specific interacting atom in the side
-// chain (or the ring centroid for π-interactions), not the box center.
+// A residue is drawn as a label, which stands for its backbone and Cα, with the
+// side chain in skeletal style beside it. An interaction line ends on the atom
+// that makes the contact (or on a ring centroid for π contacts), not on the label.
 //
-// Template coordinates are in a local frame: (0,0) = Cα attachment point,
-// chain extends rightward. Rotated at render time so the interacting atom
-// points toward the ligand.
+// Template coordinates are in a local frame: Cα at the origin, CB one bond
+// length along +x, every bond the same length and every angle 120° (or the
+// regular ring angle). A template is only ever moved rigidly, so a drawn side
+// chain keeps that geometry.
 
 /// Bond length (in diagram points) shared by the ligand depiction and the
 /// residue side chains, so both are drawn at the same scale.
@@ -31,10 +31,33 @@ struct SideChainBond: Sendable {
     let isAromatic: Bool    // true for ring bonds in PHE/TYR/HIS/TRP
 }
 
+/// A bond that leaves the residue (peptide bond, disulfide): drawn as a stub from
+/// `atom` to `offset`, cut by a wavy line.
+struct SideChainBreak: Sendable {
+    let atom: Int
+    let offset: CGPoint
+}
+
 struct SideChainTemplate: Sendable {
     let atoms: [SideChainAtom]
     let bonds: [SideChainBond]
     let aromaticRings: [[Int]]   // atom-index sets per aromatic ring
+    /// Bonds of which exactly one is double, wherever the protonation state puts
+    /// it: the carboxylate C=O, the guanidinium and imidazole C=N.
+    let mobileDoubleBonds: [Int]
+    /// Atoms bonded to Cα: CB, and in proline also the ring N.
+    let backboneLinks: [Int]
+    let chainBreaks: [SideChainBreak]
+
+    init(atoms: [SideChainAtom], bonds: [SideChainBond], aromaticRings: [[Int]],
+         mobileDoubleBonds: [Int] = [], backboneLinks: [Int]? = nil, chainBreaks: [SideChainBreak] = []) {
+        self.atoms = atoms
+        self.bonds = bonds
+        self.aromaticRings = aromaticRings
+        self.mobileDoubleBonds = mobileDoubleBonds
+        self.backboneLinks = backboneLinks ?? (atoms.isEmpty ? [] : [0])
+        self.chainBreaks = chainBreaks
+    }
 }
 
 /// Side chain templates for the 20 standard amino acids.
@@ -86,13 +109,24 @@ let sideChainTemplates: [String: SideChainTemplate] = {
                 B(from: 1, to: 3, order: 1, isAromatic: false)],
         aromaticRings: [])
 
-    t["PRO"] = SideChainTemplate(
-        atoms: [A(name: "CB", offset: CGPoint(x: s, y: 0), element: .C),
-                A(name: "CG", offset: CGPoint(x: s * 1.7, y: s * 0.7), element: .C),
-                A(name: "CD", offset: CGPoint(x: s * 0.7, y: s * 1.2), element: .C)],
-        bonds: [B(from: 0, to: 1, order: 1, isAromatic: false),
-                B(from: 1, to: 2, order: 1, isAromatic: false)],
-        aromaticRings: [])
+    // PRO — regular pyrrolidine pentagon Cα–CB–CG–CD–N; the N closes it back onto Cα.
+    t["PRO"] = {
+        var atoms = [A(name: "CB", offset: CGPoint(x: s, y: 0), element: .C)]
+        var heading: CGFloat = 0
+        for (name, element) in [("CG", Element.C), ("CD", .C), ("N", .N)] {
+            heading -= 2 * .pi / 5
+            let previous = atoms[atoms.count - 1].offset
+            atoms.append(A(name: name, offset: CGPoint(x: previous.x + s * cos(heading),
+                                                       y: previous.y + s * sin(heading)), element: element))
+        }
+        return SideChainTemplate(
+            atoms: atoms,
+            bonds: [B(from: 0, to: 1, order: 1, isAromatic: false),
+                    B(from: 1, to: 2, order: 1, isAromatic: false),
+                    B(from: 2, to: 3, order: 1, isAromatic: false)],
+            aromaticRings: [],
+            backboneLinks: [0, 3])
+    }()
 
     // Hydroxyl / thiol — slight zigzag for visual variety.
     t["SER"] = SideChainTemplate(
@@ -126,16 +160,17 @@ let sideChainTemplates: [String: SideChainTemplate] = {
                 B(from: 2, to: 3, order: 1, isAromatic: false)],
         aromaticRings: [])
 
-    // Carboxylate / amide — sp2 Y at CG (or CD) with both heteroatoms at 120°.
+    // Carboxylate / amide. The acid C=O is drawn on whichever oxygen carries no hydrogen.
     t["ASP"] = SideChainTemplate(
         atoms: [A(name: "CB",  offset: CGPoint(x: s, y: 0), element: .C),
-                A(name: "CG",  offset: CGPoint(x: s * 2, y: 0), element: .C),
+                A(name: "CG",  offset: CGPoint(x: s * 1.5, y: -h), element: .C),
                 A(name: "OD1", offset: CGPoint(x: s * 2.5, y: -h), element: .O),
-                A(name: "OD2", offset: CGPoint(x: s * 2.5, y:  h), element: .O)],
+                A(name: "OD2", offset: CGPoint(x: s, y: -h * 2), element: .O)],
         bonds: [B(from: 0, to: 1, order: 1, isAromatic: false),
                 B(from: 1, to: 2, order: 2, isAromatic: false),
                 B(from: 1, to: 3, order: 1, isAromatic: false)],
-        aromaticRings: [])
+        aromaticRings: [],
+        mobileDoubleBonds: [1, 2])
 
     t["GLU"] = SideChainTemplate(
         atoms: [A(name: "CB",  offset: CGPoint(x: s, y: 0), element: .C),
@@ -147,13 +182,14 @@ let sideChainTemplates: [String: SideChainTemplate] = {
                 B(from: 1, to: 2, order: 1, isAromatic: false),
                 B(from: 2, to: 3, order: 2, isAromatic: false),
                 B(from: 2, to: 4, order: 1, isAromatic: false)],
-        aromaticRings: [])
+        aromaticRings: [],
+        mobileDoubleBonds: [2, 3])
 
     t["ASN"] = SideChainTemplate(
         atoms: [A(name: "CB",  offset: CGPoint(x: s, y: 0), element: .C),
-                A(name: "CG",  offset: CGPoint(x: s * 2, y: 0), element: .C),
+                A(name: "CG",  offset: CGPoint(x: s * 1.5, y: -h), element: .C),
                 A(name: "OD1", offset: CGPoint(x: s * 2.5, y: -h), element: .O),
-                A(name: "ND2", offset: CGPoint(x: s * 2.5, y:  h), element: .N)],
+                A(name: "ND2", offset: CGPoint(x: s, y: -h * 2), element: .N)],
         bonds: [B(from: 0, to: 1, order: 1, isAromatic: false),
                 B(from: 1, to: 2, order: 2, isAromatic: false),
                 B(from: 1, to: 3, order: 1, isAromatic: false)],
@@ -171,7 +207,7 @@ let sideChainTemplates: [String: SideChainTemplate] = {
                 B(from: 2, to: 4, order: 1, isAromatic: false)],
         aromaticRings: [])
 
-    // Charged — long zigzag chains.
+    // Charged — zigzag chains; the guanidinium C=N sits on the nitrogen with the charge.
     t["LYS"] = SideChainTemplate(
         atoms: [A(name: "CB", offset: CGPoint(x: s, y: 0), element: .C),
                 A(name: "CG", offset: CGPoint(x: s * 1.5, y: -h), element: .C),
@@ -198,57 +234,56 @@ let sideChainTemplates: [String: SideChainTemplate] = {
                 B(from: 3, to: 4, order: 1, isAromatic: false),
                 B(from: 4, to: 5, order: 2, isAromatic: false),
                 B(from: 4, to: 6, order: 1, isAromatic: false)],
-        aromaticRings: [])
+        aromaticRings: [],
+        mobileDoubleBonds: [4, 5])
 
-    // Aromatic — proper hexagonal geometry, bond length s
-    t["PHE"] = SideChainTemplate(
-        atoms: [A(name: "CB",  offset: CGPoint(x: s, y: 0), element: .C),
-                A(name: "CG",  offset: CGPoint(x: s * 2, y: 0), element: .C),
-                A(name: "CD1", offset: CGPoint(x: s * 2.5, y: -h), element: .C),
-                A(name: "CE1", offset: CGPoint(x: s * 3.5, y: -h), element: .C),
-                A(name: "CZ",  offset: CGPoint(x: s * 4, y: 0), element: .C),
-                A(name: "CE2", offset: CGPoint(x: s * 3.5, y: h), element: .C),
-                A(name: "CD2", offset: CGPoint(x: s * 2.5, y: h), element: .C)],
-        bonds: [B(from: 0, to: 1, order: 1, isAromatic: false),
-                B(from: 1, to: 2, order: 1, isAromatic: true),
-                B(from: 2, to: 3, order: 1, isAromatic: true),
-                B(from: 3, to: 4, order: 1, isAromatic: true),
-                B(from: 4, to: 5, order: 1, isAromatic: true),
-                B(from: 5, to: 6, order: 1, isAromatic: true),
-                B(from: 6, to: 1, order: 1, isAromatic: true)],
-        aromaticRings: [[1, 2, 3, 4, 5, 6]])
+    // Aromatic — CB→CG turns 60° off the Cα→CB axis (a 120° angle at CB) and is the
+    // ring axis; rings carry explicit Kekulé double bonds.
+    let cb = CGPoint(x: s, y: 0)
+    /// Point `along` the CB→CG axis from CB and `across` it.
+    func pt(_ along: CGFloat, _ across: CGFloat) -> CGPoint {
+        CGPoint(x: cb.x + 0.5 * along + 0.866 * across, y: cb.y - 0.866 * along + 0.5 * across)
+    }
 
-    t["TYR"] = SideChainTemplate(
-        atoms: [A(name: "CB",  offset: CGPoint(x: s, y: 0), element: .C),
-                A(name: "CG",  offset: CGPoint(x: s * 2, y: 0), element: .C),
-                A(name: "CD1", offset: CGPoint(x: s * 2.5, y: -h), element: .C),
-                A(name: "CE1", offset: CGPoint(x: s * 3.5, y: -h), element: .C),
-                A(name: "CZ",  offset: CGPoint(x: s * 4, y: 0), element: .C),
-                A(name: "CE2", offset: CGPoint(x: s * 3.5, y: h), element: .C),
-                A(name: "CD2", offset: CGPoint(x: s * 2.5, y: h), element: .C),
-                A(name: "OH",  offset: CGPoint(x: s * 5, y: 0), element: .O)],
-        bonds: [B(from: 0, to: 1, order: 1, isAromatic: false),
-                B(from: 1, to: 2, order: 1, isAromatic: true),
-                B(from: 2, to: 3, order: 1, isAromatic: true),
-                B(from: 3, to: 4, order: 1, isAromatic: true),
-                B(from: 4, to: 5, order: 1, isAromatic: true),
-                B(from: 5, to: 6, order: 1, isAromatic: true),
-                B(from: 6, to: 1, order: 1, isAromatic: true),
-                B(from: 4, to: 7, order: 1, isAromatic: false)],
-        aromaticRings: [[1, 2, 3, 4, 5, 6]])
+    func kinkedPhenyl(withOH: Bool) -> SideChainTemplate {
+        var atoms = [
+            A(name: "CB",  offset: cb, element: .C),
+            A(name: "CG",  offset: pt(s, 0), element: .C),
+            A(name: "CD1", offset: pt(s * 1.5, -h), element: .C),
+            A(name: "CE1", offset: pt(s * 2.5, -h), element: .C),
+            A(name: "CZ",  offset: pt(s * 3.0, 0), element: .C),
+            A(name: "CE2", offset: pt(s * 2.5,  h), element: .C),
+            A(name: "CD2", offset: pt(s * 1.5,  h), element: .C),
+        ]
+        var bonds = [
+            B(from: 0, to: 1, order: 1, isAromatic: false),
+            B(from: 1, to: 2, order: 2, isAromatic: true),
+            B(from: 2, to: 3, order: 1, isAromatic: true),
+            B(from: 3, to: 4, order: 2, isAromatic: true),
+            B(from: 4, to: 5, order: 1, isAromatic: true),
+            B(from: 5, to: 6, order: 2, isAromatic: true),
+            B(from: 6, to: 1, order: 1, isAromatic: true),
+        ]
+        if withOH {
+            atoms.append(A(name: "OH", offset: pt(s * 4.0, 0), element: .O))
+            bonds.append(B(from: 4, to: 7, order: 1, isAromatic: false))
+        }
+        return SideChainTemplate(atoms: atoms, bonds: bonds, aromaticRings: [[1, 2, 3, 4, 5, 6]])
+    }
 
-    // HIS — 5-membered imidazole, regular pentagon (bond length s)
-    // Pentagon center at (2.85s, 0), circumradius r = s / (2*sin(36°)) ≈ 0.851s
+    t["PHE"] = kinkedPhenyl(withOH: false)
+    t["TYR"] = kinkedPhenyl(withOH: true)
+
+    // HIS — imidazole. CG=CD2 is fixed; the second double bond is ND1=CE1 when NE2
+    // carries the hydrogen (and in the cation), CE1=NE2 when ND1 does.
     t["HIS"] = {
-        let r = s / (2 * sin(.pi / 5))           // ≈ 0.851 s
-        let cx: CGFloat = s * 2 + r              // pentagon center
-        // vertices at 180°, 108°, 36°, -36°, -108° (CW from CG, using screen y-down)
+        let r = s / (2 * sin(.pi / 5))
         func v(_ deg: CGFloat) -> CGPoint {
-            CGPoint(x: cx + r * cos(deg * .pi / 180),
-                    y: -r * sin(deg * .pi / 180))   // screen y inverted
+            let rad = deg * .pi / 180
+            return pt(s + r + r * cos(rad), -r * sin(rad))
         }
         return SideChainTemplate(
-            atoms: [A(name: "CB",  offset: CGPoint(x: s, y: 0), element: .C),
+            atoms: [A(name: "CB",  offset: cb, element: .C),
                     A(name: "CG",  offset: v(180), element: .C),
                     A(name: "ND1", offset: v(108), element: .N),
                     A(name: "CE1", offset: v(36),  element: .C),
@@ -256,38 +291,28 @@ let sideChainTemplates: [String: SideChainTemplate] = {
                     A(name: "CD2", offset: v(-108), element: .C)],
             bonds: [B(from: 0, to: 1, order: 1, isAromatic: false),
                     B(from: 1, to: 2, order: 1, isAromatic: true),
-                    B(from: 2, to: 3, order: 1, isAromatic: true),
+                    B(from: 2, to: 3, order: 2, isAromatic: true),
                     B(from: 3, to: 4, order: 1, isAromatic: true),
                     B(from: 4, to: 5, order: 1, isAromatic: true),
-                    B(from: 5, to: 1, order: 1, isAromatic: true)],
-            aromaticRings: [[1, 2, 3, 4, 5]])
+                    B(from: 5, to: 1, order: 2, isAromatic: true)],
+            aromaticRings: [[1, 2, 3, 4, 5]],
+            mobileDoubleBonds: [2, 3])
     }()
 
-    // TRP — proper indole: pyrrole (5-ring) fused to benzene (6-ring) along
-    // the CD2-CE2 edge. CG attaches to CB on the left of the pyrrole; the
-    // benzene extends to the lower right. All bonds length s, all angles 108°
-    // (pentagon) or 120° (hexagon).
+    // TRP — indole: a regular pyrrole on the CB→CG axis fused to a regular benzene.
     t["TRP"] = {
-        // Pyrrole pentagon: CG at (2s, 0), pentagon vertices derived from the
-        // regular pentagon centered at (2s + r5, 0) where r5 = s/(2 sin 36°).
-        // Coefficients precomputed for clarity.
-        let CG  = CGPoint(x: s * 2, y: 0)
-        let CD1 = CGPoint(x: s * 2.588, y: -s * 0.809)
-        let NE1 = CGPoint(x: s * 3.539, y: -s * 0.500)
-        let CE2 = CGPoint(x: s * 3.539, y:  s * 0.500)
-        let CD2 = CGPoint(x: s * 2.588, y:  s * 0.809)
-
-        // Benzene hexagon: shares the CD2-CE2 edge. Hexagon center is offset
-        // from the edge midpoint by hexagon apothem (s*sqrt(3)/2) toward +y
-        // (away from the pentagon center which is on -y from the edge).
-        // Vertices in cycle order: CD2 → CE3 → CZ3 → CH2 → CZ2 → CE2 → CD2.
-        let CE3 = CGPoint(x: s * 2.380, y: s * 1.785)
-        let CZ3 = CGPoint(x: s * 3.123, y: s * 2.455)
-        let CH2 = CGPoint(x: s * 4.073, y: s * 2.146)
-        let CZ2 = CGPoint(x: s * 4.281, y: s * 1.169)
+        let CG  = pt(s, 0)
+        let CD1 = pt(s * 1.588, -s * 0.809)
+        let NE1 = pt(s * 2.539, -s * 0.500)
+        let CE2 = pt(s * 2.539,  s * 0.500)
+        let CD2 = pt(s * 1.588,  s * 0.809)
+        let CE3 = pt(s * 1.380,  s * 1.785)
+        let CZ3 = pt(s * 2.123,  s * 2.455)
+        let CH2 = pt(s * 3.073,  s * 2.146)
+        let CZ2 = pt(s * 3.281,  s * 1.169)
 
         return SideChainTemplate(
-            atoms: [A(name: "CB",  offset: CGPoint(x: s, y: 0), element: .C),
+            atoms: [A(name: "CB",  offset: cb, element: .C),
                     A(name: "CG",  offset: CG, element: .C),
                     A(name: "CD1", offset: CD1, element: .C),
                     A(name: "NE1", offset: NE1, element: .N),
@@ -298,20 +323,18 @@ let sideChainTemplates: [String: SideChainTemplate] = {
                     A(name: "CH2", offset: CH2, element: .C),
                     A(name: "CZ2", offset: CZ2, element: .C)],
             bonds: [B(from: 0, to: 1, order: 1, isAromatic: false),  // CB-CG
-                    // Pyrrole
-                    B(from: 1, to: 2, order: 1, isAromatic: true),   // CG-CD1
+                    B(from: 1, to: 2, order: 2, isAromatic: true),   // CG=CD1
                     B(from: 2, to: 3, order: 1, isAromatic: true),   // CD1-NE1
                     B(from: 3, to: 4, order: 1, isAromatic: true),   // NE1-CE2
-                    B(from: 4, to: 5, order: 1, isAromatic: true),   // CE2-CD2 (fused)
+                    B(from: 4, to: 5, order: 2, isAromatic: true),   // CE2=CD2 (fused)
                     B(from: 5, to: 1, order: 1, isAromatic: true),   // CD2-CG
-                    // Benzene (CD2 → CE3 → CZ3 → CH2 → CZ2 → CE2)
                     B(from: 5, to: 6, order: 1, isAromatic: true),   // CD2-CE3
-                    B(from: 6, to: 7, order: 1, isAromatic: true),   // CE3-CZ3
+                    B(from: 6, to: 7, order: 2, isAromatic: true),   // CE3=CZ3
                     B(from: 7, to: 8, order: 1, isAromatic: true),   // CZ3-CH2
-                    B(from: 8, to: 9, order: 1, isAromatic: true),   // CH2-CZ2
+                    B(from: 8, to: 9, order: 2, isAromatic: true),   // CH2=CZ2
                     B(from: 9, to: 4, order: 1, isAromatic: true)],  // CZ2-CE2
-            aromaticRings: [[1, 2, 3, 4, 5],          // pyrrole
-                            [4, 5, 6, 7, 8, 9]])      // benzene
+            aromaticRings: [[1, 2, 3, 4, 5],
+                            [4, 5, 6, 7, 8, 9]])
     }()
 
     return t
@@ -391,225 +414,554 @@ func canonicalResidueName(_ name: String) -> String {
     }
 }
 
-// MARK: - Side Chain Transform
+// MARK: - Backbone groups, chain breaks, contact directions
 
-/// Distance from the residue label center at which CB (the side chain
-/// attachment point) sits — places CB just outside the label.
-let kCBAnchorDistance: CGFloat = 40
+extension SideChainTemplate {
+    /// Backbone amide N on Cα, 120° from CB.
+    static let backboneAmide = SideChainTemplate(
+        atoms: [SideChainAtom(name: "N", offset: CGPoint(x: -0.5 * kDiagramBondLength, y: 0.866 * kDiagramBondLength),
+                              element: .N)],
+        bonds: [], aromaticRings: [])
 
-/// Extra rotation applied when the side chain is oriented by its centroid, so
-/// that CB→CG is never parallel to the label→ligand axis. For any sp2/sp3 atom
-/// with three 120°-spaced substituents the centroid of those substituents lies
-/// on the CB→CG line, which would otherwise draw Y-branch residues with a
-/// straight CB→CG bond. −30° restores the conventional zigzag.
-let kSideChainZigzagTilt: CGFloat = -.pi / 6
+    /// Backbone carbonyl on Cα, 120° from CB and from the amide N.
+    static let backboneCarbonyl = SideChainTemplate(
+        atoms: [SideChainAtom(name: "C", offset: CGPoint(x: -0.5 * kDiagramBondLength, y: -0.866 * kDiagramBondLength),
+                              element: .C),
+                SideChainAtom(name: "O", offset: CGPoint(x: -1.5 * kDiagramBondLength, y: -0.866 * kDiagramBondLength),
+                              element: .O)],
+        bonds: [SideChainBond(from: 0, to: 1, order: 2, isAromatic: false)], aromaticRings: [])
 
-/// Transform a side chain template into diagram space so that:
-///   - CB (atoms[0]) sits at `kCBAnchorDistance` from the label center,
-///     on the label→ligand axis;
-///   - the chain extends toward the ligand. With `referenceAtom` (the atom
-///     that makes a directional contact) that atom points straight at the
-///     ligand contact; otherwise the centroid of the side chain does (with the
-///     zigzag tilt), keeping every branch visible.
-func transformSideChain(template: SideChainTemplate,
-                        bubbleCenter: CGPoint,
-                        towardLigand: CGPoint,
-                        referenceAtom: Int? = nil) -> [CGPoint] {
-    guard !template.atoms.isEmpty else { return [] }
-
-    let cb = template.atoms[0].offset
-    var refX: CGFloat = 0, refY: CGFloat = 0
-    var tilt: CGFloat = 0
-    if let ref = referenceAtom, ref > 0, ref < template.atoms.count {
-        refX = template.atoms[ref].offset.x - cb.x
-        refY = template.atoms[ref].offset.y - cb.y
-    } else {
-        for atom in template.atoms.dropFirst() {
-            refX += atom.offset.x - cb.x
-            refY += atom.offset.y - cb.y
-        }
-        tilt = kSideChainZigzagTilt
+    /// Both templates, drawn from the same Cα.
+    func merging(_ other: SideChainTemplate) -> SideChainTemplate {
+        let shift = atoms.count
+        return SideChainTemplate(
+            atoms: atoms + other.atoms,
+            bonds: bonds + other.bonds.map {
+                SideChainBond(from: $0.from + shift, to: $0.to + shift, order: $0.order, isAromatic: $0.isAromatic)
+            },
+            aromaticRings: aromaticRings + other.aromaticRings.map { $0.map { $0 + shift } },
+            mobileDoubleBonds: mobileDoubleBonds + other.mobileDoubleBonds.map { $0 + bonds.count },
+            backboneLinks: backboneLinks + other.backboneLinks.map { $0 + shift },
+            chainBreaks: chainBreaks + other.chainBreaks.map { SideChainBreak(atom: $0.atom + shift, offset: $0.offset) })
     }
-    if hypot(refX, refY) < 1e-3 { refX = 1; refY = 0; tilt = 0 }
-    let templateAngle = atan2(refY, refX)
 
-    let dx = towardLigand.x - bubbleCenter.x
-    let dy = towardLigand.y - bubbleCenter.y
-    let len = max(hypot(dx, dy), 1)
-    let ux = dx / len, uy = dy / len
+    /// Unit vectors from `atom` to everything it is bonded to: template atoms, Cα
+    /// for a backbone link, the far end of a chain break.
+    private func bondDirections(from atom: Int) -> [CGPoint] {
+        let p = atoms[atom].offset
+        var ends = bonds.compactMap { $0.from == atom ? atoms[$0.to].offset : $0.to == atom ? atoms[$0.from].offset : nil }
+        if backboneLinks.contains(atom) { ends.append(.zero) }
+        ends += chainBreaks.filter { $0.atom == atom }.map(\.offset)
+        return ends.map { unit($0 - p) }
+    }
 
-    let rotateBy = atan2(uy, ux) - templateAngle + tilt
-    let cosA = cos(rotateBy), sinA = sin(rotateBy)
-    let cbX = bubbleCenter.x + ux * kCBAnchorDistance
-    let cbY = bubbleCenter.y + uy * kCBAnchorDistance
+    /// Unit direction in which a contact leaves `atom`: along its free valence (an
+    /// X–H bond or a lone pair), away from everything it is bonded to.
+    func approachDirection(atom: Int) -> CGPoint {
+        let bonded = bondDirections(from: atom).reduce(CGPoint.zero, +)
+        return hypot(bonded.x, bonded.y) > 0.25 ? unit(.zero - bonded) : unit(atoms[atom].offset)
+    }
 
-    return template.atoms.map { atom in
-        let lx = atom.offset.x - cb.x
-        let ly = atom.offset.y - cb.y
-        return CGPoint(x: cbX + lx * cosA - ly * sinA,
-                       y: cbY + lx * sinA + ly * cosA)
+    /// Unit direction from which a contact reaches the centre of ring `members`:
+    /// the side facing away from the ring's substituents.
+    func approachDirection(ring members: [Int]) -> CGPoint {
+        let center = centroid(members.map { atoms[$0].offset })
+        let inRing = Set(members)
+        let substituents = bonds.compactMap { bond -> CGPoint? in
+            guard inRing.contains(bond.from) != inRing.contains(bond.to) else { return nil }
+            return atoms[inRing.contains(bond.from) ? bond.to : bond.from].offset
+        }
+        let away = substituents.reduce(CGPoint.zero) { $0 + (center - $1) }
+        if hypot(away.x, away.y) > kDiagramBondLength * 0.25 { return unit(away) }
+        // Substituents on opposite sides (tyrosine): come in across the ring.
+        guard let first = substituents.first else { return unit(center) }
+        return unit(CGPoint(x: center.y - first.y, y: first.x - center.x))
+    }
+
+    /// The template with one more bond out of the residue from `atom`: a short stub
+    /// 120° from its other bonds, leaving the last trigonal position to a contact.
+    func addingChainBreak(at atom: Int) -> SideChainTemplate {
+        let bonded = bondDirections(from: atom)
+        var free = approachDirection(atom: atom)
+        if bonded.count == 1 {
+            let back = CGPoint.zero - bonded[0]
+            free = CGPoint(x: back.x * 0.5 + back.y * 0.866, y: -back.x * 0.866 + back.y * 0.5)
+        }
+        let stub = SideChainBreak(atom: atom, offset: atoms[atom].offset + free * (kDiagramBondLength * 0.62))
+        return SideChainTemplate(atoms: atoms, bonds: bonds, aromaticRings: aromaticRings,
+                                 mobileDoubleBonds: mobileDoubleBonds, backboneLinks: backboneLinks,
+                                 chainBreaks: chainBreaks + [stub])
+    }
+
+    /// The rigid pieces hanging from Cα: each connected group of atoms, with those
+    /// of its atoms that bond to Cα.
+    var branches: [(atoms: [Int], links: [Int])] {
+        var branch = Array(atoms.indices)
+        func root(_ i: Int) -> Int { branch[i] == i ? i : root(branch[i]) }
+        for bond in bonds { branch[root(bond.from)] = root(bond.to) }
+        return Set(atoms.indices.map(root)).sorted().map { r in
+            let members = atoms.indices.filter { root($0) == r }
+            return (members, members.filter(backboneLinks.contains))
+        }
+    }
+}
+
+// MARK: - Protonation
+//
+// A side chain is drawn in a definite protonation state, with every valence
+// satisfied. Where the structure carries hydrogens on the residue they decide
+// the state (which imidazole N is N–H, a protonated acid, a neutral lysine);
+// otherwise the residue name does, standard ionization for a plain name.
+
+/// Bond orders, hydrogens and formal charges of a template in one protonation state.
+struct SideChainChemistry: Sendable {
+    let bonds: [SideChainBond]
+    let hydrogens: [Int]
+    let charges: [Int]
+}
+
+extension SideChainTemplate {
+    /// - Parameters:
+    ///   - explicitHydrogens: hydrogens found on each atom, or nil when the residue has none in the structure.
+    ///   - externalBonds: per atom, bonds to atoms outside the residue (peptide bond, disulfide, covalent ligand).
+    ///   - doubleBondHint: for atoms whose contact says so, whether they should carry the mobile double bond;
+    ///     it decides only between forms the hydrogens and the residue name leave open.
+    func chemistry(residueName: String, explicitHydrogens: [Int]?, externalBonds: [Int],
+                   doubleBondHint: [Int: Bool]) -> SideChainChemistry {
+        var bonds = self.bonds
+        func hetero(_ bond: Int) -> Int { atoms[bonds[bond].from].element == .C ? bonds[bond].to : bonds[bond].from }
+
+        // The mobile double bond goes to the heteroatom with the fewest hydrogens:
+        // C=O on the unprotonated acid oxygen, C=N on the imidazole N without hydrogen.
+        func rank(_ bond: Int) -> (Int, Int) {
+            let atom = hetero(bond)
+            let hydrogens = explicitHydrogens?[atom] ?? (namedHydrogen(residue: residueName, atom: atoms[atom].name) ? 1 : 0)
+            return (hydrogens, doubleBondHint[atom].map { $0 ? 0 : 2 } ?? 1)
+        }
+        if let double = mobileDoubleBonds.min(by: { rank($0) < rank($1) }) {
+            for b in mobileDoubleBonds {
+                bonds[b] = SideChainBond(from: bonds[b].from, to: bonds[b].to, order: b == double ? 2 : 1,
+                                         isAromatic: bonds[b].isAromatic)
+            }
+        }
+
+        var bondOrders = externalBonds
+        for bond in bonds { bondOrders[bond.from] += bond.order; bondOrders[bond.to] += bond.order }
+        for link in backboneLinks { bondOrders[link] += 1 }
+        let mobile = Set(mobileDoubleBonds.map(hetero))
+        let doubleBonded = Set(bonds.filter { $0.order == 2 }.flatMap { [$0.from, $0.to] })
+
+        var hydrogens = Array(repeating: 0, count: atoms.count)
+        var charges = Array(repeating: 0, count: atoms.count)
+        for i in atoms.indices {
+            let valence: Int
+            switch atoms[i].element {
+            case .N: valence = 3
+            case .O, .S: valence = 2
+            default: continue
+            }
+            if let explicitHydrogens {
+                hydrogens[i] = explicitHydrogens[i]
+                charges[i] = bondOrders[i] + hydrogens[i] - valence
+            } else {
+                charges[i] = standardCharge(residue: residueName, atom: atoms[i].name,
+                                            doubleBonded: mobile.contains(i) ? doubleBonded.contains(i) : nil)
+                hydrogens[i] = max(0, valence + charges[i] - bondOrders[i])
+            }
+        }
+        return SideChainChemistry(bonds: bonds, hydrogens: hydrogens, charges: charges)
+    }
+}
+
+/// Whether a residue name places a hydrogen on this atom of its mobile double bond.
+private func namedHydrogen(residue: String, atom: String) -> Bool {
+    switch (residue, atom) {
+    case ("HID", "ND1"), ("HSD", "ND1"), ("HIE", "NE2"), ("HSE", "NE2"),
+         ("HIP", "ND1"), ("HIP", "NE2"), ("HSP", "ND1"), ("HSP", "NE2"),
+         ("ASH", "OD2"), ("GLH", "OE2"): true
+    default: false
+    }
+}
+
+/// Formal charge of a side chain atom in the state its residue name stands for.
+/// `doubleBonded` is set for the atoms of the mobile double bond: a carboxylate
+/// carries its charge on the single-bonded O, guanidinium and imidazolium on
+/// the N of the C=N.
+private func standardCharge(residue: String, atom: String, doubleBonded: Bool?) -> Int {
+    switch (residue, doubleBonded) {
+    case ("ASP", false?), ("GLU", false?): return -1
+    case ("ARG", true?), ("HIP", true?), ("HSP", true?): return 1
+    default: break
+    }
+    switch (residue, atom) {
+    case ("LYS", "NZ"): return 1
+    case ("TYM", "OH"), ("CYM", "SG"): return -1
+    default: return 0
     }
 }
 
 // MARK: - Residue placement
 //
-// Residues start at an ideal position: outward from the ligand along the local
-// surface normal at their (weighted) contact point, far enough that the side
-// chain and the interaction line fit. A force-directed relaxation then removes
-// overlaps — between residues (label + side chain atoms) and between residues
-// and the ligand — while a spring keeps each residue near its ideal spot.
-// Finally crossing connectors are untangled by swapping residue positions.
+// Every residue has a small discrete set of poses: the direction in which its
+// contact leaves the ligand (36 steps around the anchor), how long that contact
+// is drawn (6 lengths) and, for a drawn side chain, which mirror image is used.
+// A pose costs its overlaps with the ligand, its detour from the direction that
+// points away from the ligand and its extra length; two poses cost their
+// overlaps and their crossing connectors. Residues take their cheapest pose in
+// turn, largest drawing first, until no residue moves.
+
+/// A collision disc in diagram space.
+struct DiagramDisc: Sendable {
+    let center: CGPoint
+    let radius: CGFloat
+
+    /// How far `other` reaches into this disc grown by `clearance`; 0 when they are apart.
+    func overlap(with other: DiagramDisc, clearance: CGFloat) -> CGFloat {
+        let reach = radius + other.radius + clearance
+        let dx = center.x - other.center.x, dy = center.y - other.center.y
+        let squared = dx * dx + dy * dy
+        return squared < reach * reach ? reach - squared.squareRoot() : 0
+    }
+
+    /// Whether `point` lies within `margin` of the disc.
+    func isNear(_ point: CGPoint, margin: CGFloat) -> Bool {
+        let dx = center.x - point.x, dy = center.y - point.y
+        return dx * dx + dy * dy < (radius + margin) * (radius + margin)
+    }
+}
+
+/// Where a contact ends on a residue.
+enum DiagramResidueEnd: Sendable, Equatable {
+    case atom(Int)
+    /// Centroid of these atoms (π contacts).
+    case ring([Int])
+    /// The label outline (residue drawn without the contacting atom).
+    case label
+}
 
 /// One residue to place.
 struct DiagramPlacementInput {
-    /// Weighted ligand contact point the residue points at.
+    /// The atoms drawn from the label.
+    struct Fragment {
+        let template: SideChainTemplate
+        /// Ends of the contacts that orient the residue…
+        let focus: [DiagramResidueEnd]
+        /// …and the template-frame direction from which those contacts arrive.
+        let approach: CGPoint
+        /// Collision radius of each atom (its label).
+        let atomRadii: [CGFloat]
+    }
+
+    struct Connector {
+        let ligandPoint: CGPoint
+        /// How far from `ligandPoint` the connector is still inside its own atom or contact group.
+        let ligandInset: CGFloat
+        let end: DiagramResidueEnd
+        /// Hydrophobic contact, drawn as two facing eyelashes rather than a line with its distance.
+        let isEyelashes: Bool
+    }
+
+    /// Ligand point the residue faces.
     let anchor: CGPoint
-    /// Side chain drawn toward the ligand, or nil for a label-only residue.
-    let template: SideChainTemplate?
-    /// Template atom oriented straight at the ligand (directional contact).
-    let referenceAtom: Int?
-    /// Radius of the label disc used for collision tests.
-    let labelRadius: CGFloat
-    /// Preferred distance from the anchor to the label center.
-    let reach: CGFloat
+    /// Unit vector pointing away from the ligand at the anchor.
+    let outward: CGPoint
+    /// Length of the orienting contact that stays visible, from the anchor to its
+    /// end on the residue: the dashes on both sides of the distance.
+    let gap: CGFloat
+    /// Room the atom labels and the distance take along a horizontal (width) or
+    /// vertical (height) contact, on top of `gap`.
+    let labelRoom: CGSize
+    /// Size of the distance drawn at the middle of each contact.
+    let distanceLabel: CGSize
+    let labelSize: CGSize
+    let fragment: Fragment?
+    let connectors: [Connector]
 }
 
-/// Collision discs of a residue at `center`: the label plus every side chain atom.
-func residueFootprint(_ input: DiagramPlacementInput, center: CGPoint) -> [(p: CGPoint, r: CGFloat)] {
-    var discs: [(p: CGPoint, r: CGFloat)] = [(center, input.labelRadius)]
-    if let template = input.template, !template.atoms.isEmpty {
-        let positions = transformSideChain(template: template, bubbleCenter: center,
-                                           towardLigand: input.anchor,
-                                           referenceAtom: input.referenceAtom)
-        for (atom, p) in zip(template.atoms, positions) {
-            discs.append((p, atom.element == .C ? 10 : 13))
+struct DiagramPlacement: Sendable {
+    /// Centre of the residue label.
+    let center: CGPoint
+    /// Position of each fragment atom and of the far end of each chain break.
+    let atoms: [CGPoint]
+    let chainBreaks: [CGPoint]
+    /// Where the bond from Cα to each backbone link starts, under the label: the Cα its
+    /// branch was drawn from, so that a ring closing on Cα (proline) keeps its shape
+    /// whatever the label's width.
+    let linkOrigins: [CGPoint]
+
+    /// Where a contact ends; on the label, its outline toward `target`.
+    func point(of end: DiagramResidueEnd, labelSize: CGSize, toward target: CGPoint) -> CGPoint {
+        switch end {
+        case .atom(let i): return atoms[i]
+        case .ring(let members): return centroid(members.map { atoms[$0] })
+        case .label:
+            var direction = unit(target - center)
+            if direction == .zero { direction = CGPoint(x: 0, y: -1) }
+            return center + direction * capsuleExitDistance(size: labelSize, direction: direction)
         }
     }
-    return discs
 }
 
-/// Unit vector pointing away from the ligand at `point`: a blend of the local
-/// surface normal (away from nearby atoms) and the direction from the ligand center.
-func ligandOutwardDirection(at point: CGPoint, ligand: [CGPoint], center: CGPoint) -> CGPoint {
-    var lx: CGFloat = 0, ly: CGFloat = 0, n: CGFloat = 0
-    for q in ligand where hypot(q.x - point.x, q.y - point.y) < kDiagramBondLength * 2.2 {
-        lx += q.x; ly += q.y; n += 1
-    }
-    let local = n > 0 ? unit(CGPoint(x: point.x - lx / n, y: point.y - ly / n)) : .zero
-    let global = unit(CGPoint(x: point.x - center.x, y: point.y - center.y))
-    let blended = unit(CGPoint(x: local.x + global.x * 0.6, y: local.y + global.y * 0.6))
-    if blended != .zero { return blended }
-    return global != .zero ? global : CGPoint(x: 0, y: -1)
-}
+/// Visible length of the bond between the label and the atom bonded to Cα,
+/// that atom's own label left clear.
+private let kLabelStub: CGFloat = 9
 
-/// Place every residue; returns the label centers in input order.
-func placeResidues(_ inputs: [DiagramPlacementInput], ligand: [CGPoint], ligandCenter: CGPoint) -> [CGPoint] {
-    guard !inputs.isEmpty else { return [] }
-    let ligandRadius: CGFloat = 16
-    let residueGap: CGFloat = 8
-
-    func ligandOverlap(_ discs: [(p: CGPoint, r: CGFloat)]) -> Bool {
-        discs.contains { d in ligand.contains { hypot($0.x - d.p.x, $0.y - d.p.y) < d.r + ligandRadius } }
+private func pose(_ input: DiagramPlacementInput, direction u: CGPoint, stretch: CGFloat,
+                  mirrored: Bool) -> DiagramPlacement {
+    let gap = input.gap + abs(u.x) * input.labelRoom.width + abs(u.y) * input.labelRoom.height + stretch
+    let facing = input.anchor + u * gap
+    guard let fragment = input.fragment else {
+        let exit = capsuleExitDistance(size: input.labelSize, direction: u)
+        return DiagramPlacement(center: facing + u * exit, atoms: [], chainBreaks: [], linkOrigins: [])
     }
 
-    // Ideal positions, pushed outward until the residue clears the ligand.
-    var ideal: [CGPoint] = inputs.map { input in
-        let dir = ligandOutwardDirection(at: input.anchor, ligand: ligand, center: ligandCenter)
-        var p = CGPoint(x: input.anchor.x + dir.x * input.reach, y: input.anchor.y + dir.y * input.reach)
-        var steps = 0
-        while ligandOverlap(residueFootprint(input, center: p)) && steps < 60 {
-            p.x += dir.x * 6; p.y += dir.y * 6
-            steps += 1
+    // Rigid motion of the template: turn (and mirror) it so that the contact
+    // arrives along its free valence. Positions are relative to the label (Cα).
+    let template = fragment.template
+    let flip: CGFloat = mirrored ? -1 : 1
+    let rotation = atan2(-u.y, -u.x) - atan2(fragment.approach.y * flip, fragment.approach.x)
+    let cosR = cos(rotation), sinR = sin(rotation)
+    func turned(_ v: CGPoint) -> CGPoint {
+        CGPoint(x: v.x * cosR - v.y * flip * sinR, y: v.x * sinR + v.y * flip * cosR)
+    }
+    var atoms = template.atoms.map { turned($0.offset) }
+    var breaks = template.chainBreaks.map { turned($0.offset) }
+    var origins = Array(repeating: CGPoint.zero, count: template.backboneLinks.count)
+
+    // Each branch slides out along its own bond to Cα until that bond shows
+    // beyond the label, whatever the label's width in that direction.
+    for branch in template.branches {
+        let out = unit(centroid(branch.links.map { atoms[$0] }))
+        var slide = -kDiagramBondLength
+        while slide < 80, branch.links.contains(where: {
+            capsuleDistance(from: atoms[$0] + out * slide, size: input.labelSize) < kLabelStub + fragment.atomRadii[$0]
+        }) { slide += 3 }
+        for i in branch.atoms { atoms[i] = atoms[i] + out * slide }
+        for (k, stub) in template.chainBreaks.enumerated() where branch.atoms.contains(stub.atom) {
+            breaks[k] = breaks[k] + out * slide
         }
-        return p
+        for (k, link) in template.backboneLinks.enumerated() where branch.links.contains(link) {
+            origins[k] = out * slide
+        }
     }
-    var pos = ideal
 
-    func relax(iterations: Int) {
-        for _ in 0..<iterations {
-            let footprints = inputs.indices.map { residueFootprint(inputs[$0], center: pos[$0]) }
-            var force = Array(repeating: CGPoint.zero, count: inputs.count)
-            for i in inputs.indices {
-                force[i].x += (ideal[i].x - pos[i].x) * 0.04
-                force[i].y += (ideal[i].y - pos[i].y) * 0.04
-                for disc in footprints[i] {
-                    for q in ligand {
-                        let dx = disc.p.x - q.x, dy = disc.p.y - q.y
-                        let d = max(hypot(dx, dy), 0.01)
-                        let minD = disc.r + ligandRadius
-                        if d < minD {
-                            force[i].x += dx / d * (minD - d) * 0.5
-                            force[i].y += dy / d * (minD - d) * 0.5
-                        }
+    let relative = DiagramPlacement(center: .zero, atoms: atoms, chainBreaks: breaks, linkOrigins: origins)
+    let focus = centroid(fragment.focus.map { relative.point(of: $0, labelSize: input.labelSize, toward: .zero) })
+    let center = facing - focus
+    return DiagramPlacement(center: center, atoms: atoms.map { $0 + center }, chainBreaks: breaks.map { $0 + center },
+                            linkOrigins: origins.map { $0 + center })
+}
+
+/// A pose with everything needed to price it against the ligand and other residues.
+private struct PoseOption {
+    let placement: DiagramPlacement
+    /// Label, atoms, bonds and distance label.
+    let body: [DiagramDisc]
+    let connectors: [(from: CGPoint, to: CGPoint)]
+    /// Points along the connectors, outside the ligand atom or group they start in.
+    let samples: [CGPoint]
+    /// Disc enclosing the body and the connectors.
+    let reach: DiagramDisc
+    /// The part of the cost that does not depend on the other residues.
+    let cost: CGFloat
+}
+
+private enum PoseCost {
+    static let overlap: CGFloat = 30          // per point of penetration
+    static let ligandClearance: CGFloat = 10
+    static let residueClearance: CGFloat = 8
+    static let connectorThroughLigand: CGFloat = 140
+    static let connectorThroughResidue: CGFloat = 160
+    static let crossing: CGFloat = 260
+    static let parallel: CGFloat = 8          // per pair of connector samples running together
+    static let turn: CGFloat = 32             // per rad² off the outward direction
+    static let stretch: CGFloat = 0.9         // per point of extra contact length
+    static let detour: CGFloat = 0.6          // per point a secondary contact exceeds the orienting one
+}
+
+private func poseOptions(for input: DiagramPlacementInput, ligand: [DiagramDisc]) -> [PoseOption] {
+    let preferred = atan2(input.outward.y, input.outward.x)
+    var options: [PoseOption] = []
+    for step in -17...18 {
+        let turn = CGFloat(step) * .pi / 18
+        let u = CGPoint(x: cos(preferred + turn), y: sin(preferred + turn))
+        for stretch: CGFloat in [0, 12, 26, 44, 66, 92] {
+            for mirrored in input.fragment == nil ? [false] : [false, true] {
+                let placement = pose(input, direction: u, stretch: stretch, mirrored: mirrored)
+
+                var body = capsuleDiscs(center: placement.center, size: input.labelSize)
+                if let fragment = input.fragment {
+                    let template = fragment.template
+                    for (p, r) in zip(placement.atoms, fragment.atomRadii) { body.append(DiagramDisc(center: p, radius: r)) }
+                    for bond in template.bonds {
+                        body.append(DiagramDisc(center: centroid([placement.atoms[bond.from], placement.atoms[bond.to]]),
+                                                radius: 5))
+                    }
+                    for link in template.backboneLinks {
+                        let edge = placement.point(of: .label, labelSize: input.labelSize, toward: placement.atoms[link])
+                        body.append(DiagramDisc(center: centroid([edge, placement.atoms[link]]), radius: 4))
+                    }
+                    body += placement.chainBreaks.map { DiagramDisc(center: $0, radius: 6) }
+                }
+
+                var connectors: [(from: CGPoint, to: CGPoint)] = []
+                var samples: [CGPoint] = []
+                var cost = PoseCost.turn * turn * turn + PoseCost.stretch * stretch
+                for connector in input.connectors {
+                    let to = placement.point(of: connector.end, labelSize: input.labelSize, toward: connector.ligandPoint)
+                    let length = hypot(to.x - connector.ligandPoint.x, to.y - connector.ligandPoint.y)
+                    let along = unit(to - connector.ligandPoint)
+                    connectors.append((connector.ligandPoint, to))
+                    for d in stride(from: connector.ligandInset, to: length - 8, by: 7) {
+                        samples.append(connector.ligandPoint + along * d)
+                    }
+                    if connector.isEyelashes {
+                        body.append(DiagramDisc(center: connector.ligandPoint + along * (connector.ligandInset + 8), radius: 9))
+                        body.append(DiagramDisc(center: to - along * 7, radius: 12))
+                    } else {
+                        // Room for the distance at the middle of the contact.
+                        let middle = centroid([connector.ligandPoint, to])
+                        body += capsuleDiscs(center: middle, size: input.distanceLabel)
+                        cost += PoseCost.detour * max(0, length - input.gap - input.labelRoom.width - 30)
                     }
                 }
-            }
-            for i in inputs.indices {
-                for j in (i + 1)..<inputs.count {
-                    for a in footprints[i] {
-                        for b in footprints[j] {
-                            var dx = a.p.x - b.p.x, dy = a.p.y - b.p.y
-                            var d = hypot(dx, dy)
-                            let minD = a.r + b.r + residueGap
-                            guard d < minD else { continue }
-                            if d < 0.01 { dx = CGFloat(i - j); dy = 1; d = hypot(dx, dy) }
-                            let push = (minD - d) * 0.25
-                            force[i].x += dx / d * push; force[i].y += dy / d * push
-                            force[j].x -= dx / d * push; force[j].y -= dy / d * push
-                        }
-                    }
+                for (i, a) in connectors.enumerated() {
+                    for b in connectors[..<i] where segmentsIntersect(a.from, a.to, b.from, b.to) { cost += PoseCost.crossing }
                 }
+
+                let points = body.map(\.center) + samples
+                let middle = centroid(points)
+                var extent: CGFloat = 0
+                for disc in body { extent = max(extent, hypot(disc.center.x - middle.x, disc.center.y - middle.y) + disc.radius) }
+                for p in samples { extent = max(extent, hypot(p.x - middle.x, p.y - middle.y)) }
+                let reach = DiagramDisc(center: middle, radius: extent)
+
+                for q in ligand where reach.overlap(with: q, clearance: PoseCost.ligandClearance) > 0 {
+                    for disc in body { cost += PoseCost.overlap * disc.overlap(with: q, clearance: PoseCost.ligandClearance) }
+                    if samples.contains(where: { q.isNear($0, margin: 2) }) { cost += PoseCost.connectorThroughLigand }
+                }
+                options.append(PoseOption(placement: placement, body: body, connectors: connectors, samples: samples,
+                                          reach: reach, cost: cost))
             }
-            var moved: CGFloat = 0
-            for i in inputs.indices {
-                let len = hypot(force[i].x, force[i].y)
-                let step = min(len, 10)
-                guard len > 1e-4 else { continue }
-                pos[i].x += force[i].x / len * step
-                pos[i].y += force[i].y / len * step
-                moved = max(moved, step)
-            }
-            if moved < 0.05 { break }
         }
     }
+    return options.sorted { $0.cost < $1.cost }
+}
 
-    relax(iterations: 300)
-
-    // Untangle: swap residues whose anchor→label connectors cross.
-    func crossings(_ p: [CGPoint]) -> Int {
+/// Cost of two residues being drawn in these poses together. A caller that only
+/// cares about costs below `limit` gets some cost at or above it sooner.
+private func pairCost(_ a: PoseOption, _ b: PoseOption, below limit: CGFloat = .infinity) -> CGFloat {
+    guard a.reach.overlap(with: b.reach, clearance: PoseCost.residueClearance) > 0 else { return 0 }
+    var cost: CGFloat = 0
+    for x in a.body {
+        for y in b.body { cost += PoseCost.overlap * x.overlap(with: y, clearance: PoseCost.residueClearance) }
+        if cost >= limit { return cost }
+    }
+    for s in a.connectors {
+        for t in b.connectors where segmentsIntersect(s.from, s.to, t.from, t.to) { cost += PoseCost.crossing }
+    }
+    if cost >= limit { return cost }
+    func discsCrossed(by samples: [CGPoint], in body: [DiagramDisc]) -> CGFloat {
         var count = 0
-        for i in p.indices {
-            for j in (i + 1)..<p.count
-            where segmentsIntersect(inputs[i].anchor, p[i], inputs[j].anchor, p[j]) {
+        for disc in body {
+            for sample in samples where disc.isNear(sample, margin: 6) {
                 count += 1
+                break
             }
         }
-        return count
+        return CGFloat(count)
     }
-    var current = crossings(pos)
-    var pass = 0
-    while current > 0 && pass < 4 {
-        var improved = false
-        for i in pos.indices {
-            for j in (i + 1)..<pos.count
-            where segmentsIntersect(inputs[i].anchor, pos[i], inputs[j].anchor, pos[j]) {
-                var trial = pos
-                trial.swapAt(i, j)
-                let c = crossings(trial)
-                if c < current {
-                    pos = trial
-                    ideal.swapAt(i, j)
-                    current = c
-                    improved = true
+    cost += PoseCost.connectorThroughResidue * (discsCrossed(by: a.samples, in: b.body) + discsCrossed(by: b.samples, in: a.body))
+    if cost >= limit { return cost }
+    // Connectors running side by side read as one line.
+    for p in a.samples {
+        for q in b.samples where (p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y) < 36 { cost += PoseCost.parallel }
+    }
+    return cost
+}
+
+/// Place every residue around the ligand; returns the placements in input order.
+func placeResidues(_ inputs: [DiagramPlacementInput], ligand: [DiagramDisc]) -> [DiagramPlacement] {
+    let options = inputs.map { poseOptions(for: $0, ligand: ligand) }
+    func drawingSize(_ i: Int) -> Int { inputs[i].fragment?.template.atoms.count ?? 0 }
+    let order = inputs.indices.sorted { (drawingSize($0), $1) > (drawingSize($1), $0) }
+    var chosen = [Int?](repeating: nil, count: inputs.count)
+
+    /// Cost of residue `i` in `option` against every placed residue but `skipped`.
+    func cost(of option: PoseOption, for i: Int, skipping skipped: Int? = nil, below limit: CGFloat = .infinity) -> CGFloat {
+        var cost = option.cost
+        for j in inputs.indices where j != i && j != skipped {
+            guard let other = chosen[j] else { continue }
+            cost += pairCost(option, options[j][other], below: limit - cost)
+            if cost >= limit { break }
+        }
+        return cost
+    }
+
+    /// Each residue in turn takes its cheapest pose, the others staying put.
+    func settle() {
+        for _ in 0..<6 {
+            var moved = false
+            for i in order {
+                var best = (cost: CGFloat.infinity, option: 0)
+                // Options are sorted by their own cost, a lower bound of the total.
+                for (k, option) in options[i].enumerated() {
+                    guard option.cost < best.cost else { break }
+                    let total = cost(of: option, for: i, below: best.cost)
+                    if total < best.cost { best = (total, k) }
+                }
+                if chosen[i] != best.option {
+                    chosen[i] = best.option
+                    moved = true
+                }
+            }
+            if !moved { break }
+        }
+    }
+
+    settle()
+    // A residue can be stuck in a poor pose because a neighbour holds the good
+    // one, which neither gives up alone: move such a residue together with each
+    // of its neighbours.
+    for _ in 0..<2 {
+        var moved = false
+        /// How much worse than its best pose alone residue `i` currently is.
+        func strain(_ i: Int) -> CGFloat {
+            chosen[i].map { cost(of: options[i][$0], for: i) - options[i][0].cost } ?? 0
+        }
+        for i in inputs.indices {
+            for j in inputs.indices.dropFirst(i + 1) {
+                guard let a = chosen[i], let b = chosen[j],
+                      options[i][a].reach.overlap(with: options[j][b].reach, clearance: kDiagramBondLength * 2) > 0,
+                      max(strain(i), strain(j)) > 30 else { continue }
+                func shortlist(_ r: Int, skipping other: Int) -> [(option: Int, cost: CGFloat)] {
+                    options[r].indices.prefix(64)
+                        .map { ($0, cost(of: options[r][$0], for: r, skipping: other)) }
+                        .sorted { $0.cost < $1.cost }
+                }
+                var best = (cost: cost(of: options[i][a], for: i, skipping: j) + cost(of: options[j][b], for: j),
+                            i: a, j: b)
+                let shortlistJ = shortlist(j, skipping: i)
+                for x in shortlist(i, skipping: j) {
+                    guard x.cost < best.cost else { break }
+                    for y in shortlistJ {
+                        guard x.cost + y.cost < best.cost else { break }
+                        let total = x.cost + y.cost + pairCost(options[i][x.option], options[j][y.option],
+                                                               below: best.cost - x.cost - y.cost)
+                        if total < best.cost { best = (total, x.option, y.option) }
+                    }
+                }
+                if best.i != a || best.j != b {
+                    chosen[i] = best.i
+                    chosen[j] = best.j
+                    moved = true
                 }
             }
         }
-        if !improved { break }
-        relax(iterations: 120)
-        current = crossings(pos)
-        pass += 1
+        if !moved { break }
+        settle()
     }
-    return pos
+    return inputs.indices.map { options[$0][chosen[$0] ?? 0].placement }
 }
 
 // MARK: - Line routing and label placement
@@ -624,21 +976,15 @@ func segmentPoint(from: CGPoint, to: CGPoint, control: CGPoint?, t: CGFloat) -> 
                    y: mt * mt * from.y + 2 * mt * t * c.y + t * t * to.y)
 }
 
-/// Quadratic control point that bends a connector around the ligand when the
-/// straight line would cut through it, or nil when the straight line is clear.
-/// Atoms bonded to the start atom (within one bond length) are ignored — the
-/// line legitimately leaves from among them.
-func connectorBend(from: CGPoint, to: CGPoint, ligand: [CGPoint]) -> CGPoint? {
-    let obstacles = ligand.filter { hypot($0.x - from.x, $0.y - from.y) > kDiagramBondLength * 1.1 }
+/// Quadratic control point that bends a connector around what the straight line
+/// would cut through (the ligand, the other residues), or nil when the straight
+/// line is clear or no bend does better. Obstacles within one bond length of the
+/// start are ignored — the line legitimately leaves from among them.
+func connectorBend(from: CGPoint, to: CGPoint, obstacles: [DiagramDisc]) -> CGPoint? {
+    let obstacles = obstacles.filter { hypot($0.center.x - from.x, $0.center.y - from.y) > kDiagramBondLength * 1.1 }
     func hits(_ control: CGPoint?) -> Int {
-        var count = 0
-        for q in obstacles {
-            for k in 1..<20 {
-                let p = segmentPoint(from: from, to: to, control: control, t: CGFloat(k) / 20)
-                if hypot(p.x - q.x, p.y - q.y) < 11 { count += 1; break }
-            }
-        }
-        return count
+        let path = (1..<24).map { segmentPoint(from: from, to: to, control: control, t: CGFloat($0) / 24) }
+        return obstacles.filter { q in path.contains { q.isNear($0, margin: 3) } }.count
     }
     var best = hits(nil)
     guard best > 0 else { return nil }
@@ -693,9 +1039,18 @@ func placeConnectorLabels(paths: [(from: CGPoint, to: CGPoint, control: CGPoint?
 
 // MARK: - Geometry helpers
 
+func + (a: CGPoint, b: CGPoint) -> CGPoint { CGPoint(x: a.x + b.x, y: a.y + b.y) }
+func - (a: CGPoint, b: CGPoint) -> CGPoint { CGPoint(x: a.x - b.x, y: a.y - b.y) }
+func * (v: CGPoint, k: CGFloat) -> CGPoint { CGPoint(x: v.x * k, y: v.y * k) }
+
 func unit(_ v: CGPoint) -> CGPoint {
     let len = hypot(v.x, v.y)
     return len > 1e-6 ? CGPoint(x: v.x / len, y: v.y / len) : .zero
+}
+
+func centroid(_ points: [CGPoint]) -> CGPoint {
+    guard !points.isEmpty else { return .zero }
+    return points.reduce(CGPoint.zero, +) * (1 / CGFloat(points.count))
 }
 
 func shortenSegment(from p1: CGPoint, to p2: CGPoint,
@@ -708,24 +1063,41 @@ func shortenSegment(from p1: CGPoint, to p2: CGPoint,
             CGPoint(x: p2.x - ux * toInset, y: p2.y - uy * toInset))
 }
 
-/// Distance from `origin` along unit `direction` at which the ray first exits
-/// `box`. If origin is inside the box, this is the distance to the closest
-/// boundary along the direction. Returns 0 if the direction is degenerate.
-func rayBoxExitDistance(origin: CGPoint, direction: CGPoint, box: CGRect) -> CGFloat {
-    var tx = CGFloat.greatestFiniteMagnitude
-    var ty = CGFloat.greatestFiniteMagnitude
-    if direction.x > 1e-6 {
-        tx = (box.maxX - origin.x) / direction.x
-    } else if direction.x < -1e-6 {
-        tx = (box.minX - origin.x) / direction.x
+/// Unit vector pointing away from the ligand at `point`: away from the ligand
+/// atoms within `radius` (the bonded neighbours of an atom, the substituents of
+/// a ring), or from the ligand centre where those surround the point evenly.
+func ligandOutwardDirection(at point: CGPoint, ligand: [CGPoint], center: CGPoint, radius: CGFloat) -> CGPoint {
+    let away = ligand.reduce(CGPoint.zero) { sum, q in
+        hypot(q.x - point.x, q.y - point.y) < radius ? sum + (point - q) : sum
     }
-    if direction.y > 1e-6 {
-        ty = (box.maxY - origin.y) / direction.y
-    } else if direction.y < -1e-6 {
-        ty = (box.minY - origin.y) / direction.y
+    if hypot(away.x, away.y) > kDiagramBondLength * 0.25 { return unit(away) }
+    let global = unit(point - center)
+    return global != .zero ? global : CGPoint(x: 0, y: -1)
+}
+
+// A residue label is a capsule: a `size` pill with fully rounded ends (a disc
+// when it is square, as for a metal ion), wider than tall.
+
+/// Distance from the centre of a label to its outline along unit `direction`.
+func capsuleExitDistance(size: CGSize, direction: CGPoint) -> CGFloat {
+    let r = size.height / 2, a = size.width / 2 - r
+    let ux = abs(direction.x), uy = abs(direction.y)
+    return r * ux <= a * uy ? r / uy : a * ux + (r * r - a * a * uy * uy).squareRoot()
+}
+
+/// Distance from `point` (relative to the label centre) to the label outline; negative inside.
+func capsuleDistance(from point: CGPoint, size: CGSize) -> CGFloat {
+    let r = size.height / 2, a = size.width / 2 - r
+    return hypot(max(abs(point.x) - a, 0), point.y) - r
+}
+
+/// Discs covering a label.
+func capsuleDiscs(center: CGPoint, size: CGSize) -> [DiagramDisc] {
+    let r = size.height / 2, a = size.width / 2 - r
+    let steps = max(1, Int((2 * a / r).rounded(.up)))
+    return (0...steps).map { k in
+        DiagramDisc(center: CGPoint(x: center.x - a + 2 * a * CGFloat(k) / CGFloat(steps), y: center.y), radius: r)
     }
-    let t = min(tx, ty)
-    return t == .greatestFiniteMagnitude ? 0 : max(0, t)
 }
 
 func segmentsIntersect(_ a1: CGPoint, _ a2: CGPoint, _ b1: CGPoint, _ b2: CGPoint) -> Bool {

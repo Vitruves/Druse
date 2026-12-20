@@ -12,8 +12,8 @@ extension DruseInterpreter {
     /// receptor flexibility, constraints, post-docking refinement and virtual screening.
     static func dockingCommands() -> [ConsoleCommand] {
         [pocketCommand(), dockCommand(), resultsCommand(), poseCommand(),
-         flexCommand(), constraintCommand(), refineCommand(), rescoreCommand(), strainCommand(),
-         screenCommand()]
+         flexCommand(), constraintCommand(), refineCommand(), rescoreCommand(), strainCommand(), stabilityCommand(),
+         screenCommand(), plifCommand()]
     }
 
     // MARK: pocket
@@ -39,7 +39,8 @@ extension DruseInterpreter {
                     inv.emit(.output, pocketTable(inv.viewModel))
                 },
                 ConsoleForm(path: ["select"], summary: "Select a detected pocket for docking",
-                            arguments: [ConsoleParameter(name: "n", type: .int, summary: "1-based index from 'pocket list'")]) { inv in
+                            arguments: [ConsoleParameter(name: "n", type: .int, summary: "1-based index from 'pocket list'",
+                                                         completion: .pocket)]) { inv in
                     let vm = inv.viewModel
                     let index = inv.requiredInt("n")
                     let pockets = vm.docking.detectedPockets
@@ -54,7 +55,7 @@ extension DruseInterpreter {
                 ConsoleForm(path: ["residues"], summary: "Define the pocket around residues (box = their atoms + padding)",
                             arguments: [ConsoleParameter(name: "residues", type: .string,
                                                          summary: "Residues as [chain:][name]number, e.g. A:ASP189 TYR95 120",
-                                                         isVariadic: true)],
+                                                         isVariadic: true, completion: .residue(.nonWater))],
                             options: [ConsoleParameter(name: "padding", type: .float, summary: "Margin around the residues in Å (default 4)")]) { inv in
                     try pocketFromResidues(inv)
                 },
@@ -73,6 +74,45 @@ extension DruseInterpreter {
                                       ConsoleParameter(name: "padding", type: .float, summary: "Margin on every side in Å (default 4)")]
                                 + gridSpacing) { inv in
                     try fitBox(inv)
+                },
+                ConsoleForm(path: ["waters", "show"], summary: "Analyze crystallographic waters inside the pocket and their displacement penalties") { inv in
+                    let vm = inv.viewModel
+                    try requireProtein(vm)
+                    guard let protein = vm.molecules.protein, let pocket = vm.docking.selectedPocket else {
+                        throw ConsoleError("select or detect a pocket first")
+                    }
+                    let waters = WaterDockingAnalyzer.analyzePocketWaters(proteinAtoms: protein.atoms, pocket: pocket)
+                    if waters.isEmpty {
+                        inv.emit(.output, "No crystallographic waters inside the current binding pocket")
+                    } else {
+                        let rows = waters.map { w in
+                            ["\(w.chainID):HOH\(w.residueSeq)", "\(w.proteinHBondCount)", String(format: "%.2f", w.buriedness),
+                             String(format: "+%.2f kcal/mol", w.displacementPenalty), ConsoleFormat.vector(w.oxygenPosition)]
+                        }
+                        inv.emit(.output, ConsoleTable.render(["Water", "Prot H-bonds", "Buried", "Displace cost", "Position"], rows, rightAligned: [1, 2, 3]))
+                    }
+                },
+                ConsoleForm(path: ["metals", "show"], summary: "Analyze structural metal ions, coordination geometry, and vacant ligand-binding sites") { inv in
+                    let vm = inv.viewModel
+                    try requireProtein(vm)
+                    guard let protein = vm.molecules.protein else { return }
+                    let sites = MetalCoordinationAnalyzer.analyze(proteinAtoms: protein.atoms, pocket: vm.docking.selectedPocket)
+                    if sites.isEmpty {
+                        inv.emit(.output, "No structural metal ions detected in the receptor / active pocket")
+                    } else {
+                        let rows = sites.map { s in
+                            let coordsStr = s.coordinatingAtoms.map { "\($0.residueLabel):\($0.atomName)" }.joined(separator: ", ")
+                            let vacantStr = s.vacantSites.map { ConsoleFormat.vector($0) }.joined(separator: "; ")
+                            return [
+                                "\(s.chainID):\(s.element.symbol)\(s.residueSeq)",
+                                s.geometry.rawValue,
+                                "\(s.coordinatingAtoms.count)",
+                                coordsStr.isEmpty ? "none" : coordsStr,
+                                vacantStr.isEmpty ? "none" : vacantStr
+                            ]
+                        }
+                        inv.emit(.output, ConsoleTable.render(["Metal", "Geometry", "Coord#", "Coordinating atoms", "Vacant site(s) Å"], rows, rightAligned: [2]))
+                    }
                 }
             ],
             examples: ["pocket detect", "pocket detect method=ligand", "pocket list; pocket select 2",
@@ -283,7 +323,7 @@ extension DruseInterpreter {
     // MARK: dock
 
     /// Settings accepted inline by `dock` and `dock batch` (any setting via `dock set`).
-    private static let inlineDockKeys = ["search", "scoring", "charges", "population", "generations", "runs", "seed"]
+    private static let inlineDockKeys = ["search", "placement", "scoring", "charges", "population", "generations", "runs", "seed"]
 
     /// `dock`: single-ligand and batch docking runs, session docking settings, run status and cancellation.
     private static func dockCommand() -> ConsoleCommand {
@@ -304,7 +344,8 @@ extension DruseInterpreter {
                 },
                 ConsoleForm(path: ["batch"], summary: "Dock Ligand Database entries one after another and rank them",
                             options: [ConsoleParameter(name: "ligands", type: .string,
-                                                       summary: "all (default: entries with 3D coordinates), prepared, or comma-separated names")]
+                                                       summary: "all (default: entries with 3D coordinates), prepared, or comma-separated names",
+                                                       completion: .ligandTargets(commaSeparated: true))]
                                 + inline) { inv in
                     try await dockBatch(inv)
                 },
@@ -339,7 +380,101 @@ extension DruseInterpreter {
                         inv.emit(.output, "No docking run in progress")
                         return
                     }
-                    inv.emit(.success, "Docking stopped")
+                    inv.emit(.success, "Stopping docking…")
+                },
+                ConsoleForm(path: ["template", "current"], summary: "Use the currently loaded 3D ligand as a core-constrained docking template",
+                            options: [
+                                ConsoleParameter(name: "mode", type: .choice(["tethered", "hard"]), summary: "tethered (default) or hard"),
+                                ConsoleParameter(name: "smarts", type: .string, summary: "Optional SMARTS pattern overriding automatic MCS"),
+                                ConsoleParameter(name: "tether-k", type: .float, summary: "Harmonic force constant kcal/mol/Å² (default 10)"),
+                                ConsoleParameter(name: "radius", type: .float, summary: "Flat-bottom free radius in Å (default 0.5)")
+                            ]) { inv in
+                    try setTemplateFromCurrent(inv)
+                },
+                ConsoleForm(path: ["template", "load"], summary: "Load a 3D reference ligand file (SDF/MOL2/PDB) as a docking template",
+                            arguments: [ConsoleParameter(name: "path", type: .path, summary: "Path to 3D template ligand file",
+                                                         completion: .path(extensions: ["sdf", "mol", "mol2", "pdb"]))],
+                            options: [
+                                ConsoleParameter(name: "mode", type: .choice(["tethered", "hard"]), summary: "tethered (default) or hard"),
+                                ConsoleParameter(name: "smarts", type: .string, summary: "Optional SMARTS pattern overriding automatic MCS"),
+                                ConsoleParameter(name: "tether-k", type: .float, summary: "Harmonic force constant kcal/mol/Å² (default 10)"),
+                                ConsoleParameter(name: "radius", type: .float, summary: "Flat-bottom free radius in Å (default 0.5)")
+                            ]) { inv in
+                    try setTemplateFromFile(inv)
+                },
+                ConsoleForm(path: ["template", "show"], summary: "Show the active template docking configuration") { inv in
+                    let cfg = inv.viewModel.docking.templateConfig
+                    guard cfg.isActive else {
+                        inv.emit(.output, "Template docking: off")
+                        return
+                    }
+                    let smarts = cfg.smartsOverride ?? "auto (MCS)"
+                    inv.emit(.output, "Template docking: \(cfg.mode.rawValue) — '\(cfg.templateName)' (\(cfg.templateAtoms.filter { $0.element != .H }.count) heavy atoms), SMARTS=\(smarts), k=\(DockingSettings.format(cfg.tetherForceConstant)) kcal/mol/Å², radius=\(DockingSettings.format(cfg.flatBottomRadius)) Å")
+                },
+                ConsoleForm(path: ["template", "clear"], summary: "Disable template docking and clear the reference template") { inv in
+                    inv.viewModel.docking.templateConfig.clear()
+                    inv.emit(.success, "Template docking cleared")
+                },
+                ConsoleForm(path: ["covalent"], summary: "Covalent docking onto a reactive protein residue (CYS/SER/THR/LYS/TYR/HIS)",
+                            options: [
+                                ConsoleParameter(name: "residue", type: .string, summary: "Target residue, e.g. A:CYS145 or SER195",
+                                                 completion: .residue(.covalent)),
+                                ConsoleParameter(name: "reaction", type: .string, summary: "Reaction ID or 'auto' (see 'dock covalent reactions')",
+                                                 completion: .covalentReaction),
+                                ConsoleParameter(name: "refine", type: .bool, summary: "Run joint covalent complex GBSA refinement (default on)")
+                            ]) { inv in
+                    try await runCovalentDock(inv)
+                },
+                ConsoleForm(path: ["covalent", "reactions"], summary: "List built-in covalent warhead reactions") { inv in
+                    let rows = CovalentReactionLibrary.all.map { r in
+                        [r.id, r.name, r.targetResidues.joined(separator: ","), r.warheadSMARTS]
+                    }
+                    inv.emit(.output, ConsoleTable.render(["ID", "Reaction", "Residues", "Warhead SMARTS"], rows))
+                },
+                ConsoleForm(path: ["ensemble-receptors"], summary: "Dock the active ligand against all conformations in the loaded receptor ensemble",
+                            options: [
+                                ConsoleParameter(name: "aggregate", type: .choice(["best", "boltzmann", "consensus"]),
+                                                 summary: "Cross-receptor score aggregation (default boltzmann)")
+                            ]) { inv in
+                    try await runReceptorEnsembleDock(inv)
+                },
+                ConsoleForm(path: ["ensemble-receptors", "load"], summary: "Load one or more receptor files (PDB/mmCIF) into the multi-receptor ensemble",
+                            arguments: [ConsoleParameter(name: "files", type: .string, summary: "Space-separated PDB/mmCIF paths",
+                                                         isVariadic: true, completion: .path(extensions: ["pdb", "ent", "cif", "mmcif"]))]) { inv in
+                    try loadReceptorEnsembleFiles(inv)
+                },
+                ConsoleForm(path: ["ensemble-receptors", "models"], summary: "Load all MODEL frames from a multi-model PDB file into the receptor ensemble",
+                            arguments: [ConsoleParameter(name: "file", type: .path, summary: "Multi-model PDB file",
+                                                         completion: .path(extensions: ["pdb", "ent"]))]) { inv in
+                    try loadReceptorEnsembleModels(inv)
+                },
+                ConsoleForm(path: ["ensemble-receptors", "align"], summary: "Superpose all ensemble conformations onto the active receptor pocket Cα atoms") { inv in
+                    let vm = inv.viewModel
+                    guard let ref = vm.molecules.protein else { throw ConsoleError("load a reference protein first") }
+                    guard !vm.docking.receptorEnsemble.isEmpty else { throw ConsoleError("receptor ensemble is empty") }
+                    let pocketSeqs = Set(vm.docking.selectedPocket?.residueIndices.compactMap {
+                        ref.residues.indices.contains($0) ? ref.residues[$0].sequenceNumber : nil
+                    } ?? [])
+                    vm.docking.receptorEnsemble = ReceptorEnsembleLoader.alignMembers(
+                        vm.docking.receptorEnsemble, onto: ref.atoms, pocketResidueSeqs: pocketSeqs
+                    )
+                    let maxRmsd = vm.docking.receptorEnsemble.map(\.alignmentRMSD).max() ?? 0
+                    inv.emit(.success, "Aligned \(vm.docking.receptorEnsemble.count) conformation(s) (max Cα RMSD \(String(format: "%.2f Å", maxRmsd)))")
+                },
+                ConsoleForm(path: ["ensemble-receptors", "list"], summary: "List conformations in the multi-receptor ensemble") { inv in
+                    let ens = inv.viewModel.docking.receptorEnsemble
+                    if ens.isEmpty {
+                        inv.emit(.output, "Receptor ensemble is empty")
+                    } else {
+                        let rows = ens.enumerated().map { i, m in
+                            ["\(i + 1)", m.name, "\(m.atoms.count)", String(format: "%.2f Å", m.alignmentRMSD)]
+                        }
+                        inv.emit(.output, ConsoleTable.render(["#", "Model", "Atoms", "Align RMSD"], rows, rightAligned: [0, 2, 3]))
+                    }
+                },
+                ConsoleForm(path: ["ensemble-receptors", "clear"], summary: "Clear the multi-receptor ensemble") { inv in
+                    inv.viewModel.docking.receptorEnsemble.removeAll()
+                    inv.emit(.success, "Receptor ensemble cleared")
                 }
             ],
             examples: ["dock", "dock preset=thorough scoring=drusina", "dock search=fragment runs=5",
@@ -362,13 +497,6 @@ extension DruseInterpreter {
             applied.append("preset")
         }
         applied += try DockingSettings.apply(inv, keys: keys)
-        // Diffusion is guided by DruseAF attention gradients (same rule as the Docking step).
-        if vm.docking.dockingConfig.searchMethod == .diffusionGuided, vm.docking.scoringMethod != .druseAffinity {
-            if inv.has("scoring") || inv.has("search") {
-                inv.emit(.warning, "search=diffusion requires DruseAF scoring — using scoring=druseaf")
-            }
-            vm.docking.scoringMethod = .druseAffinity
-        }
         return applied
     }
 
@@ -391,16 +519,145 @@ extension DruseInterpreter {
         inv.emit(.success, lines.joined(separator: "\n"))
     }
 
+    private static func applyTemplateOptions(_ inv: ConsoleInvocation, to cfg: inout TemplateDockingConfig) throws {
+        let modeStr = inv.string("mode") ?? "tethered"
+        cfg.mode = (modeStr == "hard") ? .hard : .tethered
+        cfg.smartsOverride = inv.string("smarts")
+        cfg.tetherForceConstant = try positiveFloat(inv, "tether-k", default: 10.0)
+        cfg.flatBottomRadius = try positiveFloat(inv, "radius", default: 0.5)
+    }
+
+    private static func setTemplateFromCurrent(_ inv: ConsoleInvocation) throws {
+        let vm = inv.viewModel
+        guard let lig = vm.molecules.ligand else {
+            throw ConsoleError("dock template current requires an active 3D ligand — load one first")
+        }
+        var cfg = TemplateDockingConfig()
+        cfg.templateAtoms = lig.atoms
+        cfg.templateBonds = lig.bonds
+        cfg.templateName = lig.name
+        try applyTemplateOptions(inv, to: &cfg)
+        vm.docking.templateConfig = cfg
+        let heavyCount = cfg.templateAtoms.filter { $0.element != .H }.count
+        inv.emit(.success, "Template set from active ligand '\(cfg.templateName)' (\(heavyCount) heavy atoms, mode=\(cfg.mode.rawValue.lowercased()), k=\(DockingSettings.format(cfg.tetherForceConstant)), radius=\(DockingSettings.format(cfg.flatBottomRadius)) Å)")
+    }
+
+    private static func setTemplateFromFile(_ inv: ConsoleInvocation) throws {
+        let vm = inv.viewModel
+        let url = inv.requiredURL("path")
+        try requireReadable(url)
+        let ext = url.pathExtension.lowercased()
+        let atoms: [Atom]
+        let bonds: [Bond]
+        let name: String
+        switch ext {
+        case "sdf", "mol":
+            let mols = try SDFParser.parse(url: url)
+            guard let first = mols.first, !first.atoms.isEmpty else {
+                throw ConsoleError("no valid molecule found in \(url.lastPathComponent)")
+            }
+            atoms = first.atoms; bonds = first.bonds; name = first.name.isEmpty ? url.deletingPathExtension().lastPathComponent : first.name
+        case "mol2":
+            let mols = try MOL2Parser.parse(url: url)
+            guard let first = mols.first, !first.atoms.isEmpty else {
+                throw ConsoleError("no valid molecule found in \(url.lastPathComponent)")
+            }
+            atoms = first.atoms; bonds = first.bonds; name = first.name.isEmpty ? url.deletingPathExtension().lastPathComponent : first.name
+        case "pdb":
+            let parsed = try PDBParser.parse(url: url)
+            guard let molData = parsed.ligands.first ?? parsed.protein, !molData.atoms.isEmpty else {
+                throw ConsoleError("no atoms found in \(url.lastPathComponent)")
+            }
+            atoms = molData.atoms; bonds = molData.bonds; name = molData.name.isEmpty ? url.deletingPathExtension().lastPathComponent : molData.name
+        default:
+            throw ConsoleError("unsupported template format '.\(ext)' (expected sdf, mol, mol2 or pdb)")
+        }
+        var cfg = TemplateDockingConfig()
+        cfg.templateAtoms = atoms
+        cfg.templateBonds = bonds
+        cfg.templateName = name
+        try applyTemplateOptions(inv, to: &cfg)
+        vm.docking.templateConfig = cfg
+        let heavyCount = cfg.templateAtoms.filter { $0.element != .H }.count
+        inv.emit(.success, "Loaded template '\(name)' (\(heavyCount) heavy atoms, mode=\(cfg.mode.rawValue.lowercased()), k=\(DockingSettings.format(cfg.tetherForceConstant)), radius=\(DockingSettings.format(cfg.flatBottomRadius)) Å)")
+    }
+
+    private static func runCovalentDock(_ inv: ConsoleInvocation) async throws {
+        let vm = inv.viewModel
+        try requireProtein(vm)
+        guard let protein = vm.molecules.protein else { return }
+        guard vm.molecules.ligand != nil else { throw ConsoleError("load or build a ligand first") }
+        guard let resSpec = inv.string("residue"), !resSpec.isEmpty else {
+            throw ConsoleError("dock covalent requires residue=<spec>, e.g. residue=A:CYS145")
+        }
+        let resolved = try DockingResidueSpec.resolveAll(resSpec, in: protein)
+        guard let firstIdx = resolved.first, protein.residues.indices.contains(firstIdx) else {
+            throw ConsoleError("residue '\(resSpec)' not found in protein")
+        }
+        let res = protein.residues[firstIdx]
+        let reactionID = inv.string("reaction")
+        let refine = inv.bool("refine") ?? true
+        let outcome = try await runPostProcessing {
+            try await vm.runCovalentDocking(
+                chainID: res.chainID,
+                residueSeq: res.sequenceNumber,
+                reactionID: reactionID,
+                refineComplex: refine
+            )
+        }
+        let distStr = outcome.bondDistance.map { String(format: ", covalent distance %.2f Å", $0) } ?? ""
+        inv.emit(.success, "Covalent dock (\(outcome.reactionName) @ \(outcome.targetLabel)): \(outcome.poseCount) pose(s), best \(String(format: "%.2f", outcome.bestEnergy)) kcal/mol\(distStr)")
+    }
+
+    private static func loadReceptorEnsembleFiles(_ inv: ConsoleInvocation) throws {
+        let vm = inv.viewModel
+        let raw = inv.requiredString("files")
+        let tokens = raw.split(whereSeparator: \.isWhitespace).map(String.init)
+        var added = 0
+        for tok in tokens {
+            let url = URL(fileURLWithPath: (tok as NSString).expandingTildeInPath)
+            try requireReadable(url)
+            if let member = try ReceptorEnsembleLoader.loadSingleFile(url: url) {
+                vm.docking.receptorEnsemble.append(member)
+                added += 1
+            }
+        }
+        inv.emit(.success, "Added \(added) conformation(s) to receptor ensemble (\(vm.docking.receptorEnsemble.count) total)")
+    }
+
+    private static func loadReceptorEnsembleModels(_ inv: ConsoleInvocation) throws {
+        let vm = inv.viewModel
+        let url = inv.requiredURL("file")
+        try requireReadable(url)
+        let members = try ReceptorEnsembleLoader.loadPDBModels(url: url)
+        guard !members.isEmpty else { throw ConsoleError("no models found in \(url.lastPathComponent)") }
+        vm.docking.receptorEnsemble.append(contentsOf: members)
+        inv.emit(.success, "Loaded \(members.count) model(s) from \(url.lastPathComponent) (\(vm.docking.receptorEnsemble.count) total)")
+    }
+
+    private static func runReceptorEnsembleDock(_ inv: ConsoleInvocation) async throws {
+        let vm = inv.viewModel
+        let agg: ReceptorEnsembleAggregation
+        switch inv.string("aggregate") ?? "boltzmann" {
+        case "best": agg = .best
+        case "consensus": agg = .consensus
+        default: agg = .boltzmann
+        }
+        let out = try await runPostProcessing {
+            try await vm.runReceptorEnsembleDocking(aggregation: agg)
+        }
+        inv.emit(.success, "Ensemble docked across \(out.receptors) receptor(s): \(out.totalPoses) poses, \(agg.rawValue.lowercased()) score \(String(format: "%.2f", out.aggregateEnergy)) kcal/mol (best: \(out.bestReceptor))")
+    }
+
     /// Whether a docking run is in progress and what it is doing, for `dock status`.
     private static func dockStatus(_ vm: AppViewModel) -> String {
         let d = vm.docking
+        if d.isStoppingDocking { return "Stopping docking…" }
         if d.isBatchDocking {
             return "Batch docking: ligand \(d.batchProgress.current + 1)/\(d.batchProgress.total), generation \(d.dockingGeneration)/\(d.dockingTotalGenerations)"
         }
         if d.isDocking {
-            let best = d.scoringMethod.isAffinityScore
-                ? d.dockingBestPKi.map { String(format: "best pKd %.2f", $0) } ?? "no pose yet"
-                : (d.dockingBestEnergy.isFinite ? String(format: "best %.2f kcal/mol", d.dockingBestEnergy) : "no pose yet")
+            let best = d.dockingBestEnergy.isFinite ? String(format: "best %.2f kcal/mol", d.dockingBestEnergy) : "no pose yet"
             return "Docking \(vm.molecules.ligand?.name ?? "ligand"): generation \(d.dockingGeneration)/\(d.dockingTotalGenerations), \(best)"
         }
         if d.dockingResults.isEmpty { return "Idle — no docking results" }
@@ -435,13 +692,14 @@ extension DruseInterpreter {
             throw ConsoleError("docking needs a protein, a ligand and a pocket")
         }
         let succeeded = await inv.withProgress({ dockingProgressLine(vm) }) { await task.value }
+        if task.isCancelled { throw CancellationError() }
         guard succeeded, let best = vm.docking.dockingResults.first else {
             throw ConsoleError("docking produced no valid poses — see the activity log")
         }
         let results = vm.docking.dockingResults
         let clusters = Set(results.map(\.clusterID)).count
         let name = vm.docking.originalDockingLigand?.name ?? vm.molecules.ligand?.name ?? "ligand"
-        inv.emit(.success, "Docked \(name): best \(ConsoleFormat.score(best, vm.docking.scoringMethod)), \(results.count) poses, "
+        inv.emit(.success, "Docked \(name): best \(ConsoleFormat.score(best, vm.docking.resultScoringMethod)), \(results.count) poses, "
                  + "\(clusters) clusters in \(ConsoleFormat.seconds(vm.docking.dockingDuration))")
     }
 
@@ -493,7 +751,8 @@ extension DruseInterpreter {
             throw ConsoleError("batch docking could not start — see the activity log")
         }
         await inv.withProgress({ batchProgressLine(vm) }) { await task.value }
-        let method = vm.docking.scoringMethod
+        if task.isCancelled { throw CancellationError() }
+        let method = vm.docking.batchScoringMethod
         let ranked = vm.docking.batchResults.filter { !$0.results.isEmpty }
         guard let best = ranked.first, let bestPose = best.results.first else {
             throw ConsoleError("batch docking produced no poses — see the activity log")
@@ -517,19 +776,8 @@ extension DruseInterpreter {
             let names = selector.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
             var picked: [LigandEntry] = []
             for name in names {
-                // A prepared molecule is a parent row without coordinates plus one dockable row per
-                // chemical form (`parentName` set), so a name selects every dockable form of it.
-                let named = vm.ligandDB.entries.filter {
-                    $0.name.caseInsensitiveCompare(name) == .orderedSame
-                        || $0.parentName?.caseInsensitiveCompare(name) == .orderedSame
-                }
-                guard !named.isEmpty else {
-                    var message = "no Ligand Database entry named '\(name)'"
-                    if let hint = ConsoleSuggest.closest(name.lowercased(), in: vm.ligandDB.entries.map { $0.name.lowercased() }) {
-                        message += " — did you mean '\(hint)'?"
-                    }
-                    throw ConsoleError(message)
-                }
+                let entry = try LigandConsole.resolve(name, in: vm.ligandDB)
+                let named = [entry] + LigandConsole.forms(of: entry, in: vm.ligandDB)
                 let forms = named.filter { !$0.atoms.isEmpty }
                 guard !forms.isEmpty else {
                     throw ConsoleError("'\(named[0].name)' has no 3D coordinates — prepare it first ('ligand prep')")
@@ -540,8 +788,8 @@ extension DruseInterpreter {
         }
         // An imported molecule keeps its file coordinates after preparation; once it has been
         // enumerated into forms, those forms are what gets docked, not the raw import as well.
-        let enumerated = Set(vm.ligandDB.entries.compactMap { $0.parentName?.lowercased() })
-        entries = entries.filter { $0.parentName != nil || !enumerated.contains($0.name.lowercased()) }
+        let enumerated = Set(vm.ligandDB.entries.compactMap(\.parentID))
+        entries = entries.filter { !enumerated.contains($0.id) }
         guard !entries.isEmpty else {
             throw ConsoleError(selector.lowercased() == "prepared"
                                ? "no prepared Ligand Database entry — prepare entries first or use ligands=all"
@@ -552,12 +800,12 @@ extension DruseInterpreter {
 
     /// Ranking table of the last batch run, best score first.
     private static func batchTable(_ vm: AppViewModel, top: Int) -> String {
-        let method = vm.docking.scoringMethod
+        let method = vm.docking.batchScoringMethod
         let rows = vm.docking.batchResults.prefix(top).enumerated().map { i, entry in
             [
                 "\(i + 1)",
                 entry.ligandName,
-                entry.results.first.map { String(format: "%.2f", $0.displayScore(method: method)) } ?? "—",
+                entry.results.first.map { String(format: "%.2f", $0.energy) } ?? "—",
                 "\(entry.results.count)",
                 "\(Set(entry.results.map(\.clusterID)).count)"
             ]
@@ -578,15 +826,26 @@ extension DruseInterpreter {
                             options: [ConsoleParameter(name: "top", type: .int, summary: "Number of rows (default 10)"),
                                       ConsoleParameter(name: "sort", type: .choice(["score", "cluster", "rmsd"]),
                                                        summary: "score (default), cluster = best pose of each cluster, rmsd = closest to the input pose"),
-                                      ConsoleParameter(name: "cluster", type: .int, summary: "Only the poses of this cluster")]) { inv in
+                                      ConsoleParameter(name: "cluster", type: .int, summary: "Only the poses of this cluster",
+                                                       completion: .cluster)]) { inv in
                     try listResults(inv)
                 },
-                ConsoleForm(path: ["show"], summary: "Everything known about one pose: score terms, strain, OpenMM, GFN2-xTB, validity",
-                            arguments: [ConsoleParameter(name: "n", type: .int, summary: "1-based rank from 'results'")]) { inv in
+                ConsoleForm(path: ["show"], summary: "Everything known about one pose: score terms, strain, pocket interaction, GFN2-xTB, validity",
+                            arguments: [ConsoleParameter(name: "n", type: .int, summary: "1-based rank from 'results'",
+                                                         completion: .pose())]) { inv in
                     try showResult(inv)
                 },
                 ConsoleForm(path: ["clusters"], summary: "Binding-mode clusters (2 Å RMSD leader clustering) with their best and mean scores") { inv in
                     try listClusters(inv)
+                },
+                ConsoleForm(path: ["compare"], summary: "Multi-pose comparison: pairwise heavy-atom RMSD matrix and per-residue interaction matrix",
+                            options: [
+                                ConsoleParameter(name: "poses", type: .string, summary: "Comma-separated 1-based pose ranks (e.g. 1,2,3,5); default top=N",
+                                                 completion: .pose(commaSeparated: true)),
+                                ConsoleParameter(name: "top", type: .int, summary: "Number of top poses when poses= is omitted (default 5)"),
+                                ConsoleParameter(name: "mode", type: .choice(["all", "rmsd", "interactions"]), summary: "Output sections: all (default), rmsd, or interactions")
+                            ]) { inv in
+                    try compareResults(inv)
                 },
                 ConsoleForm(path: ["batch"], summary: "Ranking of the last 'dock batch' run",
                             options: [ConsoleParameter(name: "top", type: .int, summary: "Number of ligands (default 20)")]) { inv in
@@ -597,7 +856,8 @@ extension DruseInterpreter {
                 }
             ],
             examples: ["results", "results top=25", "results sort=cluster", "results sort=rmsd top=5", "results cluster=0",
-                       "results show 1", "results clusters", "results batch top=50"]
+                       "results show 1", "results clusters", "results compare top=5", "results compare poses=1,2,4 mode=rmsd",
+                       "results batch top=50"]
         )
     }
 
@@ -633,7 +893,7 @@ extension DruseInterpreter {
         default:
             break
         }
-        let method = vm.docking.scoringMethod
+        let method = vm.docking.resultScoringMethod
         let name = vm.docking.originalDockingLigand?.name ?? vm.molecules.ligand?.name ?? "ligand"
         inv.emit(.output, "\(name) — \(results.count) poses, \(Set(results.map(\.clusterID)).count) clusters (\(ConsoleNames.scoring(method))):\n"
                  + posesTable(Array(ranked.prefix(top)), method: method, reference: reference))
@@ -645,15 +905,15 @@ extension DruseInterpreter {
         let f = { (value: Float) in String(format: "%.2f", value) }
         let rmsdText = { (r: DockingResult) in reference.flatMap { rmsd(r, $0) }.map { String(format: "%.2f", $0) } ?? "—" }
         let valid = { (r: DockingResult) in r.validity.map { $0.passed ? "ok" : "fail" } ?? "—" }
-        if method.isAffinityScore {
+        if method == .drusML1 {
             let cells = rows.map { i, r in
-                ["\(i + 1)", f(r.displayScore(method: method)), String(format: "%.0f%%", r.afConfidence * 100),
-                 "\(r.clusterID)", rmsdText(r), valid(r)]
+                ["\(i + 1)", f(r.energy), r.siteRankDelta.map(f) ?? "—", "\(r.clusterID)", rmsdText(r), valid(r)]
             }
-            return ConsoleTable.render(["Rank", "pKd", "Conf", "Cluster", "RMSD", "Valid"], cells, rightAligned: [0, 1, 2, 3, 4])
+            return ConsoleTable.render(["Rank", "kcal/mol", "Pose Δ", "Cluster", "RMSD", "Valid"],
+                                       cells, rightAligned: [0, 1, 2, 3, 4])
         }
         let cells = rows.map { i, r in
-            ["\(i + 1)", f(r.displayScore(method: method)), "\(r.clusterID)", rmsdText(r),
+            ["\(i + 1)", f(r.energy), "\(r.clusterID)", rmsdText(r),
              f(r.stericEnergy), f(r.hydrophobicEnergy), f(r.hbondEnergy), f(r.torsionPenalty), f(r.intraAndOtherEnergy),
              r.strainEnergy.map(f) ?? "—", valid(r)]
         }
@@ -663,6 +923,82 @@ extension DruseInterpreter {
         )
     }
 
+    /// Multi-pose comparison: pairwise heavy-atom RMSD matrix and per-residue interaction presence.
+    private static func compareResults(_ inv: ConsoleInvocation) throws {
+        let vm = inv.viewModel
+        let results = try requireResults(vm)
+        let indices: [Int]
+        if let spec = inv.string("poses") {
+            let parsed = try spec.split(separator: ",").map { token -> Int in
+                guard let rank = Int(token.trimmingCharacters(in: .whitespaces)),
+                      results.indices.contains(rank - 1) else {
+                    throw ConsoleError("invalid pose rank '\(token)' (1...\(results.count))")
+                }
+                return rank - 1
+            }
+            var seen = Set<Int>()
+            indices = parsed.filter { seen.insert($0).inserted }
+        } else {
+            let top = min(max(1, inv.int("top") ?? 5), results.count)
+            indices = Array(0..<top)
+        }
+        guard !indices.isEmpty else { throw ConsoleError("no poses selected") }
+
+        let mode = inv.string("mode") ?? "all"
+        var sections: [String] = []
+
+        if mode == "all" || mode == "rmsd" {
+            if indices.count < 2 {
+                sections.append("Pairwise RMSD (Å): need at least 2 poses (\(indices.count) available)")
+            } else {
+                let matrix = vm.computePairwiseRMSD(indices: indices)
+                if matrix.isEmpty {
+                    sections.append("Pairwise RMSD (Å): unavailable (poses lack matching transformed heavy-atom coordinates)")
+                } else {
+                    let headers = ["Pose"] + indices.map { "#\($0 + 1)" }
+                    let rows = indices.enumerated().map { rIdx, poseIdx -> [String] in
+                        ["#\(poseIdx + 1)"] + matrix[rIdx].map { String(format: "%.2f", $0) }
+                    }
+                    sections.append("Pairwise Heavy-Atom RMSD (Å):\n" + ConsoleTable.render(
+                        headers, rows, rightAligned: Set(1..<headers.count)
+                    ))
+                }
+            }
+        }
+
+        if mode == "all" || mode == "interactions" {
+            var resOrder: [String] = []
+            var resSet = Set<String>()
+            var perPose: [[String: Set<String>]] = []
+            for idx in indices {
+                var map: [String: Set<String>] = [:]
+                if let placement = vm.ligandPlacement(pose: idx) {
+                    for (inter, protAtom) in vm.interactions(of: placement, allTypes: true) {
+                        let ch = protAtom.chainID.isEmpty ? "_" : protAtom.chainID
+                        let key = "\(ch):\(protAtom.residueName)\(protAtom.residueSeq)"
+                        if resSet.insert(key).inserted { resOrder.append(key) }
+                        map[key, default: []].insert(inter.type.label)
+                    }
+                }
+                perPose.append(map)
+            }
+            if resOrder.isEmpty {
+                sections.append("Per-Residue Interactions: none detected")
+            } else {
+                let headers = ["Residue"] + indices.map { "#\($0 + 1)" }
+                let rows = resOrder.map { resKey -> [String] in
+                    [resKey] + perPose.map { map in
+                        guard let types = map[resKey], !types.isEmpty else { return "·" }
+                        return types.sorted().joined(separator: "/")
+                    }
+                }
+                sections.append("Per-Residue Interactions:\n" + ConsoleTable.render(headers, rows))
+            }
+        }
+
+        inv.emit(.output, sections.joined(separator: "\n\n"))
+    }
+
     /// Everything known about one pose: every score term, ML and refinement annotations, cluster and validity.
     private static func showResult(_ inv: ConsoleInvocation) throws {
         let vm = inv.viewModel
@@ -670,12 +1006,12 @@ extension DruseInterpreter {
         let n = inv.requiredInt("n")
         guard results.indices.contains(n - 1) else { throw ConsoleError("no pose #\(n) — \(results.count) available") }
         let r = results[n - 1]
-        let method = vm.docking.scoringMethod
+        let method = vm.docking.resultScoringMethod
         let f = { (value: Float) in String(format: "%.2f", value) }
         var rows: [[String]] = []
         rows.append(["Score", "\(ConsoleFormat.score(r, method))  (rank \(n)/\(results.count), cluster \(r.clusterID), member \(r.clusterRank + 1))"])
-        if method.isAffinityScore {
-            rows.append(["Confidence", String(format: "%.0f%%  (ranking energy %.3f = −pKd × confidence)", r.afConfidence * 100, r.energy)])
+        if method == .drusML1 {
+            rows.append(["Prediction", "Receptor–ligand interaction after pocket relaxation"])
         } else {
             rows.append(["Steric", f(r.stericEnergy) + " kcal/mol  (gauss + repulsion)"])
             rows.append(["Hydrophobic", f(r.hydrophobicEnergy) + " kcal/mol"])
@@ -685,8 +1021,17 @@ extension DruseInterpreter {
             if r.drusinaCorrection != 0 { rows.append(["Drusina corr.", f(r.drusinaCorrection) + " kcal/mol  (π, halogen, metal, salt-bridge terms)"]) }
         }
         if r.constraintPenalty != 0 { rows.append(["Constraints", f(r.constraintPenalty) + " kcal/mol penalty"]) }
+        if let delta = r.siteRankDelta {
+            rows.append(["\(method.shortLabel) pose ranking", String(format: "Δ %.4f from first pose (relative cost)", delta)])
+        }
         rows.append(["Strain", r.strainEnergy.map { f($0) + " kcal/mol (MMFF94 docked − relaxed)" } ?? "not computed ('strain')"])
-        rows.append(["OpenMM", r.refinementEnergy.map { f($0) + " kcal/mol interaction energy (annotation)" } ?? "not refined ('refine openmm')"])
+        rows.append(["Pocket interaction", r.refinementEnergy.map { f($0) + " kcal/mol (annotation)" } ?? "not refined ('refine openmm' or 'refine complex')"])
+        if let gbwsa = r.gbwsaEnergy {
+            rows.append(["GBVI/WSA dG", f(gbwsa) + " kcal/mol (OBC-II GBSA complex binding score)"])
+        }
+        if let modelID = r.receptorModelID {
+            rows.append(["Receptor model", modelID])
+        }
         if let energy = r.gfn2Energy {
             var text = String(format: "%.1f kcal/mol total", energy)
             if let dispersion = r.gfn2DispersionEnergy { text += ", D4 " + f(dispersion) }
@@ -730,7 +1075,7 @@ extension DruseInterpreter {
     private static func listClusters(_ inv: ConsoleInvocation) throws {
         let vm = inv.viewModel
         let results = try requireResults(vm)
-        let method = vm.docking.scoringMethod
+        let method = vm.docking.resultScoringMethod
         let reference = vm.inputPoseReference
         var order: [Int] = []
         var members: [Int: [(rank: Int, result: DockingResult)]] = [:]
@@ -740,11 +1085,11 @@ extension DruseInterpreter {
         }
         let rows = order.map { id -> [String] in
             let group = members[id] ?? []
-            let scores = group.map { $0.result.displayScore(method: method) }
+            let scores = group.map { $0.result.energy }
             let best = group[0]
             return [
                 "\(id)", "\(group.count)", "\(best.rank)",
-                String(format: "%.2f", best.result.displayScore(method: method)),
+                String(format: "%.2f", best.result.energy),
                 String(format: "%.2f", scores.reduce(0, +) / Float(max(scores.count, 1))),
                 reference.flatMap { rmsd(best.result, $0) }.map { String(format: "%.2f", $0) } ?? "—"
             ]
@@ -773,7 +1118,7 @@ extension DruseInterpreter {
             category: .docking,
             forms: [
                 ConsoleForm(path: ["show"], summary: "Display pose n with its interactions",
-                            arguments: [ConsoleParameter(name: "n", type: .int, summary: "1-based rank from 'results'")],
+                            arguments: [ConsoleParameter(name: "n", type: .int, summary: "1-based rank from 'results'", completion: .pose())],
                             isGUIOnly: true) { inv in
                     let vm = inv.viewModel
                     let index = inv.requiredInt("n") - 1
@@ -781,7 +1126,7 @@ extension DruseInterpreter {
                         throw ConsoleError("no pose #\(index + 1) — \(vm.docking.dockingResults.count) available")
                     }
                     vm.showDockingPose(at: index)
-                    inv.emit(.success, "Showing pose #\(index + 1): \(ConsoleFormat.score(vm.docking.dockingResults[index], vm.docking.scoringMethod)), \(vm.docking.currentInteractions.count) interactions")
+                    inv.emit(.success, "Showing pose #\(index + 1): \(ConsoleFormat.score(vm.docking.dockingResults[index], vm.docking.resultScoringMethod)), \(vm.docking.currentInteractions.count) interactions")
                 }
             ],
             examples: ["pose show 1"]
@@ -804,7 +1149,9 @@ extension DruseInterpreter {
             ConsoleParameter(name: "population", type: .int, summary: "GA population per ligand (default \(defaults.populationSize), min 20)"),
             ConsoleParameter(name: "generations", type: .int, summary: "GA generations per ligand (default \(defaults.numGenerations), min 10)"),
             ConsoleParameter(name: "strain", type: .bool, summary: "MMFF94 strain penalty on hits (default \(defaults.applyStrainPenalty ? "on" : "off"))"),
-            ConsoleParameter(name: "openmm-top", type: .int, summary: "OpenMM-refine the top N hits, 0 = off (default \(defaults.openMMRefineTopN))"),
+            ConsoleParameter(name: "openmm-top", type: .int, summary: "Relax the pocket for the top N hits, 0 = off (default \(defaults.openMMRefineTopN))"),
+            ConsoleParameter(name: "pocket-refine", type: .choice(PocketRefinement.allCases.map(\.rawValue)),
+                             summary: "Pocket relaxation backend (default Metal, with OpenMM fallback)"),
             ConsoleParameter(name: "gfn2-top", type: .int, summary: "GFN2-xTB single-point energy of the top N hits, 0 = off (default \(defaults.gfn2RefineTopN))"),
             ConsoleParameter(name: "admet", type: .bool, summary: "Predict ADMET properties of the top hits when the models are installed (default \(defaults.admetFilter ? "on" : "off"))"),
             ConsoleParameter(name: "top", type: .int, summary: "Hits to print (default 20)")
@@ -815,7 +1162,8 @@ extension DruseInterpreter {
             category: .docking,
             forms: [
                 ConsoleForm(path: [], summary: "Prepare (RDKit 3D), prescreen, GA-dock a shortlist, refine and rank a library",
-                            arguments: [ConsoleParameter(name: "library", type: .path, summary: "Library file (.smi or .sdf)")],
+                            arguments: [ConsoleParameter(name: "library", type: .path, summary: "Library file (.smi or .sdf)",
+                                                         completion: .path(extensions: ["smi", "smiles", "sdf", "mol"]))],
                             options: options) { inv in
                     try await screenLibrary(inv)
                 },
@@ -855,6 +1203,9 @@ extension DruseInterpreter {
         try count("population", min: 20) { config.populationSize = $0 }
         try count("generations", min: 10) { config.numGenerations = $0 }
         try count("openmm-top", min: 0) { config.openMMRefineTopN = $0 }
+        if let method = inv.string("pocket-refine"), let backend = PocketRefinement(rawValue: method) {
+            config.pocketRefinement = backend
+        }
         try count("gfn2-top", min: 0) { config.gfn2RefineTopN = $0 }
         if let spacing = inv.double("grid-spacing") {
             guard (0.2...1.0).contains(spacing) else { throw ConsoleError("grid-spacing must be between 0.2 and 1 Å") }

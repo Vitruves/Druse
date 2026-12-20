@@ -1,8 +1,17 @@
 cmake_minimum_required(VERSION 3.20)
-project(druse_core LANGUAGES CXX)
+# Keep the static core and Gemmi compatible with the macOS app target
+# even when the SDK installed on the build host is newer.
+if(NOT CMAKE_OSX_DEPLOYMENT_TARGET AND NOT DEFINED ENV{MACOSX_DEPLOYMENT_TARGET})
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "26.0" CACHE STRING "Minimum macOS version" FORCE)
+endif()
+project(druse_core LANGUAGES C CXX OBJCXX)
 
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_OBJCXX_STANDARD 20)
+set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 set(CMAKE_OSX_ARCHITECTURES "arm64")
 
 # Xcode links the app with Apple's libLTO. If CMake builds static archives
@@ -25,19 +34,9 @@ link_directories(${RDKIT_ROOT}/lib)
 # Eigen3 (header-only, Homebrew) — Eigen 5 is backwards-compatible
 include_directories(/opt/homebrew/include/eigen3)
 
-# nanoflann (header-only, Homebrew)
-include_directories(/opt/homebrew/include)
+# Parallelism uses native Apple GCD (dispatch_apply_f via druse_parallel.h) — zero TBB dependency
 
-# TBB
-find_package(TBB REQUIRED)
-
-# LBFGSpp — header-only, just download headers (skip its CMake which requires Eigen3 cmake target)
 include(FetchContent)
-FetchContent_Declare(LBFGSpp
-    GIT_REPOSITORY https://github.com/yixuan/LBFGSpp.git
-    GIT_TAG v0.3.0
-)
-FetchContent_Populate(LBFGSpp)
 
 # gemmi — fetched at configure time, built as static lib
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
@@ -122,6 +121,36 @@ else()
     message(STATUS "OpenMM not available — building without OpenMM refinement")
 endif()
 
+# cchem (vendored pure-C11 core + 3,824 molecular descriptors + Murcko scaffold splitter + 2D depictor)
+file(GLOB CCHEM_CANON_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cchem/src/canonicalizer/*.c")
+file(GLOB CCHEM_DESC_SOURCES  CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cchem/src/descriptors/*.c")
+file(GLOB CCHEM_DEPICT2D_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cchem/src/depictor/*.c")
+set(CCHEM_CORE_SOURCES
+    ${CCHEM_CANON_SOURCES}
+    ${CCHEM_DESC_SOURCES}
+    ${CCHEM_DEPICT2D_SOURCES}
+    third_party/cchem/src/splitter/splitter.c
+    third_party/cchem/src/utils/memory.c
+    third_party/cchem/src/utils/csv.c
+    third_party/cchem/src/utils/output.c
+    third_party/cchem/src/utils/threading.c
+    third_party/cchem/src/utils/progress.c
+)
+
+add_library(cchem_core STATIC ${CCHEM_CORE_SOURCES})
+set_target_properties(cchem_core PROPERTIES
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    INTERPROCEDURAL_OPTIMIZATION FALSE
+)
+target_include_directories(cchem_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cchem/include"
+)
+target_compile_definitions(cchem_core PRIVATE
+    CCHEM_BUILDING_EXTENSION=1
+    _DARWIN_C_SOURCE
+)
+target_compile_options(cchem_core PRIVATE -fno-lto -O3 -w)
+
 # Build static library
 add_library(druse_core STATIC
     druse_core.cpp
@@ -129,23 +158,45 @@ add_library(druse_core STATIC
     druse_core_variants.cpp
     druse_core_io.cpp
     druse_core_geometry.cpp
+    druse_mmff_metal.mm
+    druse_dg_metal.mm
     druse_core_analysis.cpp
     druse_core_protonation_tools.cpp
     druse_core_pka_featurize.cpp
     druse_2d.cpp
+    druse_cchem_2d.c
     druse_gemmi.cpp
     druse_openmm.cpp
     druse_xtb.cpp
+    druse_cchem_bridge.c
+    druse_neon_render.c
+    druse_neon_docking_analysis.c
+    druse_neon_docking_search.c
+    druse_neon_faspr.c
+    druse_neon_chemistry.c
+    druse_qsar.cpp
+    druse_qsar_metal.mm
 )
+set_source_files_properties(druse_cchem_bridge.c druse_cchem_2d.c PROPERTIES
+    COMPILE_DEFINITIONS "CCHEM_BUILDING_EXTENSION=1;_DARWIN_C_SOURCE"
+    COMPILE_OPTIONS "-fno-lto;-O3"
+)
+set_source_files_properties(
+    druse_neon_render.c
+    druse_neon_docking_analysis.c
+    druse_neon_docking_search.c
+    druse_neon_faspr.c
+    druse_neon_chemistry.c
+    PROPERTIES COMPILE_OPTIONS "-fno-lto;-O3"
+)
+set_source_files_properties(druse_qsar_metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 set_target_properties(druse_core PROPERTIES
     INTERPROCEDURAL_OPTIMIZATION FALSE
 )
 target_compile_options(druse_core PRIVATE -fno-lto)
+set_source_files_properties(druse_mmff_metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+set_source_files_properties(druse_dg_metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_compile_definitions(druse_core PRIVATE ACCELERATE_NEW_LAPACK)
-
-target_include_directories(druse_core PRIVATE
-    ${lbfgspp_SOURCE_DIR}/include
-)
 
 if(DRUSE_HAS_OPENMM)
     target_compile_definitions(druse_core PRIVATE DRUSE_HAS_OPENMM)
@@ -156,8 +207,10 @@ endif()
 
 target_link_libraries(druse_core
     "-framework Accelerate"
+    "-framework Foundation"
+    "-framework Metal"
+    cchem_core
     gemmi_cpp
-    TBB::tbb
     RDKitChemicalFeatures
     RDKitSmilesParse
     RDKitGraphMol
@@ -186,6 +239,8 @@ target_link_libraries(druse_core
     RDKitMolChemicalFeatures
     RDKitRingDecomposerLib
     RDKitFMCS
+    RDKitEnumerateStereoisomers
+    RDKitFilterCatalog
 )
 
 install(TARGETS druse_core ARCHIVE DESTINATION lib)

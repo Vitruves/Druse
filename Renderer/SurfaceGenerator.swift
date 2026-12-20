@@ -109,7 +109,6 @@ final class SurfaceGenerator: @unchecked Sendable {
     // Compute pipeline states
     private let distanceFieldPipeline: MTLComputePipelineState
     private let gaussianFieldPipeline: MTLComputePipelineState
-    private let marchingCubesSinglePassPipeline: MTLComputePipelineState
     private let marchingCubesCountPipeline: MTLComputePipelineState
     private let marchingCubesEmitPipeline: MTLComputePipelineState
     private let espValuePipeline: MTLComputePipelineState
@@ -143,11 +142,6 @@ final class SurfaceGenerator: @unchecked Sendable {
             throw SurfaceGeneratorError.kernelNotFound("computeGaussianField")
         }
         self.gaussianFieldPipeline = try device.makeComputePipelineState(function: gaussFn)
-
-        guard let mcSinglePassFn = lib.makeFunction(name: "marchingCubesSinglePass") else {
-            throw SurfaceGeneratorError.kernelNotFound("marchingCubesSinglePass")
-        }
-        self.marchingCubesSinglePassPipeline = try device.makeComputePipelineState(function: mcSinglePassFn)
 
         guard let mcCountFn = lib.makeFunction(name: "marchingCubesCount") else {
             throw SurfaceGeneratorError.kernelNotFound("marchingCubesCount")
@@ -208,26 +202,46 @@ final class SurfaceGenerator: @unchecked Sendable {
         positions: [SIMD3<Float>],
         settings: Settings
     ) async -> SurfaceResult? {
-        let gridSpacing = settings.gridSpacing
+        // Adaptive grid spacing for large proteins to keep GPU compute and memory bounded
+        var gridSpacing = settings.gridSpacing
+        if gpuAtoms.count > 12_000 {
+            gridSpacing = max(gridSpacing, 1.0)
+        } else if gpuAtoms.count > 5_000 {
+            gridSpacing = max(gridSpacing, 0.75)
+        }
         let fieldType = settings.fieldType
         let colorMode = settings.colorMode
 
-        // Compute bounding box with padding
+        // Compute bounding box with dynamic padding so large probes or metal ions never clip.
+        let maxVdwRadius = gpuAtoms.reduce(Float(1.7)) { max($0, $1.vdwRadius) }
+        let dynamicPadding = max(padding, maxVdwRadius + settings.probeRadius + 2.0 * gridSpacing)
         let (bbMin, bbMax) = boundingBox(positions)
-        let paddedMin = bbMin - SIMD3<Float>(repeating: padding)
-        let paddedMax = bbMax + SIMD3<Float>(repeating: padding)
+        let paddedMin = bbMin - SIMD3<Float>(repeating: dynamicPadding)
+        let paddedMax = bbMax + SIMD3<Float>(repeating: dynamicPadding)
 
         let gridSize = paddedMax - paddedMin
-        let nx = UInt32(ceil(gridSize.x / gridSpacing)) + 1
-        let ny = UInt32(ceil(gridSize.y / gridSpacing)) + 1
-        let nz = UInt32(ceil(gridSize.z / gridSpacing)) + 1
-        let totalPoints = nx * ny * nz
+        var nx = UInt32(ceil(gridSize.x / gridSpacing)) + 1
+        var ny = UInt32(ceil(gridSize.y / gridSpacing)) + 1
+        var nz = UInt32(ceil(gridSize.z / gridSpacing)) + 1
+        var totalPoints = UInt64(nx) * UInt64(ny) * UInt64(nz)
+
+        // Smoothly coarsen spacing if the grid would exceed the interactive 48M-point budget
+        let interactivePointBudget: UInt64 = 48_000_000
+        if totalPoints > interactivePointBudget {
+            let scale = Float(cbrt(Double(totalPoints) / Double(interactivePointBudget)))
+            gridSpacing *= scale
+            nx = UInt32(ceil(gridSize.x / gridSpacing)) + 1
+            ny = UInt32(ceil(gridSize.y / gridSpacing)) + 1
+            nz = UInt32(ceil(gridSize.z / gridSpacing)) + 1
+            totalPoints = UInt64(nx) * UInt64(ny) * UInt64(nz)
+        }
 
         // Safety check: grid must be reasonable
         guard totalPoints > 0, totalPoints < 256_000_000 else {
             await ActivityLog.shared.warn("[Surface] Grid too large: \(nx)x\(ny)x\(nz) = \(totalPoints) points (max 256M)", category: .render)
             return nil
         }
+        let totalPointsU32 = UInt32(totalPoints)
 
         let totalVoxels = Int((nx - 1) * (ny - 1) * (nz - 1))
         guard totalVoxels > 0 else {
@@ -241,7 +255,7 @@ final class SurfaceGenerator: @unchecked Sendable {
             origin: (paddedMin.x, paddedMin.y, paddedMin.z),
             spacing: gridSpacing,
             dims: SIMD3<UInt32>(nx, ny, nz),
-            totalPoints: totalPoints,
+            totalPoints: totalPointsU32,
             isovalue: effectiveIso,
             numAtoms: UInt32(gpuAtoms.count),
             maxVertices: maxVertices,
@@ -263,7 +277,7 @@ final class SurfaceGenerator: @unchecked Sendable {
 
         guard let scalarFieldBuffer = device.makeBuffer(
             length: Int(totalPoints) * MemoryLayout<Float>.stride,
-            options: .storageModeShared
+            options: .storageModePrivate
         ) else { return nil }
         scalarFieldBuffer.label = "ScalarField"
 
@@ -378,11 +392,7 @@ final class SurfaceGenerator: @unchecked Sendable {
         offsetBuffer.label = "TriOffsets"
         let offsetPtr = offsetBuffer.contents().bindMemory(to: UInt32.self, capacity: totalVoxels)
 
-        var runningSum: UInt32 = 0
-        for i in 0..<totalVoxels {
-            offsetPtr[i] = runningSum
-            runningSum += triCountPtr[i]
-        }
+        _ = druse_neon_exclusive_scan_u32(triCountPtr, offsetPtr, totalVoxels)
 
         // ====================================================================
         // Command Buffer 2: Marching cubes emit pass + surface coloring
@@ -593,25 +603,15 @@ final class SurfaceGenerator: @unchecked Sendable {
         values metricBuffer: MTLBuffer,
         mode: SurfaceColorMode
     ) -> SurfaceLegend {
-        let vertices = vertexBuffer.contents().bindMemory(to: GPUSurfaceVertex.self, capacity: vertexCount)
         let values = metricBuffer.contents().bindMemory(to: Float.self, capacity: vertexCount)
+        let vertexBase = vertexBuffer.contents()
+        let vertexStride = MemoryLayout<GPUSurfaceVertex>.stride
+        let colorOffset = MemoryLayout<GPUSurfaceVertex>.offset(of: \.color) ?? 32
 
         switch mode {
         case .esp:
             let maxAbs = robustSymmetricScale(values: values, count: vertexCount, fallback: 5.0)
-            for i in 0..<vertexCount {
-                let value = values[i]
-                let normalized = simd_clamp(value / maxAbs, -1.0, 1.0)
-                let color: SIMD4<Float>
-                if normalized < 0 {
-                    let t = -normalized
-                    color = SIMD4(Self.mix(SIMD3(0.98, 0.98, 0.98), SIMD3(0.90, 0.16, 0.16), t), 0.85)
-                } else {
-                    let t = normalized
-                    color = SIMD4(Self.mix(SIMD3(0.98, 0.98, 0.98), SIMD3(0.14, 0.26, 0.92), t), 0.85)
-                }
-                vertices[i].color = color
-            }
+            druse_neon_color_surface_esp(vertexBase, vertexStride, colorOffset, values, vertexCount, maxAbs)
             return SurfaceLegend(
                 title: "Electrostatic",
                 kind: .gradient(
@@ -629,18 +629,9 @@ final class SurfaceGenerator: @unchecked Sendable {
             let range = robustRange(values: values, count: vertexCount, fallbackMin: -1.0, fallbackMax: 1.0)
             let negativeScale = max(abs(min(range.min, 0)), 0.05)
             let positiveScale = max(range.max, 0.05)
-            for i in 0..<vertexCount {
-                let value = values[i]
-                let color: SIMD4<Float>
-                if value < 0 {
-                    let t = simd_clamp(-value / negativeScale, 0.0, 1.0)
-                    color = SIMD4(Self.mix(SIMD3(0.96, 0.97, 0.98), SIMD3(0.16, 0.45, 0.84), t), 0.85)
-                } else {
-                    let t = simd_clamp(value / positiveScale, 0.0, 1.0)
-                    color = SIMD4(Self.mix(SIMD3(0.96, 0.97, 0.98), SIMD3(0.86, 0.64, 0.18), t), 0.85)
-                }
-                vertices[i].color = color
-            }
+            druse_neon_color_surface_hydrophobicity(
+                vertexBase, vertexStride, colorOffset, values, vertexCount, negativeScale, positiveScale
+            )
             return SurfaceLegend(
                 title: "Hydrophobicity",
                 kind: .gradient(
@@ -693,10 +684,6 @@ final class SurfaceGenerator: @unchecked Sendable {
         let sorted = values.sorted()
         let pos = Int(Float(sorted.count - 1) * simd_clamp(q, 0, 1))
         return sorted[pos]
-    }
-
-    private static func mix(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ t: Float) -> SIMD3<Float> {
-        a + (b - a) * t
     }
 
     private enum SurfaceAtomFlags {

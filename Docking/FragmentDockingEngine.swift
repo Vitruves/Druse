@@ -27,7 +27,18 @@ struct ScaffoldMatchResult: Sendable {
 extension RDKitBridge {
 
     static func decomposeFragments(smiles: String, scaffoldSMARTS: String? = nil) -> FragmentDecomposition? {
-        guard let result = druse_decompose_fragments(smiles, scaffoldSMARTS) else { return nil }
+        readFragments(druse_decompose_fragments(smiles, scaffoldSMARTS))
+    }
+
+    static func decomposeFragments(molBlock: String, torsionEdges: [TorsionEdge],
+                                   scaffoldSMARTS: String? = nil) -> FragmentDecomposition? {
+        let axes = torsionEdges.flatMap { [$0.atom1, $0.atom2] }
+        return readFragments(druse_decompose_fragments_molblock(molBlock, scaffoldSMARTS,
+                                                                axes, Int32(torsionEdges.count)))
+    }
+
+    private static func readFragments(_ result: UnsafeMutablePointer<DruseFragmentResult>?) -> FragmentDecomposition? {
+        guard let result else { return nil }
         defer { druse_free_fragment_result(result) }
 
         guard result.pointee.success else { return nil }
@@ -135,16 +146,19 @@ final class FragmentDockingEngine {
     /// Run fragment-based docking.
     ///
     /// - Parameters:
-    ///   - ligandSmiles: SMILES of the ligand (needed for RDKit fragment decomposition)
+    ///   - ligandMolBlock: Conformer in the same heavy-atom order as gpuLigAtoms.
     ///   - gpuLigAtoms: Prepared GPU ligand atoms (centroid-subtracted input conformer)
     ///   - gridSnapshot: Precomputed Vina affinity grids
     ///   - config: Fragment docking configuration
-    /// - Returns: Rigid-body DockPose candidates (torsions at the input conformer) for final refinement
+    /// - Returns: DockPose candidates with the sampled torsions for final refinement.
     func runFragmentDocking(
-        ligandSmiles: String,
+        ligandMolBlock: String,
         gpuLigAtoms: [DockLigandAtom],
         gridSnapshot: DockingGridSnapshot,
-        config: FragmentDockingConfig
+        config: FragmentDockingConfig,
+        torsionEdges: [TorsionEdge],
+        intraPairs: [UInt32],
+        seed: UInt32
     ) async -> [DockPose] {
         guard let initPipe = initAnchorPipeline,
               let scorePipe = scoreFragmentPipeline,
@@ -158,12 +172,14 @@ final class FragmentDockingEngine {
         }
 
         let beamWidth = min(max(config.beamWidth, 1), Self.maxBeamWidth)
-        let anchorSamples = max(config.anchorSamplingCount, 1)
-        let torsionSamples = max(config.torsionSamples, 1)
+        let anchorSamples = min(max(config.anchorSamplingCount, 1), 8192)
+        let torsionSamples = min(max(config.torsionSamples, 1), 360)
 
         // Step 1: Decompose ligand into fragments
         let scaffoldSMARTS = config.scaffoldMode == .manual ? config.scaffoldSMARTS : nil
-        guard let decomp = RDKitBridge.decomposeFragments(smiles: ligandSmiles, scaffoldSMARTS: scaffoldSMARTS),
+        guard torsionEdges.count <= 32, gpuLigAtoms.count <= 128,
+              let decomp = RDKitBridge.decomposeFragments(molBlock: ligandMolBlock, torsionEdges: torsionEdges,
+                                                         scaffoldSMARTS: scaffoldSMARTS),
               decomp.numFragments > 0,
               (0..<decomp.numFragments).contains(decomp.anchorFragmentIdx)
         else {
@@ -176,12 +192,15 @@ final class FragmentDockingEngine {
             "anchor=\(decomp.anchorFragmentIdx), connections=\(decomp.connections.count)",
             category: .dock
         )
-        if decomp.fragmentMembership.count != gpuLigAtoms.count {
-            ActivityLog.shared.warn(
-                "[FragmentDocking] SMILES has \(decomp.fragmentMembership.count) heavy atoms but the prepared ligand has " +
-                "\(gpuLigAtoms.count); fragment membership may not map onto the docked atoms",
-                category: .dock
-            )
+        guard decomp.fragmentMembership.count == gpuLigAtoms.count,
+              decomp.fragmentMembership.allSatisfy({ (0..<decomp.numFragments).contains(Int($0)) }),
+              decomp.connections.allSatisfy({ connection in
+                  gpuLigAtoms.indices.contains(connection.atomA) && gpuLigAtoms.indices.contains(connection.atomB)
+                    && decomp.fragmentMembership[connection.atomA] == connection.parent
+                    && decomp.fragmentMembership[connection.atomB] == connection.child
+              }) else {
+            ActivityLog.shared.error("[FragmentDocking] Inconsistent heavy atom mapping", category: .dock)
+            return []
         }
 
         // Step 2: Build GPU fragment data.
@@ -198,8 +217,7 @@ final class FragmentDockingEngine {
         for (newIdx, oldIdx) in fragmentOrder.enumerated() { newIndex[oldIdx] = newIdx }
 
         var membersByFragment = [[Int]](repeating: [], count: decomp.numFragments)
-        for (heavyIdx, membership) in decomp.fragmentMembership.enumerated()
-        where heavyIdx < gpuLigAtoms.count && (0..<decomp.numFragments).contains(Int(membership)) {
+        for (heavyIdx, membership) in decomp.fragmentMembership.enumerated() {
             membersByFragment[Int(membership)].append(heavyIdx)
         }
         // Connections are oriented by the decomposition: atomA lies in the parent fragment,
@@ -211,8 +229,7 @@ final class FragmentDockingEngine {
         var gpuFragDefs: [FragmentDef] = []
         for oldIdx in fragmentOrder {
             let members = membersByFragment[oldIdx]
-            // Centroid in the same (centroid-subtracted) frame as the atom positions. The C++
-            // decomposition reports centroids of a fresh ETKDG embedding, an unrelated frame.
+            // Keep the unrounded coordinates and centroid frame used by the search.
             let centroid = members.isEmpty ? SIMD3<Float>.zero
                 : members.reduce(SIMD3<Float>.zero) { $0 + gpuLigAtoms[$1].position } / Float(members.count)
             let atomStart = UInt32(gpuFragAtoms.count)
@@ -227,24 +244,10 @@ final class FragmentDockingEngine {
                     _pad0: 0
                 ))
             }
-            // Bond atom positions in the docked (centroid-subtracted) frame. If an index does not
-            // map onto the prepared ligand, fall back to the fragment centroids as the axis.
-            var parentIdx: Int32 = -1
-            var bondParent = centroid
-            var bondChild = centroid
-            if let conn = connectionOf[oldIdx] {
-                parentIdx = Int32(newIndex[conn.parent])
-                if gpuLigAtoms.indices.contains(conn.atomA), gpuLigAtoms.indices.contains(conn.atomB) {
-                    bondParent = gpuLigAtoms[conn.atomA].position
-                    bondChild = gpuLigAtoms[conn.atomB].position
-                } else {
-                    let parentMembers = membersByFragment[conn.parent]
-                    if !parentMembers.isEmpty {
-                        bondParent = parentMembers.reduce(SIMD3<Float>.zero) { $0 + gpuLigAtoms[$1].position }
-                            / Float(parentMembers.count)
-                    }
-                }
-            }
+            let connection = connectionOf[oldIdx]
+            let parentIdx = connection.map { Int32(newIndex[$0.parent]) } ?? -1
+            let bondParent = connection.map { gpuLigAtoms[$0.atomA].position } ?? centroid
+            let bondChild = connection.map { gpuLigAtoms[$0.atomB].position } ?? centroid
             gpuFragDefs.append(FragmentDef(
                 atomStart: atomStart,
                 atomCount: UInt32(members.count),
@@ -266,21 +269,36 @@ final class FragmentDockingEngine {
                 length: gpuFragDefs.count * MemoryLayout<FragmentDef>.stride, options: .storageModeShared)
         else { return [] }
 
-        let gpBuf = gridSnapshot.gridParamsBuffer
+        // Use the same nonbonded exclusions as the full search, including pairs
+        // separated by two or three bonds across different rigid fragments.
+        let atomCount = gpuLigAtoms.count
+        var allowed = [UInt8](repeating: 0, count: atomCount * atomCount)
+        for pair in intraPairs {
+            let i = Int(pair & 0xFFFF)
+            let j = Int(pair >> 16)
+            guard i < atomCount, j < atomCount else { return [] }
+            allowed[i * atomCount + j] = 1
+            allowed[j * atomCount + i] = 1
+        }
 
-        // Step 3: Initialize anchor placements
-        let totalExpanded = beamWidth * torsionSamples
+        // All beam levels stay on the GPU. Each prune writes directly into
+        // the next history slice. Only read the finished chains back once.
         let placementStride = MemoryLayout<FragmentPlacement>.stride
-        guard let placementBuf = device.makeBuffer(length: max(anchorSamples, beamWidth) * placementStride,
-                                                   options: .storageModeShared),
-              let expandedBuf = device.makeBuffer(length: totalExpanded * placementStride,
-                                                  options: .storageModeShared),
-              // Per-level pruned beams, read by growFragment to locate each child's real parent placement.
-              let historyBuf = device.makeBuffer(length: (growOrder.count + 1) * beamWidth * placementStride,
-                                                 options: .storageModeShared)
-        else { return [] }
-
-        var searchParams = FragmentSearchParams(
+        let beamBytes = beamWidth * placementStride
+        let capacity = max(anchorSamples, beamWidth * torsionSamples)
+        let levels = growOrder.count + 1
+        guard prunePipe.threadExecutionWidth == 32, prunePipe.maxTotalThreadsPerThreadgroup >= 256,
+              let candidates = device.makeBuffer(length: capacity * placementStride, options: .storageModePrivate),
+              let history = device.makeBuffer(length: levels * beamBytes, options: .storageModeShared),
+              let allowedBuf = device.makeBuffer(bytes: allowed, length: allowed.count, options: .storageModeShared),
+              let command = commandQueue.makeCommandBuffer(),
+              let enc = command.makeComputeCommandEncoder() else {
+            ActivityLog.shared.error("[FragmentDocking] Cannot allocate the search buffers or encoder", category: .dock)
+            return []
+        }
+        let grid = gridSnapshot.gridParamsBuffer
+        let threads = MTLSize(width: 256, height: 1, depth: 1)
+        var params = FragmentSearchParams(
             numFragments: UInt32(gpuFragDefs.count),
             beamWidth: UInt32(beamWidth),
             currentFragment: 0,
@@ -288,102 +306,102 @@ final class FragmentDockingEngine {
             numAnchorSamples: UInt32(anchorSamples),
             torsionSamples: UInt32(torsionSamples),
             pruneThreshold: config.growthPruneThreshold,
-            numLigandAtoms: UInt32(gpuLigAtoms.count)
+            numLigandAtoms: UInt32(atomCount),
+            runSeed: seed
         )
-        guard let searchParamsBuf = device.makeBuffer(bytes: &searchParams,
-                length: MemoryLayout<FragmentSearchParams>.stride, options: .storageModeShared)
-        else { return [] }
+        func dispatch(_ pipeline: MTLComputePipelineState, count: Int, parameterIndex: Int) {
+            enc.setComputePipelineState(pipeline)
+            enc.setBytes(&params, length: MemoryLayout<FragmentSearchParams>.stride, index: parameterIndex)
+            enc.dispatchThreads(MTLSize(width: count, height: 1, depth: 1), threadsPerThreadgroup: threads)
+        }
+        func prune(level: Int, count: Int) {
+            params.numPlacements = UInt32(count)
+            enc.setBuffer(fragAtomBuf, offset: 0, index: 2)
+            enc.setBuffer(fragDefBuf, offset: 0, index: 3)
+            enc.setBuffer(history, offset: level * beamBytes, index: 4)
+            dispatch(prunePipe, count: threads.width, parameterIndex: 1)
+        }
+        enc.setBuffer(candidates, offset: 0, index: 0)
+        enc.setBuffer(grid, offset: 0, index: 1)
+        dispatch(initPipe, count: anchorSamples, parameterIndex: 2)
 
-        let tgSize = MTLSize(width: min(anchorSamples, 256), height: 1, depth: 1)
-        let tgCount = MTLSize(width: (anchorSamples + 255) / 256, height: 1, depth: 1)
-        let singleThread = MTLSize(width: 1, height: 1, depth: 1)
+        enc.setBuffer(fragAtomBuf, offset: 0, index: 1)
+        enc.setBuffer(fragDefBuf, offset: 0, index: 2)
+        enc.setBuffer(affinityBuf, offset: 0, index: 3)
+        enc.setBuffer(typeIdxBuf, offset: 0, index: 4)
+        enc.setBuffer(grid, offset: 0, index: 5)
+        dispatch(scorePipe, count: anchorSamples, parameterIndex: 6)
+        prune(level: 0, count: anchorSamples)
 
-        dispatchSync(pipeline: initPipe, buffers: [
-            (placementBuf, 0), (gpBuf, 1), (searchParamsBuf, 2)
-        ], threadGroups: tgCount, threadGroupSize: tgSize)
-
-        dispatchSync(pipeline: scorePipe, buffers: [
-            (placementBuf, 0), (fragAtomBuf, 1), (fragDefBuf, 2),
-            (affinityBuf, 3), (typeIdxBuf, 4), (gpBuf, 5), (searchParamsBuf, 6)
-        ], threadGroups: tgCount, threadGroupSize: tgSize)
-
-        dispatchSync(pipeline: prunePipe, buffers: [
-            (placementBuf, 0), (searchParamsBuf, 1)
-        ], threadGroups: singleThread, threadGroupSize: singleThread)
-
-        // The prune kernel compacts survivors into slots 0..<min(beamWidth, N); slots beyond
-        // N were never written, so the beam size must not exceed the number of placements.
         var beamCount = min(beamWidth, anchorSamples)
-
-        // Each pruned beam is kept on the host so final placements can be traced back to their
-        // anchor (child.parentPlacementIdx indexes the previous level's compacted beam).
-        func recordBeam(level: Int, count: Int) -> [FragmentPlacement] {
-            historyBuf.contents().advanced(by: level * beamWidth * placementStride)
-                .copyMemory(from: placementBuf.contents(), byteCount: count * placementStride)
-            let ptr = placementBuf.contents().bindMemory(to: FragmentPlacement.self, capacity: count)
-            return Array(UnsafeBufferPointer(start: ptr, count: count))
-        }
-        var beamHistory: [[FragmentPlacement]] = [recordBeam(level: 0, count: beamCount)]
-
-        ActivityLog.shared.info("[FragmentDocking] Anchor placements scored and pruned to beam width \(beamCount)", category: .dock)
-
-        // Step 4: Grow fragments in BFS order
-        for (growStep, childFragIdx) in growOrder.enumerated() {
+        enc.setBuffer(affinityBuf, offset: 0, index: 5)
+        enc.setBuffer(typeIdxBuf, offset: 0, index: 6)
+        enc.setBuffer(grid, offset: 0, index: 7)
+        enc.setBuffer(history, offset: 0, index: 9)
+        let growTgWidth = min(max(((torsionSamples + 31) / 32) * 32, 32), 256)
+        for level in growOrder {
+            params.currentFragment = UInt32(level)
+            params.numPlacements = UInt32(beamCount)
             let expandedCount = beamCount * torsionSamples
-
-            searchParams.currentFragment = UInt32(childFragIdx)
-            searchParams.numPlacements = UInt32(beamCount) // parent count
-            searchParamsBuf.contents().copyMemory(from: &searchParams, byteCount: MemoryLayout<FragmentSearchParams>.stride)
-
-            let growTgSize = MTLSize(width: min(expandedCount, 256), height: 1, depth: 1)
-            let growTgCount = MTLSize(width: (expandedCount + 255) / 256, height: 1, depth: 1)
-
-            dispatchSync(pipeline: growPipe, buffers: [
-                (expandedBuf, 0), (placementBuf, 1), (fragAtomBuf, 2), (fragDefBuf, 3),
-                (affinityBuf, 5), (typeIdxBuf, 6), (gpBuf, 7), (searchParamsBuf, 8),
-                (historyBuf, 9)
-            ], threadGroups: growTgCount, threadGroupSize: growTgSize)
-
-            // Prune expanded placements
-            searchParams.numPlacements = UInt32(expandedCount)
-            searchParamsBuf.contents().copyMemory(from: &searchParams, byteCount: MemoryLayout<FragmentSearchParams>.stride)
-
-            dispatchSync(pipeline: prunePipe, buffers: [
-                (expandedBuf, 0), (searchParamsBuf, 1)
-            ], threadGroups: singleThread, threadGroupSize: singleThread)
-
-            // Survivors are compacted into the front of the expanded buffer; only the beam is carried forward.
+            enc.setBuffer(history, offset: (level - 1) * beamBytes, index: 1)
+            enc.setBuffer(allowedBuf, offset: 0, index: 4)
+            enc.setComputePipelineState(growPipe)
+            enc.setBytes(&params, length: MemoryLayout<FragmentSearchParams>.stride, index: 8)
+            enc.dispatchThreadgroups(MTLSize(width: max(beamCount, 1), height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: growTgWidth, height: 1, depth: 1))
+            prune(level: level, count: expandedCount)
             beamCount = min(beamWidth, expandedCount)
-            placementBuf.contents().copyMemory(from: expandedBuf.contents(), byteCount: beamCount * placementStride)
-            beamHistory.append(recordBeam(level: growStep + 1, count: beamCount))
-
-            ActivityLog.shared.info("[FragmentDocking] Grew fragment \(childFragIdx) (step \(growStep + 1)/\(growOrder.count))", category: .dock)
-            await Task.yield()
+        }
+        enc.endEncoding()
+        command.commit()
+        await command.completed()
+        guard command.status == .completed else {
+            ActivityLog.shared.error("[FragmentDocking] GPU error: \(command.error?.localizedDescription ?? "unknown")",
+                                     category: .dock)
+            return []
         }
 
-        // Step 5: Convert each surviving chain into a rigid-body DockPose.
-        // The anchor placement scores atoms at R·(p − c_anchor) + T, which equals the DockPose
-        // transform R·p + t with t = T − R·c_anchor (p are centroid-subtracted ligand coordinates).
-        // Torsions stay at the input conformer: fragment connecting torsions are not expressed in
-        // the ligand's torsion-tree indexing, so they are left to the subsequent local search.
-        let anchorCentroid = gpuFragDefs[0].centroid
+        // The largest rigid anchor need not be the fixed fragment of the
+        // torsion tree. Recover the rigid transform from that tree's root.
+        var movingFragments = Set<Int>()
+        var torsionAtLevel = [Int?](repeating: nil, count: levels)
+        for level in growOrder {
+            guard let connection = connectionOf[fragmentOrder[level]],
+                  let t = torsionEdges.firstIndex(where: { edge in
+                      (edge.atom1 == connection.atomA && edge.atom2 == connection.atomB)
+                          || (edge.atom1 == connection.atomB && edge.atom2 == connection.atomA)
+                  }) else { return [] }
+            torsionAtLevel[level] = t
+            let movingAtom = Int(torsionEdges[t].atom2)
+            movingFragments.insert(newIndex[Int(decomp.fragmentMembership[movingAtom])])
+        }
+        guard let root = (0..<levels).first(where: { !movingFragments.contains($0) }) else { return [] }
+        let placements = history.contents().bindMemory(to: FragmentPlacement.self, capacity: levels * beamWidth)
         var poses: [DockPose] = []
-        for leaf in beamHistory[beamHistory.count - 1] where leaf.valid != 0 && leaf.energy.isFinite && leaf.energy < 1e9 {
-            var idx = Int(leaf.parentPlacementIdx)
-            var anchor = leaf
-            var traced = true
-            for level in stride(from: beamHistory.count - 2, through: 0, by: -1) {
-                guard beamHistory[level].indices.contains(idx) else { traced = false; break }
-                anchor = beamHistory[level][idx]
-                idx = Int(anchor.parentPlacementIdx)
-            }
-            guard traced else { continue }
-
+        for slot in 0..<beamCount {
             var pose = DockPose()
-            pose.rotation = anchor.rotation
-            pose.translation = anchor.translation - Self.quatRotate(anchor.rotation, anchorCentroid)
-            pose.energy = leaf.energy
-            poses.append(pose)
+            var index = slot
+            var valid = true
+            for level in (0..<levels).reversed() {
+                guard (0..<beamWidth).contains(index) else { valid = false; break }
+                let placement = placements[level * beamWidth + index]
+                guard placement.valid != 0, placement.energy.isFinite, placement.fragmentIdx == level else {
+                    valid = false
+                    break
+                }
+                if level == levels - 1 { pose.energy = placement.energy }
+                if level == root {
+                    pose.rotation = placement.rotation
+                    pose.translation = placement.translation - Self.quatRotate(placement.rotation, gpuFragDefs[root].centroid)
+                }
+                if let t = torsionAtLevel[level] {
+                    withUnsafeMutableBytes(of: &pose.torsions) {
+                        $0.bindMemory(to: Float.self)[t] = placement.connectingTorsion
+                    }
+                }
+                index = Int(placement.parentPlacementIdx)
+            }
+            if valid { poses.append(pose) }
         }
 
         poses.sort { $0.energy < $1.energy }
@@ -396,24 +414,5 @@ final class FragmentDockingEngine {
         let u = SIMD3<Float>(q.x, q.y, q.z)
         let s = q.w
         return 2 * simd_dot(u, v) * u + (s * s - simd_dot(u, u)) * v + 2 * s * simd_cross(u, v)
-    }
-
-    // MARK: - GPU Dispatch Helper
-
-    private func dispatchSync(
-        pipeline: MTLComputePipelineState,
-        buffers: [(MTLBuffer, Int)],
-        threadGroups: MTLSize,
-        threadGroupSize: MTLSize
-    ) {
-        guard threadGroups.width > 0, threadGroupSize.width > 0 else { return }
-        guard let cmdBuf = commandQueue.makeCommandBuffer(),
-              let enc = cmdBuf.makeComputeCommandEncoder() else { return }
-        enc.setComputePipelineState(pipeline)
-        for (buf, idx) in buffers { enc.setBuffer(buf, offset: 0, index: idx) }
-        enc.dispatchThreadgroups(threadGroups, threadsPerThreadgroup: threadGroupSize)
-        enc.endEncoding()
-        cmdBuf.commit()
-        cmdBuf.waitUntilCompleted()
     }
 }

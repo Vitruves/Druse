@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="32" viewBox="0 0 1200 32" fill="none">
+  <defs>
+    <linearGradient id="gl" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#22C55E" stop-opacity="0.0"/>
+      <stop offset="70%" stop-color="#22C55E" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#22C55E" stop-opacity="0.9"/>
+    </linearGradient>
+    <linearGradient id="gr" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#22C55E" stop-opacity="0.9"/>
+      <stop offset="30%" stop-color="#22C55E" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#22C55E" stop-opacity="0.0"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="15" width="568" height="2" rx="1" fill="url(#gl)"/>
+  <rect x="632" y="15" width="568" height="2" rx="1" fill="url(#gr)"/>
+  <rect x="576" y="2" width="48" height="28" rx="14" fill="#22C55E" fill-opacity="0.13" stroke="#22C55E" stroke-opacity="0.55" stroke-width="1.4"/>
+  <g transform="translate(591, 7) scale(0.75)" stroke="#22C55E" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>
+  </g>
+</svg>

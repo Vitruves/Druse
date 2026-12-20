@@ -3,12 +3,14 @@
 
 import simd
 import Foundation
+import QuartzCore
 
 final class Camera {
-    // Arcball state
-    var orientation: Quat = .identity
-    var target: SIMD3<Float> = .zero
-    var distance: Float = 15.0
+    // Arcball state. Setting any of it directly (a drag, a scroll, a script) ends a flight in
+    // progress, so manual control always wins over an eased move.
+    var orientation: Quat = .identity { didSet { endFlightUnlessStepping() } }
+    var target: SIMD3<Float> = .zero { didSet { endFlightUnlessStepping() } }
+    var distance: Float = 15.0 { didSet { endFlightUnlessStepping() } }
 
     // Projection
     var fovY: Float = Float.pi / 4.0   // 45 degrees
@@ -26,12 +28,24 @@ final class Camera {
     private var isDragging = false
     private var isPanning = false
 
-    // Smooth animation
-    private var targetOrientation: Quat = .identity
-    private var targetTarget: SIMD3<Float> = .zero
-    private var targetDistance: Float = 15.0
-    private(set) var isAnimating = false
-    private let smoothFactor: Float = 0.15
+    // Flights: eased moves of the whole placement, timed on the wall clock so they last the
+    // same on a 60 Hz and a 120 Hz display.
+    private struct Placement {
+        var orientation: Quat
+        var target: SIMD3<Float>
+        var distance: Float
+    }
+    private struct Flight {
+        let from: Placement
+        let to: Placement
+        /// Radius of the sphere being framed, adopted as `fitRadius` on arrival.
+        let fitRadius: Float?
+        let start: CFTimeInterval
+    }
+    private static let flightDuration: CFTimeInterval = 0.4
+    private var flight: Flight?
+    private var isStepping = false
+    var isAnimating: Bool { flight != nil }
 
     // MARK: - Computed Matrices
 
@@ -67,6 +81,7 @@ final class Camera {
     private var isZRoll = false
 
     func beginRotation(at screenPoint: SIMD2<Float>, zRoll: Bool = false) {
+        flight = nil  // grabbing the view stops it where it is
         isDragging = true
         isZRoll = zRoll
         dragStartOrientation = orientation
@@ -117,6 +132,7 @@ final class Camera {
     // MARK: - Pan
 
     func beginPan(at screenPoint: SIMD2<Float>) {
+        flight = nil
         isPanning = true
         dragStartTarget = target
         dragStartPoint = screenPoint
@@ -140,7 +156,9 @@ final class Camera {
     // MARK: - Zoom
 
     func zoom(by delta: Float) {
-        distance = max(0.5, distance * (1.0 - delta * 0.1))
+        // Exponential zoom stays strictly positive and symmetric even on large trackpad deltas.
+        let clamped = max(-8.0, min(8.0, delta))
+        distance = max(0.5, distance * expf(-clamped * 0.1))
     }
 
     func pinchZoom(magnification: Float) {
@@ -149,38 +167,77 @@ final class Camera {
 
     // MARK: - Focus
 
-    func fitToSphere(center: SIMD3<Float>, radius: Float) {
-        target = center
-        fitRadius = radius
-        let fov = fovY * 0.5
-        distance = max(radius / sinf(fov) * 1.2, 2.0)
-        orientation = .identity
+    /// Frames a sphere, facing it from the default orientation unless `keepingOrientation`.
+    /// Returns the distance it is framed from, which an animated fit only reaches on landing.
+    @discardableResult
+    func fitToSphere(center: SIMD3<Float>, radius: Float, keepingOrientation: Bool = false, animated: Bool = false) -> Float {
+        let end = Placement(orientation: keepingOrientation ? destination.orientation : .identity,
+                            target: center,
+                            distance: max(radius / sinf(fovY * 0.5) * 1.2, 2.0))
+        move(to: end, fitRadius: radius, animated: animated)
+        return end.distance
     }
 
-    func focusOnPoint(_ point: SIMD3<Float>, animated: Bool = true) {
-        if animated {
-            targetTarget = point
-            isAnimating = true
-        } else {
-            target = point
+    /// Re-centres on a point without turning or zooming.
+    func focusOnPoint(_ point: SIMD3<Float>, animated: Bool) {
+        var end = destination
+        end.target = point
+        move(to: end, fitRadius: nil, animated: animated)
+    }
+
+    /// Jumps to the end of a flight in progress, for callers that read or change the placement
+    /// (scripted rotations and zooms, snapshots) and need it to be final.
+    func settle() {
+        update(at: .infinity)
+    }
+
+    // MARK: - Flights
+
+    /// Where the camera is heading: the end of the flight in progress, else where it is. A new
+    /// move starts from here, so a focus requested mid-flight keeps that flight's turn and zoom.
+    private var destination: Placement {
+        flight?.to ?? Placement(orientation: orientation, target: target, distance: distance)
+    }
+
+    private func move(to end: Placement, fitRadius newFitRadius: Float?, animated: Bool) {
+        guard animated else {
+            apply(end)
+            flight = nil
+            if let newFitRadius { fitRadius = newFitRadius }
+            return
+        }
+        // Keep the far plane behind both scenes until the flight lands.
+        if let newFitRadius { fitRadius = max(fitRadius, newFitRadius) }
+        flight = Flight(from: Placement(orientation: orientation, target: target, distance: distance),
+                        to: end, fitRadius: newFitRadius, start: CACurrentMediaTime())
+    }
+
+    /// Advances a flight in progress to `now`.
+    func update(at now: CFTimeInterval) {
+        guard let flight else { return }
+        let t = Float(min(max((now - flight.start) / Self.flightDuration, 0), 1))
+        let eased = t * t * (3 - 2 * t)
+        apply(Placement(
+            orientation: Quat.slerp(flight.from.orientation, flight.to.orientation, eased),
+            target: simd_mix(flight.from.target, flight.to.target, SIMD3(repeating: eased)),
+            // Geometric, so the zoom advances evenly on screen.
+            distance: flight.from.distance * powf(flight.to.distance / flight.from.distance, eased)))
+        if t >= 1 {
+            self.flight = nil
+            if let landed = flight.fitRadius { fitRadius = landed }
         }
     }
 
-    func reset() {
-        orientation = .identity
-        target = .zero
-        distance = 15.0
+    private func apply(_ placement: Placement) {
+        isStepping = true
+        orientation = placement.orientation
+        target = placement.target
+        distance = placement.distance
+        isStepping = false
     }
 
-    // MARK: - Animation Update
-
-    func update() {
-        guard isAnimating else { return }
-        target = target + (targetTarget - target) * smoothFactor
-        if simd_length(targetTarget - target) < 0.001 {
-            target = targetTarget
-            isAnimating = false
-        }
+    private func endFlightUnlessStepping() {
+        if !isStepping { flight = nil }
     }
 
     // MARK: - Ray Casting (for picking)

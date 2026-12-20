@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "druse_core_internal.h"
+#include <arm_neon.h>
+#include <Eigen/Dense>
 #include <GraphMol/MolStandardize/Charge.h>
-#include <tbb/global_control.h>
+#include "druse_parallel.h"
 #ifdef DRUSE_HAS_OPENMM
 #include <openmm/Platform.h>
 #endif
@@ -93,12 +95,14 @@ const MolChemicalFeatureFactory *vina_feature_factory() {
 
 // AutoDock Vina XS heteroatom typing, self-contained (no fdef dependency).
 // O: always an acceptor, donor when it carries an H.
-// N: donor when it carries an H; acceptor per AD4 "NA" (as Meeko assigns it):
-// no H, not cationic, not 4-connected, not an aromatic N with 3 connections,
-// and not a trivalent N conjugated to an aromatic ring or bonded to an
-// amide/sulfonamide-like C or S carrying a double bond to N/O/S.
+// N: donor when it carries an H; acceptor per AD4 "NA" (as Meeko/Vina assign it):
+// not cationic, not 4-connected, not an aromatic N with 3 connections (pyrrole/indole),
+// and not a trivalent N conjugated to an aromatic ring (aniline) or bonded to an
+// amide/amidine/sulfonamide-like C or S carrying a double bond to N/O/S.
+// Neutral imines (=NH, degree 2) and non-conjugated sp3 aliphatic amines (-NH2, -NH-)
+// retain a lone pair and become N_DA (donor + acceptor).
 static bool is_ad4_nitrogen_acceptor(const ROMol &mol, const Atom &atom) {
-    if (atom.getTotalNumHs(true) > 0 || atom.getFormalCharge() > 0) return false;
+    if (atom.getFormalCharge() > 0) return false;
     const unsigned int degree = atom.getTotalDegree();
     if (degree >= 4) return false;
     if (degree < 3) return true;
@@ -204,14 +208,55 @@ bool conformer_is_collapsed(const ROMol &mol, const Conformer &conf) {
     const unsigned n = mol.getNumAtoms();
     const double *topo = MolOps::getDistanceMat(mol);
     const double minSq = kCollapsedHeavyAtomDistance * kCollapsedHeavyAtomDistance;
+
+    // Extract heavy-atom coordinates into compact SoA buffer (stack for n <= 256)
+    double stackBuf[256 * 3];
+    unsigned stackIdx[256];
+    std::vector<double> heapBuf;
+    std::vector<unsigned> heapIdx;
+    double *hx = stackBuf, *hy = stackBuf + 256, *hz = stackBuf + 512;
+    unsigned *hIdx = stackIdx;
+    if (n > 256) {
+        heapBuf.resize(size_t(n) * 3);
+        heapIdx.resize(n);
+        hx = heapBuf.data(); hy = hx + n; hz = hx + 2 * n;
+        hIdx = heapIdx.data();
+    }
+
+    size_t nh = 0;
     for (unsigned a = 0; a < n; a++) {
         const auto &pa = conf.getAtomPos(a);
         if (!std::isfinite(pa.x) || !std::isfinite(pa.y) || !std::isfinite(pa.z)) return true;
         if (mol.getAtomWithIdx(a)->getAtomicNum() <= 1) continue;
-        for (unsigned b = a + 1; b < n; b++) {
-            if (mol.getAtomWithIdx(b)->getAtomicNum() <= 1) continue;
-            if (topo[a * n + b] < 3.0) continue;  // bonded or 1-3 pair
-            if ((pa - conf.getAtomPos(b)).lengthSq() < minSq) return true;
+        hx[nh] = pa.x; hy[nh] = pa.y; hz[nh] = pa.z;
+        hIdx[nh] = a;
+        nh++;
+    }
+
+    const float64x2_t vMinSq = vdupq_n_f64(minSq);
+    for (size_t i = 0; i < nh; ++i) {
+        const unsigned a = hIdx[i];
+        const double *topoRow = topo + size_t(a) * n;
+        const float64x2_t vax = vdupq_n_f64(hx[i]);
+        const float64x2_t vay = vdupq_n_f64(hy[i]);
+        const float64x2_t vaz = vdupq_n_f64(hz[i]);
+
+        size_t j = i + 1;
+        for (; j + 2 <= nh; j += 2) {
+            float64x2_t dx = vsubq_f64(vax, vld1q_f64(hx + j));
+            float64x2_t dy = vsubq_f64(vay, vld1q_f64(hy + j));
+            float64x2_t dz = vsubq_f64(vaz, vld1q_f64(hz + j));
+            float64x2_t d2 = vfmaq_f64(vfmaq_f64(vmulq_f64(dx, dx), dy, dy), dz, dz);
+            uint64x2_t hit = vcltq_f64(d2, vMinSq);
+            if ((vgetq_lane_u64(hit, 0) && topoRow[hIdx[j]] >= 3.0) ||
+                (vgetq_lane_u64(hit, 1) && topoRow[hIdx[j + 1]] >= 3.0)) {
+                return true;
+            }
+        }
+        for (; j < nh; ++j) {
+            if (topoRow[hIdx[j]] < 3.0) continue;
+            double dx = hx[i] - hx[j], dy = hy[i] - hy[j], dz = hz[i] - hz[j];
+            if (dx*dx + dy*dy + dz*dz < minSq) return true;
         }
     }
     return false;
@@ -244,6 +289,159 @@ static void copy_positions(const Conformer &from, Conformer &to) {
     for (unsigned a = 0; a < from.getNumAtoms(); a++) to.setAtomPos(a, from.getAtomPos(a));
 }
 
+void minimize_confs_mmff_or_uff(
+    RWMol &mol,
+    std::vector<std::pair<int, double>> &results,
+    int numThreads,
+    int maxIters,
+    double nonBondedThreshold
+) {
+    results.clear();
+    auto allFailed = [](const std::vector<std::pair<int, double>> &res) {
+        if (res.empty()) return true;
+        for (const auto &p : res) {
+            if (p.first >= 0 && std::isfinite(p.second)) return false;
+        }
+        return true;
+    };
+
+    // Level 1 GPU acceleration: dispatch multi-conformer MMFF94 minimization directly to Metal.
+    if (mol.getNumConformers() >= 2 && mol.getNumConformers() <= 512 &&
+        mol.getNumAtoms() >= 2 && mol.getNumAtoms() <= 128) {
+        std::vector<std::pair<int, double>> gpuRes;
+        int gpuDone = minimize_mmff_metal(mol, gpuRes, std::min(maxIters, 400));
+        if (gpuDone >= 0 && !allFailed(gpuRes)) {
+            results.swap(gpuRes);
+            return;
+        }
+    }
+
+    if (MMFF::MMFFMolProperties(mol, "MMFF94").isValid()) {
+        try {
+            MMFF::MMFFOptimizeMoleculeConfs(mol, results, numThreads, maxIters, "MMFF94", nonBondedThreshold);
+        } catch (...) {
+            results.clear();
+        }
+    }
+    if (allFailed(results) && MMFF::MMFFMolProperties(mol, "MMFF94s").isValid()) {
+        results.clear();
+        try {
+            MMFF::MMFFOptimizeMoleculeConfs(mol, results, numThreads, maxIters, "MMFF94s", nonBondedThreshold);
+        } catch (...) {
+            results.clear();
+        }
+    }
+
+    if (allFailed(results)) {
+        results.clear();
+        try {
+            if (UFF::getAtomTypes(mol).second) {
+                UFF::UFFOptimizeMoleculeConfs(mol, results, numThreads, maxIters);
+            }
+        } catch (...) {
+            results.clear();
+        }
+    }
+}
+
+double heavy_atom_aligned_rmsd(const ROMol &mol, const Conformer &confA, const Conformer &confB) {
+    const unsigned nTot = mol.getNumAtoms();
+    double stackBuf[256 * 6];
+    std::vector<double> heapBuf;
+    size_t cap = (nTot <= 256) ? 256 : size_t(nTot);
+    double *px = stackBuf;
+    if (nTot > 256) { heapBuf.resize(cap * 6); px = heapBuf.data(); }
+    double *py = px + cap, *pz = px + 2 * cap;
+    double *qx = px + 3 * cap, *qy = px + 4 * cap, *qz = px + 5 * cap;
+
+    size_t n = 0;
+    double mpx = 0, mpy = 0, mpz = 0, mqx = 0, mqy = 0, mqz = 0;
+    for (unsigned a = 0; a < nTot; a++) {
+        if (mol.getAtomWithIdx(a)->getAtomicNum() <= 1) continue;
+        const auto &pa = confA.getAtomPos(a);
+        const auto &pb = confB.getAtomPos(a);
+        px[n] = pa.x; py[n] = pa.y; pz[n] = pa.z;
+        qx[n] = pb.x; qy[n] = pb.y; qz[n] = pb.z;
+        mpx += pa.x; mpy += pa.y; mpz += pa.z;
+        mqx += pb.x; mqy += pb.y; mqz += pb.z;
+        n++;
+    }
+    if (n <= 1) return 0.0;
+
+    const double invN = 1.0 / static_cast<double>(n);
+    mpx *= invN; mpy *= invN; mpz *= invN;
+    mqx *= invN; mqy *= invN; mqz *= invN;
+
+    if (n == 2) {
+        double p0 = std::sqrt((px[0]-mpx)*(px[0]-mpx) + (py[0]-mpy)*(py[0]-mpy) + (pz[0]-mpz)*(pz[0]-mpz));
+        double q0 = std::sqrt((qx[0]-mqx)*(qx[0]-mqx) + (qy[0]-mqy)*(qy[0]-mqy) + (qz[0]-mqz)*(qz[0]-mqz));
+        return std::abs(p0 - q0);
+    }
+
+    // Center & accumulate 3x3 covariance H = P * Q^T in 2-wide ARM64 NEON f64
+    float64x2_t vmpx = vdupq_n_f64(mpx), vmpy = vdupq_n_f64(mpy), vmpz = vdupq_n_f64(mpz);
+    float64x2_t vmqx = vdupq_n_f64(mqx), vmqy = vdupq_n_f64(mqy), vmqz = vdupq_n_f64(mqz);
+    float64x2_t h00 = vdupq_n_f64(0), h01 = vdupq_n_f64(0), h02 = vdupq_n_f64(0);
+    float64x2_t h10 = vdupq_n_f64(0), h11 = vdupq_n_f64(0), h12 = vdupq_n_f64(0);
+    float64x2_t h20 = vdupq_n_f64(0), h21 = vdupq_n_f64(0), h22 = vdupq_n_f64(0);
+    size_t i = 0;
+    for (; i + 2 <= n; i += 2) {
+        float64x2_t vpx = vsubq_f64(vld1q_f64(px + i), vmpx);
+        float64x2_t vpy = vsubq_f64(vld1q_f64(py + i), vmpy);
+        float64x2_t vpz = vsubq_f64(vld1q_f64(pz + i), vmpz);
+        float64x2_t vqx = vsubq_f64(vld1q_f64(qx + i), vmqx);
+        float64x2_t vqy = vsubq_f64(vld1q_f64(qy + i), vmqy);
+        float64x2_t vqz = vsubq_f64(vld1q_f64(qz + i), vmqz);
+        vst1q_f64(px + i, vpx); vst1q_f64(py + i, vpy); vst1q_f64(pz + i, vpz);
+        vst1q_f64(qx + i, vqx); vst1q_f64(qy + i, vqy); vst1q_f64(qz + i, vqz);
+        h00 = vfmaq_f64(h00, vpx, vqx); h01 = vfmaq_f64(h01, vpx, vqy); h02 = vfmaq_f64(h02, vpx, vqz);
+        h10 = vfmaq_f64(h10, vpy, vqx); h11 = vfmaq_f64(h11, vpy, vqy); h12 = vfmaq_f64(h12, vpy, vqz);
+        h20 = vfmaq_f64(h20, vpz, vqx); h21 = vfmaq_f64(h21, vpz, vqy); h22 = vfmaq_f64(h22, vpz, vqz);
+    }
+    Eigen::Matrix3d H;
+    H(0,0) = vaddvq_f64(h00); H(0,1) = vaddvq_f64(h01); H(0,2) = vaddvq_f64(h02);
+    H(1,0) = vaddvq_f64(h10); H(1,1) = vaddvq_f64(h11); H(1,2) = vaddvq_f64(h12);
+    H(2,0) = vaddvq_f64(h20); H(2,1) = vaddvq_f64(h21); H(2,2) = vaddvq_f64(h22);
+    for (; i < n; ++i) {
+        px[i] -= mpx; py[i] -= mpy; pz[i] -= mpz;
+        qx[i] -= mqx; qy[i] -= mqy; qz[i] -= mqz;
+        H(0,0) += px[i]*qx[i]; H(0,1) += px[i]*qy[i]; H(0,2) += px[i]*qz[i];
+        H(1,0) += py[i]*qx[i]; H(1,1) += py[i]*qy[i]; H(1,2) += py[i]*qz[i];
+        H(2,0) += pz[i]*qx[i]; H(2,1) += pz[i]*qy[i]; H(2,2) += pz[i]*qz[i];
+    }
+
+    Eigen::JacobiSVD<Eigen::Matrix3d> svd(H, Eigen::ComputeFullU | Eigen::ComputeFullV);
+    Eigen::Matrix3d V = svd.matrixV();
+    Eigen::Matrix3d U = svd.matrixU();
+    Eigen::Matrix3d R = V * U.transpose();
+    if (R.determinant() < 0.0) {
+        V.col(2) *= -1.0;
+        R = V * U.transpose();
+    }
+
+    // Compute ||R*P - Q||^2 directly in 2-wide ARM64 NEON f64 (zero heap allocation)
+    float64x2_t r00 = vdupq_n_f64(R(0,0)), r01 = vdupq_n_f64(R(0,1)), r02 = vdupq_n_f64(R(0,2));
+    float64x2_t r10 = vdupq_n_f64(R(1,0)), r11 = vdupq_n_f64(R(1,1)), r12 = vdupq_n_f64(R(1,2));
+    float64x2_t r20 = vdupq_n_f64(R(2,0)), r21 = vdupq_n_f64(R(2,1)), r22 = vdupq_n_f64(R(2,2));
+    float64x2_t vSq = vdupq_n_f64(0.0);
+    i = 0;
+    for (; i + 2 <= n; i += 2) {
+        float64x2_t vpx = vld1q_f64(px + i), vpy = vld1q_f64(py + i), vpz = vld1q_f64(pz + i);
+        float64x2_t dx = vsubq_f64(vfmaq_f64(vfmaq_f64(vmulq_f64(r00, vpx), r01, vpy), r02, vpz), vld1q_f64(qx + i));
+        float64x2_t dy = vsubq_f64(vfmaq_f64(vfmaq_f64(vmulq_f64(r10, vpx), r11, vpy), r12, vpz), vld1q_f64(qy + i));
+        float64x2_t dz = vsubq_f64(vfmaq_f64(vfmaq_f64(vmulq_f64(r20, vpx), r21, vpy), r22, vpz), vld1q_f64(qz + i));
+        vSq = vfmaq_f64(vfmaq_f64(vfmaq_f64(vSq, dx, dx), dy, dy), dz, dz);
+    }
+    double sqSum = vaddvq_f64(vSq);
+    for (; i < n; ++i) {
+        double dx = R(0,0)*px[i] + R(0,1)*py[i] + R(0,2)*pz[i] - qx[i];
+        double dy = R(1,0)*px[i] + R(1,1)*py[i] + R(1,2)*pz[i] - qy[i];
+        double dz = R(2,0)*px[i] + R(2,1)*py[i] + R(2,2)*pz[i] - qz[i];
+        sqSum += dx*dx + dy*dy + dz*dz;
+    }
+    return std::sqrt(std::max(0.0, sqSum * invN));
+}
+
 bool reembed_valid_conformer(RWMol &mol, int confId, double *energy) {
     constexpr int kAttempts = 3;
     constexpr int kTrialConformers = 4;
@@ -256,7 +454,7 @@ bool reembed_valid_conformer(RWMol &mol, int confId, double *energy) {
         auto cids = DGeomHelpers::EmbedMultipleConfs(trial, kTrialConformers, params);
         if (cids.empty()) continue;
         std::vector<std::pair<int, double>> results;
-        try { MMFF::MMFFOptimizeMoleculeConfs(trial, results, 1, 1000); } catch (...) { results.clear(); }
+        minimize_confs_mmff_or_uff(trial, results, 1, 1000);
         int best = lowest_energy_valid_conformer(trial, results);
         if (best < 0) continue;
         copy_positions(conformer_at(trial, best), mol.getConformer(confId));
@@ -269,8 +467,18 @@ bool reembed_valid_conformer(RWMol &mol, int confId, double *energy) {
 }
 
 bool mmff_minimize_single(RWMol &mol, int confId, double *energy) {
-    auto res = MMFF::MMFFOptimizeMolecule(mol, 1000, "MMFF94", 10.0, confId);
-    double e = res.first >= 0 ? res.second : std::numeric_limits<double>::quiet_NaN();
+    std::pair<int, double> res = {-1, std::numeric_limits<double>::quiet_NaN()};
+    if (MMFF::MMFFMolProperties(mol, "MMFF94").isValid()) {
+        try { res = MMFF::MMFFOptimizeMolecule(mol, 1000, "MMFF94", 10.0, confId); } catch (...) {}
+    }
+    if (res.first < 0 && MMFF::MMFFMolProperties(mol, "MMFF94s").isValid()) {
+        try { res = MMFF::MMFFOptimizeMolecule(mol, 1000, "MMFF94s", 10.0, confId); } catch (...) {}
+    }
+    if (res.first < 0 && UFF::getAtomTypes(mol).second) {
+        try { res = UFF::UFFOptimizeMolecule(mol, 1000, 10.0, confId); } catch (...) {}
+    }
+    double e = (res.first >= 0 && std::isfinite(res.second))
+        ? res.second : std::numeric_limits<double>::quiet_NaN();
     if (conformer_is_collapsed(mol, mol.getConformer(confId))) {
         return reembed_valid_conformer(mol, confId, energy);
     }
@@ -281,7 +489,7 @@ bool mmff_minimize_single(RWMol &mol, int confId, double *energy) {
 bool mmff_minimize_confs_pick_best(RWMol &mol) {
     if (mol.getNumConformers() == 0) return false;
     std::vector<std::pair<int, double>> results;
-    MMFF::MMFFOptimizeMoleculeConfs(mol, results);
+    minimize_confs_mmff_or_uff(mol, results, 1, 1000);
     Conformer &first = **mol.beginConformers();
     int best = lowest_energy_valid_conformer(mol, results);
     if (best < 0) return reembed_valid_conformer(mol, (int)first.getId());
@@ -290,6 +498,8 @@ bool mmff_minimize_confs_pick_best(RWMol &mol) {
 }
 
 int embed_molecule(RWMol &mol) {
+    auto metalIds = embed_multiple_metal(mol, 1, 42);
+    if (!metalIds.empty()) return metalIds[0];
     DGeomHelpers::EmbedParameters params = DGeomHelpers::ETKDGv3;
     params.randomSeed = 42;
     return DGeomHelpers::EmbedMolecule(mol, params);
@@ -334,9 +544,15 @@ void populate_pdb_metadata(const RWMol &mol, const Atom &atom, DruseAtom &da) {
 }
 
 std::vector<int> embed_multiple(RWMol &mol, int numConfs) {
+    auto cids = embed_multiple_metal(mol, numConfs, 42);
+    if ((int)cids.size() >= numConfs) return cids;
     DGeomHelpers::EmbedParameters params = DGeomHelpers::ETKDGv3;
     params.randomSeed = 42;
-    return DGeomHelpers::EmbedMultipleConfs(mol, numConfs, params);
+    params.clearConfs = cids.empty();
+    int remaining = numConfs - (int)cids.size();
+    auto extra = DGeomHelpers::EmbedMultipleConfs(mol, remaining, params);
+    cids.insert(cids.end(), extra.begin(), extra.end());
+    return cids;
 }
 
 DruseMoleculeResult* mol_to_result(RWMol &mol, const char *name) {
@@ -379,8 +595,10 @@ DruseMoleculeResult* mol_to_result(RWMol &mol, const char *name) {
         da.formalCharge = atom->getFormalCharge();
 
         double gc = 0.0;
-        try { atom->getProp("_GasteigerCharge", gc); } catch (...) {}
-        da.charge = (float)gc;
+        double implicitHydrogenCharge = 0.0;
+        atom->getPropIfPresent("_GasteigerCharge", gc);
+        atom->getPropIfPresent("_GasteigerHCharge", implicitHydrogenCharge);
+        da.charge = static_cast<float>(gc + implicitHydrogenCharge);
 
         std::string sym = atom->getSymbol();
         strncpy(da.symbol, sym.c_str(), sizeof(da.symbol) - 1);
@@ -406,12 +624,20 @@ DruseMoleculeResult* mol_to_result(RWMol &mol, const char *name) {
         }
     }
 
-    res->molecularWeight = (float)Descriptors::calcAMW(mol);
-    try { res->logP = (float)Descriptors::calcClogP(mol); } catch (...) {}
-    res->tpsa = (float)Descriptors::calcTPSA(mol);
-    res->hbd = Descriptors::calcNumHBD(mol);
-    res->hba = Descriptors::calcNumHBA(mol);
-    res->rotatableBonds = Descriptors::calcNumRotatableBonds(mol);
+    if (mol.getNumHeavyAtoms() <= 200) {
+        DruseDescriptors desc = compute_descriptors_for_mol(mol);
+        res->descriptors = desc;
+        res->hasDescriptors = (desc.heavyAtomCount > 0 && desc.molecularWeight > 0.0f);
+        res->molecularWeight = desc.molecularWeight;
+        res->logP = desc.logP;
+        res->tpsa = desc.tpsa;
+        res->hbd = desc.hbd;
+        res->hba = desc.hba;
+        res->rotatableBonds = desc.rotatableBonds;
+    } else {
+        res->molecularWeight = (float)Descriptors::calcAMW(mol);
+        res->hasDescriptors = false;
+    }
     res->numConformers = mol.getNumConformers();
 
     return res;
@@ -432,10 +658,6 @@ static bool minimize_and_pick_valid(RWMol &mol, int numConformers) {
     } catch (...) {
         return !conformer_is_collapsed(mol, **mol.beginConformers());
     }
-}
-
-DruseMoleculeResult* druse_smiles_to_3d(const char *smiles, const char *name) {
-    return druse_smiles_to_3d_conformers(smiles, name, 1, true);
 }
 
 DruseMoleculeResult* druse_smiles_to_3d_conformers(
@@ -475,65 +697,6 @@ DruseMoleculeResult* druse_smiles_to_3d_conformers(
 // ============================================================================
 // Preparation
 // ============================================================================
-
-DruseMoleculeResult* druse_add_hydrogens(const char *smiles, const char *name) {
-    if (!smiles || !smiles[0]) return make_error("Empty SMILES");
-    try {
-        std::unique_ptr<RWMol> mol(SmilesToMol(smiles));
-        if (!mol) return make_error("Failed to parse SMILES");
-        MolOps::addHs(*mol);
-        embed_molecule(*mol);
-        return mol_to_result(*mol, name);
-    } catch (const std::exception &e) {
-        return make_error(e.what());
-    } catch (...) {
-        return make_error("Unknown error adding hydrogens");
-    }
-}
-
-DruseMoleculeResult* druse_compute_gasteiger_charges(const char *smiles, const char *name) {
-    if (!smiles || !smiles[0]) return make_error("Empty SMILES");
-    try {
-        std::unique_ptr<RWMol> mol(SmilesToMol(smiles));
-        if (!mol) return make_error("Failed to parse SMILES");
-        MolOps::addHs(*mol);
-        embed_molecule(*mol);
-        computeGasteigerCharges(*mol);
-        return mol_to_result(*mol, name);
-    } catch (const std::exception &e) {
-        return make_error(e.what());
-    } catch (...) {
-        return make_error("Unknown error computing Gasteiger charges");
-    }
-}
-
-/// Apply dominant protonation state (WASH) at given pH using the shared pKa table.
-/// Modifies the molecule in-place: protonates strong bases, deprotonates strong acids.
-/// Used internally by ensemble pipeline Phase A; NOT called by prepareLigand (which
-/// preserves the as-drawn state, leaving protomer enumeration to prepareEnsemble).
-__attribute__((unused))
-static void washProtonation(RWMol &mol, double pH = 7.4, double threshold = 2.0) {
-    auto sites = detectIonSitesInternal(mol);
-    for (const auto &[atomIdx, groupIdx, isAcid, defaultPKa] : sites) {
-        Atom *atom = mol.getAtomWithIdx(atomIdx);
-        double deltaPH = pH - defaultPKa; // positive = pH above pKa
-
-        if (isAcid && deltaPH > threshold) {
-            // pH well above pKa: deprotonate acid
-            int nH = atom->getTotalNumHs();
-            if (nH > 0) {
-                atom->setNumExplicitHs(nH - 1);
-                atom->setFormalCharge(atom->getFormalCharge() - 1);
-            }
-        } else if (!isAcid && deltaPH < -threshold) {
-            // pH well below pKa: protonate base
-            int nH = atom->getTotalNumHs();
-            atom->setNumExplicitHs(nH + 1);
-            atom->setFormalCharge(atom->getFormalCharge() + 1);
-        }
-    }
-    try { MolOps::sanitizeMol(mol); } catch (...) {}
-}
 
 DruseMoleculeResult* druse_prepare_ligand(
     const char *smiles, const char *name,
@@ -581,31 +744,35 @@ DruseMoleculeResult* druse_prepare_ligand(
 // Descriptors
 // ============================================================================
 
-DruseDescriptors druse_compute_descriptors(const char *smiles) {
+DruseDescriptors compute_descriptors_for_mol(const ROMol &mol) {
     DruseDescriptors desc;
     memset(&desc, 0, sizeof(desc));
-    if (!smiles || !smiles[0]) return desc;
 
     try {
-        std::unique_ptr<RWMol> mol(SmilesToMol(smiles));
-        if (!mol) return desc;
+        // Descriptors (Crippen logP, HBD/HBA, Ro5, Veber, MW) operate on heavy-atom graph
+        // with implicit H, and MW uses the neutral parent so every protonation state of a
+        // compound reports the same MW.
+        RWMol noHs(mol);
+        if (noHs.getNumAtoms() > noHs.getNumHeavyAtoms()) {
+            MolOps::RemoveHsParameters rhParams;
+            rhParams.removeDegreeZero = false;
+            try { MolOps::removeHs(noHs, rhParams, true); } catch (...) {}
+        }
 
-        // Molecular weight is that of the neutral parent (charges neutralised by adding /
-        // removing H, heavy atoms + implicit H, average masses), so every protonation
-        // state of a compound reports the same MW.
-        RWMol neutralParent(*mol);
-        MolStandardize::Uncharger().unchargeInPlace(neutralParent);
+        RWMol neutralParent(noHs);
+        try { MolStandardize::Uncharger().unchargeInPlace(neutralParent); } catch (...) {}
+
         desc.molecularWeight = (float)Descriptors::calcAMW(neutralParent);
         desc.exactMW = (float)Descriptors::calcExactMW(neutralParent);
-        desc.logP = (float)Descriptors::calcClogP(*mol);
-        desc.tpsa = (float)Descriptors::calcTPSA(*mol);
-        desc.hbd = Descriptors::calcNumHBD(*mol);
-        desc.hba = Descriptors::calcNumHBA(*mol);
-        desc.rotatableBonds = Descriptors::calcNumRotatableBonds(*mol);
-        desc.rings = Descriptors::calcNumRings(*mol);
-        desc.aromaticRings = Descriptors::calcNumAromaticRings(*mol);
-        desc.heavyAtomCount = mol->getNumHeavyAtoms();
-        desc.fractionCSP3 = (float)Descriptors::calcFractionCSP3(*mol);
+        try { desc.logP = (float)Descriptors::calcClogP(noHs); } catch (...) {}
+        desc.tpsa = (float)Descriptors::calcTPSA(noHs);
+        desc.hbd = Descriptors::calcNumHBD(noHs);
+        desc.hba = Descriptors::calcNumHBA(noHs);
+        desc.rotatableBonds = Descriptors::calcNumRotatableBonds(noHs);
+        desc.rings = Descriptors::calcNumRings(noHs);
+        desc.aromaticRings = Descriptors::calcNumAromaticRings(noHs);
+        desc.heavyAtomCount = noHs.getNumHeavyAtoms();
+        desc.fractionCSP3 = (float)Descriptors::calcFractionCSP3(noHs);
 
         desc.lipinski = (desc.molecularWeight <= 500 && desc.logP <= 5.0f &&
                          desc.hbd <= 5 && desc.hba <= 10);
@@ -615,22 +782,18 @@ DruseDescriptors druse_compute_descriptors(const char *smiles) {
     return desc;
 }
 
-// ============================================================================
-// Batch
-// ============================================================================
+DruseDescriptors druse_compute_descriptors(const char *smiles) {
+    DruseDescriptors desc;
+    memset(&desc, 0, sizeof(desc));
+    if (!smiles || !smiles[0]) return desc;
 
-DruseMoleculeResult** druse_batch_process(
-    const char **smiles_array, const char **name_array,
-    int32_t count, bool addHydrogens, bool minimize, bool computeCharges
-) {
-    if (!smiles_array || count <= 0) return nullptr;
-    auto **results = new DruseMoleculeResult*[count];
-    for (int32_t i = 0; i < count; i++) {
-        const char *smi = smiles_array[i];
-        const char *nm = (name_array && name_array[i]) ? name_array[i] : "";
-        results[i] = druse_prepare_ligand(smi, nm, 1, addHydrogens, minimize, computeCharges);
-    }
-    return results;
+    try {
+        std::unique_ptr<RWMol> mol(SmilesToMol(smiles));
+        if (!mol) return desc;
+        desc = compute_descriptors_for_mol(*mol);
+    } catch (...) {}
+
+    return desc;
 }
 
 // ============================================================================
@@ -675,8 +838,10 @@ DruseMoleculeResult* mol_to_result_conf(RWMol &mol, const char *name, int confId
         da.atomicNum = atom->getAtomicNum();
         da.formalCharge = atom->getFormalCharge();
         double gc = 0.0;
-        try { atom->getProp("_GasteigerCharge", gc); } catch (...) {}
-        da.charge = (float)gc;
+        double implicitHydrogenCharge = 0.0;
+        atom->getPropIfPresent("_GasteigerCharge", gc);
+        atom->getPropIfPresent("_GasteigerHCharge", implicitHydrogenCharge);
+        da.charge = static_cast<float>(gc + implicitHydrogenCharge);
         std::string sym = atom->getSymbol();
         strncpy(da.symbol, sym.c_str(), sizeof(da.symbol) - 1);
         populate_pdb_metadata(mol, *atom, da);
@@ -721,13 +886,13 @@ DruseConformerSet* druse_generate_conformers(
         auto cids = embed_multiple(*mol, numConformers);
         if (cids.empty()) return set;
 
-        // MMFF minimize all conformers
-        std::vector<double> energies(cids.size(), 0.0);
+        // MMFF94 / MMFF94s / UFF minimize all conformers
+        std::vector<double> energies(cids.size(), std::numeric_limits<double>::quiet_NaN());
         if (minimize) {
             std::vector<std::pair<int, double>> results;
-            MMFF::MMFFOptimizeMoleculeConfs(*mol, results);
+            minimize_confs_mmff_or_uff(*mol, results, 1, 1000);
             for (size_t i = 0; i < results.size() && i < energies.size(); i++) {
-                energies[i] = results[i].second;
+                energies[i] = conformer_mmff_energy(results, (int)i);
             }
         }
 
@@ -737,13 +902,32 @@ DruseConformerSet* druse_generate_conformers(
             if (!conformer_is_collapsed(*mol, mol->getConformer(cids[i]))) sorted_indices.push_back(i);
         }
         if (sorted_indices.empty()) {
-            double e = 0.0;
+            double e = std::numeric_limits<double>::quiet_NaN();
             if (!reembed_valid_conformer(*mol, cids[0], &e)) return set;
             if (minimize) energies[0] = e;
             sorted_indices.push_back(0);
         }
         std::sort(sorted_indices.begin(), sorted_indices.end(),
-            [&energies](int a, int b) { return energies[a] < energies[b]; });
+            [&energies](int a, int b) {
+                return energy_less_nan_last({a, energies[a]}, {b, energies[b]});
+            });
+
+        // Post-minimization heavy-atom RMSD pruning (0.30 A) to drop duplicate collapsed minima
+        constexpr double kPostMinRmsdCutoff = 0.30;
+        std::vector<int> pruned_indices;
+        pruned_indices.reserve(sorted_indices.size());
+        for (int idx : sorted_indices) {
+            const auto &candConf = mol->getConformer(cids[idx]);
+            bool isDup = false;
+            for (int keptIdx : pruned_indices) {
+                if (heavy_atom_aligned_rmsd(*mol, candConf, mol->getConformer(cids[keptIdx])) < kPostMinRmsdCutoff) {
+                    isDup = true;
+                    break;
+                }
+            }
+            if (!isDup) pruned_indices.push_back(idx);
+        }
+        sorted_indices = std::move(pruned_indices);
 
         int count = (int)sorted_indices.size();
         set->conformers = new DruseMoleculeResult*[count]();
@@ -800,20 +984,12 @@ const char* druse_rdkit_version(void) {
 // ============================================================================
 
 namespace {
-/// TBB applies a limit only while its `global_control` object is alive, so the active one is
-/// kept here for the life of the process and swapped when the limit changes.
 std::mutex threadLimitMutex;
-std::unique_ptr<tbb::global_control> threadLimitControl;
 }
 
 int32_t druse_set_max_threads(int32_t maxThreads) {
     std::lock_guard<std::mutex> lock(threadLimitMutex);
-    // Several live global_control objects resolve to their minimum: release the old one first.
-    threadLimitControl.reset();
-    if (maxThreads > 0) {
-        threadLimitControl = std::make_unique<tbb::global_control>(
-            tbb::global_control::max_allowed_parallelism, static_cast<size_t>(maxThreads));
-    }
+    druse::set_max_threads(maxThreads);
 
     // OpenMM's CPU platform runs its own thread pool, sized from OPENMM_CPU_THREADS when the
     // plugin registers and from the platform's "Threads" default for each new Context.
@@ -835,6 +1011,5 @@ int32_t druse_set_max_threads(int32_t maxThreads) {
 }
 
 int32_t druse_max_threads(void) {
-    return static_cast<int32_t>(
-        tbb::global_control::active_value(tbb::global_control::max_allowed_parallelism));
+    return druse::max_threads();
 }

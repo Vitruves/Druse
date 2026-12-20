@@ -40,24 +40,54 @@ DruseMoleculeResult* druse_compute_charges_pdb(const char *pdbContent) {
     }
 }
 
+bool druse_gasteiger_charges(const int32_t *elements, const int32_t *formalCharges,
+    int32_t atomCount, const DruseBond *bonds, int32_t bondCount, float *charges) {
+    if (atomCount <= 0 || !elements || !formalCharges || !charges ||
+        bondCount < 0 || (bondCount && !bonds)) return false;
+    try {
+        RWMol mol;
+        for (int i = 0; i < atomCount; ++i) {
+            Atom atom(elements[i]);
+            atom.setFormalCharge(formalCharges[i]);
+            mol.addAtom(&atom, true, false);
+        }
+        for (int i = 0; i < bondCount; ++i) {
+            const auto &b = bonds[i];
+            if (b.atom1 < 0 || b.atom1 >= atomCount || b.atom2 < 0 || b.atom2 >= atomCount)
+                return false;
+            const Bond::BondType types[] = {Bond::SINGLE, Bond::DOUBLE, Bond::TRIPLE, Bond::AROMATIC};
+            if (b.order < 1 || b.order > 4) return false;
+            // PDB connectivity may include coordination contacts. Gasteiger
+            // parameterizes covalent bonds, not metal coordination complexes.
+            auto metal = [](int z) { return z == 11 || z == 12 || (z >= 19 && z <= 30); };
+            if (metal(elements[b.atom1]) || metal(elements[b.atom2])) continue;
+            mol.addBond(b.atom1, b.atom2, types[b.order - 1]);
+        }
+        MolOps::sanitizeMol(mol);
+        computeGasteigerCharges(mol);
+        for (const Atom *atom : mol.atoms()) {
+            double q = atom->getFormalCharge();
+            if (atom->getDegree()) {
+                q = atom->getProp<double>("_GasteigerCharge") +
+                    atom->getProp<double>("_GasteigerHCharge");
+            }
+            if (!std::isfinite(q)) return false;
+            charges[atom->getIdx()] = static_cast<float>(q);
+        }
+        return true;
+    } catch (const std::exception &error) {
+        fprintf(stderr, "[druse] Gasteiger: %s\n", error.what());
+        return false;
+    }
+}
+
 DruseMoleculeResult* druse_compute_charges_molblock(const char *molBlock) {
     if (!molBlock || !molBlock[0]) return make_error("Empty mol block");
     try {
         std::unique_ptr<RWMol> mol(MolBlockToMol(std::string(molBlock), true, false, false));
         if (!mol) return make_error("Failed to parse mol block");
 
-        RWMol chargedMol(*mol);
-        try { MolOps::addHs(chargedMol); } catch (...) {}
-        try { computeGasteigerCharges(chargedMol); } catch (...) {}
-
-        const unsigned int atomCount = mol->getNumAtoms();
-        for (unsigned int i = 0; i < atomCount && i < chargedMol.getNumAtoms(); ++i) {
-            double gc = 0.0;
-            try {
-                chargedMol.getAtomWithIdx(i)->getProp("_GasteigerCharge", gc);
-                mol->getAtomWithIdx(i)->setProp("_GasteigerCharge", gc);
-            } catch (...) {}
-        }
+        computeGasteigerCharges(*mol);
         return mol_to_result(*mol, "ligand");
     } catch (const std::exception &e) {
         return make_error(e.what());
@@ -66,10 +96,59 @@ DruseMoleculeResult* druse_compute_charges_molblock(const char *molBlock) {
     }
 }
 
+bool druse_mmff_heavy_charges_molblock(const char *molBlock, int32_t expectedHeavyCount, float *outCharges) {
+    if (!molBlock || !molBlock[0] || !outCharges || expectedHeavyCount <= 0) return false;
+    try {
+        std::unique_ptr<RWMol> mol(MolBlockToMol(std::string(molBlock), true, false, false));
+        if (!mol) return false;
+
+        std::vector<int> atomToHeavy(mol->getNumAtoms(), -1);
+        int32_t heavyCount = 0;
+        bool hasImplicitH = false;
+        for (const auto *atom : mol->atoms()) {
+            if (atom->getAtomicNum() > 1) {
+                atomToHeavy[atom->getIdx()] = heavyCount++;
+                if (atom->getTotalNumHs(false) > 0) hasImplicitH = true;
+            }
+        }
+        if (heavyCount != expectedHeavyCount) return false;
+        if (hasImplicitH) {
+            MolOps::addHs(*mol, false, false);
+        }
+
+        MMFF::MMFFMolProperties mmffProps(*mol);
+        if (!mmffProps.isValid()) return false;
+
+        std::fill(outCharges, outCharges + expectedHeavyCount, 0.0f);
+        for (const auto *atom : mol->atoms()) {
+            unsigned idx = atom->getIdx();
+            double q = mmffProps.getMMFFPartialCharge(idx);
+            if (!std::isfinite(q)) return false;
+            if (atom->getAtomicNum() > 1) {
+                if (idx < atomToHeavy.size() && atomToHeavy[idx] >= 0) {
+                    outCharges[atomToHeavy[idx]] += (float)q;
+                }
+            } else {
+                for (const auto *nbr : mol->atomNeighbors(atom)) {
+                    unsigned nIdx = nbr->getIdx();
+                    if (nIdx < atomToHeavy.size() && atomToHeavy[nIdx] >= 0) {
+                        outCharges[atomToHeavy[nIdx]] += (float)q;
+                        break;
+                    }
+                }
+            }
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 namespace {
 
-/// Heavy-atom graph of `mol` with elements and connectivity only (no charges, bond orders
-/// or hydrogens), for matching structures whose bond orders or protonation differ.
+/// Match heavy atoms independently of charge and protonation. Keep bond
+/// orders for the first pass, since a graph automorphism can otherwise
+/// exchange e.g. a vinyl and an ethyl substituent on a stereocenter.
 /// `heavyIndices` receives the source index of each skeleton atom.
 std::unique_ptr<RWMol> heavy_skeleton(const ROMol &mol, std::vector<unsigned> &heavyIndices) {
     auto skeleton = std::make_unique<RWMol>();
@@ -84,7 +163,8 @@ std::unique_ptr<RWMol> heavy_skeleton(const ROMol &mol, std::vector<unsigned> &h
     }
     for (const auto *bond : mol.bonds()) {
         int a = toSkeleton[bond->getBeginAtomIdx()], b = toSkeleton[bond->getEndAtomIdx()];
-        if (a >= 0 && b >= 0 && !skeleton->getBondBetweenAtoms(a, b)) skeleton->addBond(a, b, Bond::SINGLE);
+        if (a >= 0 && b >= 0 && !skeleton->getBondBetweenAtoms(a, b))
+            skeleton->addBond(a, b, bond->getBondType());
     }
     MolOps::fastFindRings(*skeleton);
     return skeleton;
@@ -106,7 +186,15 @@ DruseMoleculeResult* druse_prepare_on_template(
             return make_error("Failed to parse mol block");
 
         std::vector<unsigned> tmplHeavy, targetHeavy;
-        auto tmplSkeleton = heavy_skeleton(*tmpl, tmplHeavy);
+        // Perceive aromaticity on a copy: the template may use Kekulé bond
+        // orders or lack reliable valences (e.g. coordinates from a PDB).
+        RWMol typedTemplate(*tmpl);
+        bool typed = false;
+        try {
+            MolOps::sanitizeMol(typedTemplate);
+            typed = true;
+        } catch (const MolSanitizeException &) {}
+        auto tmplSkeleton = heavy_skeleton(typed ? typedTemplate : *tmpl, tmplHeavy);
         auto targetSkeleton = heavy_skeleton(*target, targetHeavy);
         if (tmplHeavy.size() != targetHeavy.size() ||
             tmplSkeleton->getNumBonds() != targetSkeleton->getNumBonds())
@@ -115,6 +203,18 @@ DruseMoleculeResult* druse_prepare_on_template(
         params.maxMatches = 1;
         params.uniquify = false;
         auto matches = SubstructMatch(*tmplSkeleton, *targetSkeleton, params);
+        if (matches.empty()) {
+            // Tautomers and experimental templates with missing bond orders
+            // can still share an unambiguous element-connectivity graph.
+            for (auto *skeleton : {tmplSkeleton.get(), targetSkeleton.get()}) {
+                for (auto *bond : skeleton->bonds()) {
+                    bond->setBondType(Bond::SINGLE);
+                    bond->setIsAromatic(false);
+                }
+                for (auto *atom : skeleton->atoms()) atom->setIsAromatic(false);
+            }
+            matches = SubstructMatch(*tmplSkeleton, *targetSkeleton, params);
+        }
         if (matches.empty()) return make_error("Heavy atoms differ from the experimental structure");
 
         // Target heavy atoms on the experimental coordinates.
@@ -123,6 +223,10 @@ DruseMoleculeResult* druse_prepare_on_template(
         for (const auto &[targetSkelIdx, tmplSkelIdx] : matches.front()) {
             conf.setAtomPos(targetHeavy[targetSkelIdx], tmplConf.getAtomPos(tmplHeavy[tmplSkelIdx]));
         }
+        // A topology-only form arrived with zero coordinates, so the mol
+        // reader marked it 2D. After transfer, use the 3D geometry to place
+        // hydrogens. Planar placement can invert tetrahedral centers on relaxation.
+        conf.set3D(true);
 
         // Hydrogens: RDKit places them on the heavy-atom geometry of a hydrogen-free copy
         // (heavy atoms keep their relative order there), and each heavy atom's new
@@ -155,6 +259,22 @@ DruseMoleculeResult* druse_prepare_on_template(
                 }
             }
             std::unique_ptr<ForceFields::ForceField> energyFF(MMFF::constructForceField(*target, &mmffProps));
+            if (energyFF && outEnergy) {
+                energyFF->initialize();
+                *outEnergy = energyFF->calcEnergy();
+            }
+        } else if (UFF::getAtomTypes(*target).second) {
+            if (minimize) {
+                std::unique_ptr<ForceFields::ForceField> ff(UFF::constructForceField(*target));
+                if (ff) {
+                    for (unsigned idx : targetHeavy) {
+                        ff->contribs().emplace_back(new ForceFields::PositionConstraintContrib(ff.get(), idx, 0.3, 100.0));
+                    }
+                    ff->initialize();
+                    ff->minimize(2000);
+                }
+            }
+            std::unique_ptr<ForceFields::ForceField> energyFF(UFF::constructForceField(*target));
             if (energyFF && outEnergy) {
                 energyFF->initialize();
                 *outEnergy = energyFF->calcEnergy();
@@ -263,6 +383,28 @@ DruseMoleculeResult* druse_atoms_bonds_to_smiles(
         return make_error(e.what());
     } catch (...) {
         return make_error("Unknown error building molecule from atoms/bonds");
+    }
+}
+
+int32_t druse_heavy_atom_info(const char *molBlock, DruseHeavyAtomInfo *out, int32_t capacity) {
+    if (!molBlock || !*molBlock || !out || capacity <= 0) return -1;
+    try {
+        std::unique_ptr<RWMol> mol(MolBlockToMol(molBlock, true, false, false));
+        if (!mol || mol->getNumHeavyAtoms() > static_cast<unsigned>(capacity)) return -1;
+        int32_t count = 0;
+        for (const auto atom : mol->atoms()) {
+            const auto number = atom->getAtomicNum();
+            if (number == 1) continue;
+            const auto charge = atom->getFormalCharge();
+            const auto hydrogens = atom->getTotalNumHs(true);
+            if (count >= capacity || number <= 0 || number > UINT8_MAX || hydrogens > UINT8_MAX ||
+                charge < INT8_MIN || charge > INT8_MAX) return -1;
+            out[count++] = {static_cast<uint8_t>(number), static_cast<uint8_t>(hydrogens),
+                            static_cast<uint8_t>(atom->getIsAromatic()), static_cast<int8_t>(charge)};
+        }
+        return count;
+    } catch (...) {
+        return -1;
     }
 }
 

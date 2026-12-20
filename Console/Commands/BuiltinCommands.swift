@@ -25,7 +25,7 @@ extension DruseInterpreter {
                 ConsoleForm(path: [], summary: "Without a topic: all commands; with one: usage, types, ranges, defaults and examples",
                             arguments: [ConsoleParameter(name: "topic", type: .string,
                                                          summary: "Command, optionally followed by subcommand words (help ligand db)",
-                                                         isOptional: true, isVariadic: true)]) { inv in
+                                                         isOptional: true, isVariadic: true, completion: .helpTopic)]) { inv in
                     let commands = inv.interpreter.commands
                     guard let topic = inv.string("topic") else {
                         inv.emit(.output, ConsoleHelp.overview(commands, style: inv.interpreter.textStyle))
@@ -125,7 +125,8 @@ extension DruseInterpreter {
                                                        summary: "stop: a failed statement ends the script; continue: report it and run the next one",
                                                        defaultValue: "stop"),
                                       ConsoleParameter(name: SessionVariable.scriptDirectory, type: .path,
-                                                       summary: "Folder relative paths resolve against (scripts set it to their own folder)")],
+                                                       summary: "Folder relative paths resolve against (scripts set it to their own folder)",
+                                                       completion: .path(extensions: [], directoriesOnly: true))],
                             syntax: "set <name> = <value>   |   set onerror=stop|continue   |   set script_dir=<path>") { inv in
                     let name = inv.requiredString("name")
                     var value = inv.requiredString("value")
@@ -150,7 +151,8 @@ extension DruseInterpreter {
             category: .session,
             forms: [
                 ConsoleForm(path: [], summary: "Forget the variable",
-                            arguments: [ConsoleParameter(name: "name", type: .string, summary: "Variable name, without '$'")]) { inv in
+                            arguments: [ConsoleParameter(name: "name", type: .string, summary: "Variable name, without '$'",
+                                                         completion: .variableName)]) { inv in
                     let name = inv.requiredString("name")
                     guard inv.interpreter.variables.removeValue(forKey: name) != nil else {
                         throw ConsoleError("no variable '\(name)' — 'vars' lists them")
@@ -290,7 +292,7 @@ extension DruseInterpreter {
     /// The session's history, or a clear error where none is kept.
     private static func requireHistory(_ inv: ConsoleInvocation) throws -> ConsoleHistory {
         guard let history = inv.interpreter.history else {
-            throw ConsoleError("no command history is kept here (history belongs to the in-app console)")
+            throw ConsoleError("no command history is kept in non-interactive script runs (history is available in the interactive REPL and in-app console)")
         }
         return history
     }
@@ -322,7 +324,8 @@ extension DruseInterpreter {
             category: .session,
             forms: [
                 ConsoleForm(path: [], summary: "Run every statement of the file; honours onerror like the calling script",
-                            arguments: [ConsoleParameter(name: "file", type: .path, summary: "Script file")]) { inv in
+                            arguments: [ConsoleParameter(name: "file", type: .path, summary: "Script file",
+                                                         completion: .path(extensions: ["druse"]))]) { inv in
                     try await inv.interpreter.runFile(inv.requiredURL("file"))
                 }
             ],
@@ -370,12 +373,12 @@ extension DruseInterpreter {
             summary: "Clear the console transcript",
             category: .session,
             forms: [
-                ConsoleForm(path: [], summary: "Empty the console view (the activity log and its file are kept)") { inv in
-                    guard !inv.isHeadless else {
-                        inv.emit(.warning, "'clear' only applies to the interactive console — ignored")
+                ConsoleForm(path: [], summary: "Empty the console view or terminal screen (the activity log and its file are kept)") { inv in
+                    guard let onClear = inv.interpreter.onClear else {
+                        inv.emit(.warning, "'clear' only applies to an interactive console or terminal — ignored")
                         return
                     }
-                    inv.interpreter.onClear?()
+                    onClear()
                 }
             ],
             examples: ["clear"]
@@ -409,7 +412,7 @@ extension DruseInterpreter {
             rows.append(["Pocket", pockets.isEmpty ? "none" : "\(pockets.count) detected, none selected"])
         }
 
-        let method = vm.docking.scoringMethod
+        let method = vm.docking.resultScoringMethod
         if vm.docking.isBatchDocking {
             rows.append(["Docking", "batch running \(vm.docking.batchProgress.current)/\(vm.docking.batchProgress.total)"])
         } else if vm.docking.isDocking {
@@ -458,7 +461,7 @@ enum ConsoleFormat {
     }
 
     static func score(_ result: DockingResult, _ method: ScoringMethod) -> String {
-        String(format: "%.2f %@", result.displayScore(method: method), method.unitLabel)
+        String(format: "%.2f %@", result.energy, method.unitLabel)
     }
 
     static func seconds(_ interval: TimeInterval) -> String {
@@ -470,10 +473,10 @@ enum ConsoleFormat {
 enum ConsoleNames {
     static let searchMethods: [(String, SearchMethod)] = [
         ("ga", .genetic), ("fragment", .fragmentBased), ("remc", .parallelTempering),
-        ("diffusion", .diffusionGuided), ("auto", .auto)
+        ("auto", .auto)
     ]
     static let scoringMethods: [(String, ScoringMethod)] = [
-        ("vina", .vina), ("drusina", .drusina), ("druseaf", .druseAffinity), ("pignet2", .pignet2)
+        ("vina", .vina), ("drusina", .drusina), ("drusml1", .drusML1), ("pignet2", .pignet2)
     ]
     static let chargeMethods: [(String, ChargeMethod)] = [
         ("gasteiger", .gasteiger), ("eem", .eem), ("qeq", .qeq), ("xtb", .xtb)

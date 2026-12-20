@@ -6,13 +6,15 @@ import SwiftUI
 // MARK: - Canvas stage
 
 /// The centre of the main window: the Metal viewport plus everything that floats on it
-/// (molecule chips, camera cluster, legends, display cluster, docking HUD, welcome, demo).
+/// (molecule chips, camera cluster, legends, display cluster, docking HUD, welcome, demo, and the
+/// Assistant's avatar).
 /// `MetalView` is created once with a stable identity; overlays never wrap it.
 struct CanvasStage: View {
     /// Step shown in the navigator: the interaction legend only appears where poses are reviewed.
     let currentStep: SidebarTab
     @Environment(AppViewModel.self) private var viewModel
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var metalTimedOut = false
 
     private var hasContent: Bool {
@@ -22,9 +24,15 @@ struct CanvasStage: View {
 
     var body: some View {
         viewport
+            .allowsHitTesting(!viewModel.docking.isLiveVisualPaused)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay { overlays }
             .clipped()
+            .onChange(of: hasContent) { _, present in
+                if !present && viewModel.docking.isLiveVisualPaused {
+                    viewModel.resumeLiveViewport()
+                }
+            }
             .task {
                 try? await Task.sleep(for: .seconds(3))
                 metalTimedOut = true
@@ -92,7 +100,10 @@ struct CanvasStage: View {
     @ViewBuilder
     private var overlays: some View {
         ZStack {
-            if hasContent {
+            if hasContent && viewModel.docking.isLiveVisualPaused {
+                FrozenViewportOverlay()
+                    .transition(.opacity)
+            } else if hasContent {
                 VStack(alignment: .leading, spacing: DS.Space.m) {
                     HStack(alignment: .top, spacing: DS.Space.l) {
                         MoleculeChips()
@@ -113,7 +124,7 @@ struct CanvasStage: View {
                     .frame(maxWidth: .infinity)
                 }
                 .padding(DS.Space.l)
-                .animation(DS.Motion.panel, value: viewModel.docking.isDocking)
+                .animation(DS.Motion.respecting(reduceMotion), value: viewModel.docking.isDocking)
             } else if !metalUnavailable {
                 WelcomeScreen()
                     .transition(.opacity)
@@ -121,6 +132,7 @@ struct CanvasStage: View {
 
             DemoOverlay()
         }
+        .animation(DS.Motion.respecting(reduceMotion), value: viewModel.docking.isLiveVisualPaused)
     }
 
     private var showsInteractionLegend: Bool {
@@ -139,7 +151,12 @@ struct CanvasStage: View {
                     SurfaceLegendView(mode: viewModel.workspace.surfaceColorMode, legend: surfaceLegend)
                 }
                 if showsInteractionLegend {
-                    InteractionLegendView(interactions: viewModel.docking.currentInteractions)
+                    InteractionLegendView(
+                        interactions: viewModel.docking.currentInteractions,
+                        openDiagram: viewModel.docking.activePoseIndex == nil ? nil : {
+                            openWindow(id: "interaction-diagram")
+                        }
+                    )
                 }
             }
             .fixedSize()
@@ -159,8 +176,7 @@ private struct MoleculeChips: View {
         HStack(spacing: DS.Space.s) {
             if let protein = viewModel.molecules.protein {
                 DSMoleculeChip(kind: .protein, name: protein.name, detail: "\(protein.atomCount.formatted()) atoms") {
-                    viewModel.molecules.protein = nil
-                    viewModel.pushToRenderer()
+                    viewModel.clearProtein()
                 }
             }
             if let ligand = viewModel.molecules.ligand {
@@ -195,10 +211,7 @@ private struct CameraCluster: View {
                 .disabled(viewModel.molecules.protein == nil)
                 .accessibilityIdentifier(AccessibilityID.renderFitToProtein)
             DSCanvasToolButton("Reset Camera", systemImage: "arrow.counterclockwise",
-                               help: "Reset camera") {
-                viewModel.renderer?.camera.reset()
-                viewModel.pushToRenderer()
-            }
+                               help: "Reset camera") { viewModel.resetView() }
             .accessibilityIdentifier(AccessibilityID.renderResetCamera)
         }
     }
@@ -239,7 +252,7 @@ private struct DisplayCluster: View {
                 colorGroup
                 DSCanvasToolDivider()
                 DSCanvasToolButton("More", systemImage: "ellipsis", isOn: showMore,
-                                   help: "Lighting, clipping, probe and opacity") { showMore.toggle() }
+                                   help: "Lighting, depth, clipping, probe and opacity") { showMore.toggle() }
                     .popover(isPresented: $showMore, arrowEdge: .top) {
                         CanvasPopover("View Options") { LookOptionsPanel() }
                     }
@@ -253,10 +266,19 @@ private struct DisplayCluster: View {
         ForEach(Array(RenderMode.allCases.enumerated()), id: \.element) { index, mode in
             DSCanvasToolButton(mode.rawValue, systemImage: mode.icon,
                                isOn: viewModel.workspace.renderMode == mode,
-                               help: "\(mode.rawValue) (⌃⌘\(index + 1))") {
+                               help: "\(styleDescription(mode)) (⌃⌘\(index + 1))") {
                 viewModel.setRenderMode(mode)
             }
             .accessibilityIdentifier(AccessibilityID.renderMode(mode.rawValue))
+        }
+    }
+
+    private func styleDescription(_ mode: RenderMode) -> String {
+        switch mode {
+        case .ballAndStick: "Ball & Stick · Show atoms and bonds"
+        case .spaceFilling: "Space Filling · Show atoms at their van der Waals radii"
+        case .wireframe: "Wireframe · Show bonds as thin lines"
+        case .ribbon: "Ribbon · Trace the protein backbone"
         }
     }
 
@@ -300,7 +322,7 @@ private struct DisplayCluster: View {
                            help: workspace.showSurface ? "Hide molecular surface" : "Show molecular surface") {
             viewModel.toggleSurface()
         }
-        .disabled(viewModel.molecules.protein == nil || workspace.isGeneratingSurface)
+        .disabled(viewModel.molecules.surfaceMolecule == nil || viewModel.renderer == nil)
         .accessibilityIdentifier(AccessibilityID.renderSurface)
 
         DSCanvasToolButton("Probe Radius", systemImage: "circle.dashed",
@@ -347,7 +369,7 @@ private struct DisplayCluster: View {
                 CanvasPopover("Color Scheme") {
                     Picker("Color scheme", selection: Binding(
                         get: { viewModel.workspace.colorScheme },
-                        set: { viewModel.workspace.colorScheme = $0; viewModel.pushToRenderer() }
+                        set: { viewModel.setColorScheme($0) }
                     )) {
                         ForEach(WorkspaceState.MoleculeColorScheme.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }
@@ -367,6 +389,11 @@ private struct DisplayCluster: View {
         }
         .accessibilityIdentifier(AccessibilityID.renderLighting)
 
+        DSCanvasToolButton("Depth Cueing", systemImage: "shadow", isOn: workspace.depthCueing,
+                           help: workspace.depthCueing ? "Turn depth cueing off" : "Dim far atoms for depth") {
+            viewModel.setDepthCueing(!workspace.depthCueing)
+        }
+
         HStack(spacing: 0) {
             DSCanvasToolButton("Clipping", systemImage: "square.split.diagonal", isOn: workspace.enableClipping,
                                help: workspace.enableClipping ? "Disable Z-slab clipping" : "Enable Z-slab clipping") {
@@ -383,11 +410,24 @@ private struct DisplayCluster: View {
     }
 
     private var opacityButton: some View {
-        DSCanvasToolButton("Opacity", systemImage: "circle.lefthalf.filled", isOn: showOpacity,
-                           help: "Background and surface opacity") { showOpacity.toggle() }
-            .popover(isPresented: $showOpacity, arrowEdge: .top) {
-                CanvasPopover("Opacity") { OpacityControls() }
+        HStack(spacing: 0) {
+            DSCanvasToolButton("Opacity", systemImage: "circle.lefthalf.filled", isOn: showOpacity,
+                               help: "Background and surface opacity") { showOpacity.toggle() }
+                .popover(isPresented: $showOpacity, arrowEdge: .top) {
+                    CanvasPopover("Opacity") { OpacityControls() }
+                }
+
+            DSCanvasToolButton(
+                "Fast Mode (Pause Live 3D)",
+                systemImage: "bolt.fill",
+                isOn: viewModel.docking.isLiveVisualPaused,
+                help: "Pause live 3D rendering for faster docking"
+            ) {
+                viewModel.pauseLiveViewport()
             }
+            .disabled(viewModel.isDemoRunning)
+            .accessibilityIdentifier(AccessibilityID.renderPauseLive3D)
+        }
     }
 
     private var surfaceColorIcon: String {
@@ -433,6 +473,10 @@ private struct LookOptionsPanel: View {
                 get: { viewModel.workspace.useDirectionalLighting },
                 set: { if $0 != viewModel.workspace.useDirectionalLighting { viewModel.toggleLighting() } }
             ))
+            Toggle("Depth cueing", isOn: Binding(
+                get: { viewModel.workspace.depthCueing },
+                set: { viewModel.setDepthCueing($0) }
+            ))
             Toggle("Z-slab clipping", isOn: Binding(
                 get: { viewModel.workspace.enableClipping },
                 set: { viewModel.workspace.enableClipping = $0; CanvasActions.syncClipping(viewModel) }
@@ -443,6 +487,14 @@ private struct LookOptionsPanel: View {
                 .disabled(!viewModel.workspace.showSurface)
             Divider()
             OpacityControls()
+            Divider()
+            Button {
+                viewModel.pauseLiveViewport()
+            } label: {
+                Label("Pause Live 3D (Fast Mode)", systemImage: "bolt.fill")
+            }
+            .buttonStyle(DSSecondaryButtonStyle(fullWidth: true))
+            .disabled(viewModel.isDemoRunning)
         }
         .toggleStyle(.switch)
         .controlSize(.small)
@@ -575,7 +627,8 @@ private struct CanvasSliderRow: View {
         HStack(spacing: DS.Space.m) {
             Text(title)
                 .foregroundStyle(.secondary)
-                .frame(width: 64, alignment: .leading)
+                .lineLimit(1)
+                .frame(width: 78, alignment: .leading)
             Slider(value: $value, in: range)
                 .controlSize(.small)
             Text(String(format: format, value * scale))
@@ -590,6 +643,7 @@ private struct CanvasSliderRow: View {
 
 private struct DockingHUD: View {
     @Environment(AppViewModel.self) private var viewModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// Live readout only: stopping lives with the Run button in the Docking step footer and
     /// in the toolbar activity capsule, so the HUD carries no third Stop button.
@@ -609,6 +663,7 @@ private struct DockingHUD: View {
                         .font(DS.Font.monoSmall)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
+                        .contentTransition(.numericText())
                 }
                 ProgressView(value: progress.fraction)
                     .progressViewStyle(.linear)
@@ -620,27 +675,165 @@ private struct DockingHUD: View {
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .contentTransition(.numericText())
             }
             .frame(width: 260)
+            .animation(DS.Motion.respecting(reduceMotion, DS.Motion.snappy), value: progress.step)
+
+            // Convergence: the best score at each generation so far.
+            if let range = convergenceRange {
+                DSSparkline(samples: docking.bestEnergyTrace.map(Double.init), range: range, tint: DS.Color.ligand)
+                    .frame(width: 72, height: 28)
+                    .help("Best score at each generation")
+                    .accessibilityHidden(true)
+            }
 
             VStack(alignment: .trailing, spacing: DS.Space.xxs) {
                 Text("Best so far")
                     .font(DS.Font.caption)
                     .foregroundStyle(.secondary)
-                if method.isAffinityScore, let pKi = docking.dockingBestPKi {
-                    DSScoreBadge(pK: pKi)
-                } else if docking.dockingBestEnergy < .infinity {
+                    if docking.dockingBestEnergy < .infinity {
                     DSScoreBadge(energy: docking.dockingBestEnergy, unit: method.unitLabel)
                 } else {
                     Text("—").font(DS.Font.label).foregroundStyle(.tertiary)
                 }
             }
+
+            Divider()
+                .frame(height: 28)
+
+            Button {
+                viewModel.pauseLiveViewport()
+            } label: {
+                Label("Fast Mode", systemImage: "bolt.fill")
+            }
+            .buttonStyle(DSSecondaryButtonStyle(fullWidth: false))
+            .help("Pause live 3D rendering for faster docking")
+            .accessibilityIdentifier(AccessibilityID.renderPauseLive3D)
         }
         .padding(.horizontal, DS.Space.l)
         .padding(.vertical, DS.Space.m)
         .dsFloating()
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Docking progress")
+    }
+
+    /// Score range of the convergence curve; nil until there are two samples to join.
+    private var convergenceRange: ClosedRange<Double>? {
+        let trace = viewModel.docking.bestEnergyTrace
+        guard trace.count >= 2, let low = trace.min(), let high = trace.max() else { return nil }
+        return Double(low)...Double(high)
+    }
+
+    private var phaseTitle: String {
+        let docking = viewModel.docking
+        let batch = docking.batchProgress
+        if docking.isBatchDocking && batch.total > 1 {
+            return "Docking ligand \(batch.current + 1) of \(batch.total)"
+        }
+        return "Docking"
+    }
+}
+
+// MARK: - Frozen / Blurred Fast-Mode Viewport Overlay
+
+private struct FrozenViewportOverlay: View {
+    @Environment(AppViewModel.self) private var viewModel
+
+    var body: some View {
+        let docking = viewModel.docking
+
+        ZStack {
+            // Last rendered 3D frame blurred to fill the viewport; falls back to material if unavailable.
+            Group {
+                if let image = docking.frozenViewportImage {
+                    Image(decorative: image, scale: 1.0)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .scaleEffect(1.06)
+                        .blur(radius: 20)
+                        .overlay(.ultraThinMaterial.opacity(0.45))
+                } else {
+                    Rectangle()
+                        .fill(.regularMaterial)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+            .contentShape(Rectangle())
+
+            VStack(spacing: DS.Space.l) {
+                VStack(spacing: DS.Space.xs) {
+                    HStack(spacing: DS.Space.s) {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(DS.Color.accent)
+                        Text("Live 3D Paused")
+                            .font(DS.Font.stepTitle)
+                    }
+                    Text("Live viewport rendering is suspended so the GPU stays dedicated to docking.")
+                        .font(DS.Font.secondary)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+
+                if docking.isDocking {
+                    let progress = DockingProgress(docking)
+                    let method = docking.scoringMethod
+                    VStack(alignment: .leading, spacing: DS.Space.xs) {
+                        HStack(alignment: .firstTextBaseline, spacing: DS.Space.s) {
+                            Text(phaseTitle)
+                                .font(DS.Font.label.weight(.semibold))
+                                .lineLimit(1)
+                            Spacer(minLength: DS.Space.s)
+                            Text(progress.percentText)
+                                .font(DS.Font.monoSmall)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                        ProgressView(value: progress.fraction)
+                            .progressViewStyle(.linear)
+                            .tint(DS.Color.accent)
+                            .accessibilityLabel("Docking progress")
+                            .accessibilityValue(progress.summary)
+                        HStack(spacing: DS.Space.s) {
+                            Text("\(progress.summary) · \((progress.step * docking.dockingConfig.populationSize).formatted()) poses")
+                                .font(DS.Font.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer(minLength: DS.Space.s)
+                            if docking.dockingBestEnergy < .infinity {
+                                DSScoreBadge(energy: docking.dockingBestEnergy, unit: method.unitLabel)
+                            }
+                        }
+                    }
+                    .frame(width: 280)
+                } else if let best = docking.dockingResults.first {
+                    HStack(spacing: DS.Space.s) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(DS.Color.success)
+                        Text("Docking complete")
+                            .font(DS.Font.label.weight(.medium))
+                        DSScoreBadge(energy: best.energy, unit: docking.resultScoringMethod.unitLabel)
+                    }
+                }
+
+                Button {
+                    viewModel.resumeLiveViewport()
+                } label: {
+                    Label("Return to Normal Mode", systemImage: "eye")
+                }
+                .buttonStyle(DSPrimaryButtonStyle(fullWidth: false))
+                .accessibilityIdentifier(AccessibilityID.renderResumeNormalMode)
+            }
+            .padding(.horizontal, DS.Space.xxl)
+            .padding(.vertical, DS.Space.xl)
+            .frame(maxWidth: 360)
+            .dsFloating()
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Live 3D paused overlay")
     }
 
     private var phaseTitle: String {
@@ -682,7 +875,7 @@ private struct CanvasGlyphButton: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
-        .help(help)
+        .dsCanvasToolHelp(help)
         .accessibilityLabel(title)
         .accessibilityAddTraits(isOn ? .isSelected : [])
     }
@@ -706,7 +899,7 @@ private struct CanvasDisclosureButton: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
-        .help(help)
+        .dsCanvasToolHelp(help)
         .accessibilityLabel(help)
     }
 }

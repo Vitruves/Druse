@@ -39,8 +39,6 @@ Benchmark/data/
 
 Structures come from `refined-set/`, not from the CASF package, so a core-set entry that is missing from the local refined set is skipped. Expect fewer complexes in the manifest than in `coreset/` for this reason.
 
-`Benchmark/calibrate_drusina_pdbbind.py` additionally reads `Benchmark/data/refined-set/index/INDEX_refined_data.2020`.
-
 ## Python environment
 
 ```bash
@@ -214,64 +212,33 @@ It writes a subset manifest to `Benchmark/manifests/<panel-id>_manifest.json`, s
 
 `--skip-run` regenerates reports from existing result files without docking anything, which does **not** open a window.
 
-## Drusina calibration
+## AutoDock Vina head-to-head redocking
 
-Drusina adds fourteen linear terms to the Vina base: `pi_pi`, `pi_cation`, `salt_bridge`, `amide_pi`, `halogen_bond`, `chalcogen_bond`, `metal_coord`, `coulomb`, `ch_pi`, `torsion_strain`, `cooperativity`, `hbond_dir`, `desolv_polar`, `desolv_hydrophobic`. Their weights are fitted, not learned: the functional forms are fixed and only the fourteen coefficients are optimized, exactly as AutoDock Vina's five weights are. Two scripts do this, from opposite directions.
-
-**From benchmark results.** `calibrate_drusina.py` reads the `drusina_decomposition` field that `--debug` writes and refits the weights to maximize Pearson r against the experimental pKd, within per-term bounds that keep each term's sign physically sensible.
+`Benchmark/redock_panel.py` runs Druse and the standalone AutoDock Vina 1.2.7 binary on identical reconstructed ligands (`ETKDGv3 + UFF`, crystal coordinates discarded) inside a 24 Å pocket box, with per-trial caching under `Benchmark/results/redock_panel/<variant>/`:
 
 ```bash
-python Benchmark/run_real_life_panel.py --scoring drusina --preset standard --debug
-python Benchmark/calibrate_drusina.py Benchmark/results/<result>.json
-python Benchmark/calibrate_drusina.py --cv 5 Benchmark/results/casf_drusina_*.json
+python Benchmark/redock_panel.py --engine druse --variant drusina --group all --jobs 1 --dock-set "scoring=drusina"
+python Benchmark/redock_panel.py --engine vina  --variant vina8   --group all --jobs 1 --vina-cpus 8 --exhaustiveness 8
+python Benchmark/redock_panel.py --report drusina vina8
 ```
 
-Options: `--cv N` for N-fold cross-validation, `--reg` for L2 regularization (default 0.01), `--seed` (default 42).
-
-**From crystal poses, at scale.** `calibrate_drusina_pdbbind.py` reimplements the Drusina geometric terms in numpy and scores the crystal poses of the whole PDBbind refined set directly, so no docking is needed and the fit sees thousands of complexes instead of a few hundred.
-
-```bash
-python Benchmark/calibrate_drusina_pdbbind.py                      # full refined set
-python Benchmark/calibrate_drusina_pdbbind.py --max-complexes 500  # quick check
-python Benchmark/calibrate_drusina_pdbbind.py --cv 5
-```
-
-Options: `--max-complexes` (0 = all), `--cv`, `--reg`, `--seed`, `--pocket-radius` (default 12.0 Å), `--skip-vina` to leave out the Vina base scoring for speed. It needs RDKit and exits if it is missing.
-
-**Term diagnostics.** `analyze_decomposition.py` reports per-term statistics from a `--debug` Drusina result, which is how you find a term that is noisy or firing spuriously before refitting anything.
-
-```bash
-python Benchmark/analyze_decomposition.py Benchmark/results/<file>.json
-python Benchmark/analyze_decomposition.py Benchmark/results/<file>.json --csv decomp.csv
-```
-
-## AutoDock Vina comparison
-
-`compare_vina_reference.py` runs the real AutoDock Vina CLI on the same complexes as a Druse result, so the comparison is on identical inputs rather than against published numbers.
-
-```bash
-python Benchmark/compare_vina_reference.py --quick 30
-python Benchmark/compare_vina_reference.py --druse-result Benchmark/results/<file>.json --match-druse
-```
-
-Options: `--quick N`, `--druse-result PATH` (the Druse JSON to compare against), `--match-druse` (restrict to the complexes that file contains), `--exhaustiveness` (default 32), `--workers` (default 4).
-
-It expects two external binaries, at paths hard-coded in the script: the Vina executable at `temp/AutoDock-Vina/build/mac/release/vina`, and Open Babel at `/opt/homebrew/bin/obabel` for the PDB → PDBQT and SDF → PDBQT conversions. pKd values come from `Benchmark/data/refined-set/index/INDEX_refined_data.2020`. Results are written to `Benchmark/results/autodock_vina_reference_<N>cpx.json`.
-
-This script does not build or launch Druse, so it opens no window.
+Use `--group redock100 --omit-ions Li` for the 100-target out-of-training panel (`Benchmark/redock100.json`).
 
 ## Directory map
 
 ```
 Benchmark/
   prepare.py                   # datasets → JSON manifest
-  run_benchmark.py             # the configurable benchmark CLI (drives xcodebuild test)
+  run_benchmark.py             # configurable CASF-2016 benchmark CLI (drives xcodebuild test)
   run_real_life_panel.py       # curated end-to-end panel + grouped reports
-  calibrate_drusina.py         # refit Drusina weights from benchmark decompositions
-  calibrate_drusina_pdbbind.py # refit on PDBbind crystal poses, numpy reimplementation
-  analyze_decomposition.py     # per-term Drusina statistics
-  compare_vina_reference.py    # AutoDock Vina 1.2.x head-to-head
-  BenchmarkRunner.swift        # the XCTest runner that does the docking
+  redock_panel.py              # known-pocket redocking panel vs AutoDock Vina 1.2.7
+  test_redock_panel.py         # unit tests for redock_panel.py
+  redock100.json               # 100 distinct UniProt out-of-training complexes
+  select_redock100.py          # reproducible panel selection script
+  drusml1/                     # DrusML1 dataset prep, training, export and verification
+  vina_rank/                   # analytical site-ranking reference and split audit
+  pignet2_reference.py         # FP64 reference script for PIGNet2MetalTests
+  BenchmarkRunner.swift        # XCTest runner that executes docking
   BenchmarkTypes.swift         # Codable manifest and result structs
   requirements.txt
   panels/                      # curated panel definitions
@@ -280,8 +247,6 @@ Benchmark/
   results/                     # result JSON (gitignored)
   reports/                     # markdown reports (gitignored)
 ```
-
-`Benchmark/README.md` predates this document and has a few stale paths; where the two disagree, the code and this file are correct.
 
 ## See also
 

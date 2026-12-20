@@ -279,7 +279,7 @@ enum CPUBudget {
 
     /// `DispatchQueue.concurrentPerform` limited to `workers` threads: each worker strides through
     /// the iteration space, so `body` still runs exactly once per index.
-    static func concurrentPerform(iterations: Int, _ body: (Int) -> Void) {
+    static func concurrentPerform(iterations: Int, _ body: @Sendable (Int) -> Void) {
         guard iterations > 0 else { return }
         let width = min(workers, iterations)
         DispatchQueue.concurrentPerform(iterations: width) { worker in

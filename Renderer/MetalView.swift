@@ -64,7 +64,19 @@ struct MetalView: NSViewRepresentable {
         return mtkView
     }
 
-    func updateNSView(_ nsView: MetalMTKView, context: Context) {}
+    func updateNSView(_ nsView: MetalMTKView, context: Context) {
+        let coord = context.coordinator
+        coord.onAtomSelected = onAtomSelected
+        coord.onAtomDoubleClicked = onAtomDoubleClicked
+        coord.onRenderModeChanged = onRenderModeChanged
+        coord.onToggleHydrogens = onToggleHydrogens
+        coord.onToggleLighting = onToggleLighting
+        coord.onBoxSelection = onBoxSelection
+        coord.onRibbonResidueSelected = onRibbonResidueSelected
+        coord.onFitToView = onFitToView
+        coord.onContextMenu = onContextMenu
+        coord.onDeselectAll = onDeselectAll
+    }
 
     func makeCoordinator() -> Coordinator {
         let coord = Coordinator(renderer: renderer, onAtomSelected: onAtomSelected, onAtomDoubleClicked: onAtomDoubleClicked)
@@ -196,8 +208,7 @@ struct MetalView: NSViewRepresentable {
                 // Vertical delta drives the dolly. View coords have +Y up on macOS,
                 // so dragging UP zooms IN (matches PyMOL's right-drag-up zoom).
                 let dy = Float(loc.y - lastDragLocation.y)
-                let vpSize = viewportSize(of: view)
-                let normalized = dy / max(vpSize.y, 1)
+                let normalized = dy / max(Float(view.bounds.height), 1)
                 renderer.camera.zoom(by: normalized * 5.0)
                 lastDragLocation = loc
                 return
@@ -308,7 +319,8 @@ struct MetalView: NSViewRepresentable {
                 renderer.camera.target -= renderer.camera.rightVector * dx
                 renderer.camera.target += renderer.camera.upVector * dy
             } else {
-                renderer.camera.zoom(by: Float(event.scrollingDeltaY) * 0.5)
+                let scale: Float = event.hasPreciseScrollingDeltas ? 0.12 : 0.5
+                renderer.camera.zoom(by: Float(event.scrollingDeltaY) * scale)
             }
         }
 
@@ -426,62 +438,79 @@ class MetalMTKView: MTKView {
     /// Ligand Database window) is sometimes throttled or slow to fire,
     /// causing multi-second drag latency in on-demand mode.
     private func requestRedraw() {
+        guard coordinator?.renderer.isRenderingSuspended != true else { return }
         draw()
     }
 
+    private var isInteractionSuspended: Bool {
+        coordinator?.renderer.isRenderingSuspended == true
+    }
+
     override func mouseDown(with event: NSEvent) {
+        guard !isInteractionSuspended else { return }
         coordinator?.handleMouseDown(event, in: self)
         requestRedraw()
     }
 
     override func mouseDragged(with event: NSEvent) {
+        guard !isInteractionSuspended else { return }
         coordinator?.handleMouseDragged(event, in: self)
         requestRedraw()
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard !isInteractionSuspended else { return }
         coordinator?.handleMouseUp(event, in: self)
         requestRedraw()
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        guard !isInteractionSuspended else { return }
         coordinator?.handleRightMouseDown(event, in: self)
     }
 
     override func rightMouseDragged(with event: NSEvent) {
+        guard !isInteractionSuspended else { return }
         coordinator?.handleRightMouseDragged(event, in: self)
     }
 
     override func rightMouseUp(with event: NSEvent) {
+        guard !isInteractionSuspended else { return }
         coordinator?.handleRightMouseUp(event, in: self)
     }
 
     override func otherMouseDown(with event: NSEvent) {
+        guard !isInteractionSuspended else { return }
         coordinator?.handleMiddleMouseDown(event, in: self)
         requestRedraw()
     }
 
     override func otherMouseDragged(with event: NSEvent) {
+        guard !isInteractionSuspended else { return }
         coordinator?.handleMiddleMouseDragged(event, in: self)
         requestRedraw()
     }
 
     override func otherMouseUp(with event: NSEvent) {
+        guard !isInteractionSuspended else { return }
         coordinator?.handleMiddleMouseUp(event, in: self)
         requestRedraw()
     }
 
     override func scrollWheel(with event: NSEvent) {
+        guard !isInteractionSuspended else { return }
         coordinator?.handleScrollWheel(event, in: self)
         requestRedraw()
     }
 
     override func magnify(with event: NSEvent) {
+        guard !isInteractionSuspended else { return }
         coordinator?.handleMagnify(event, in: self)
         requestRedraw()
     }
 
     override func keyDown(with event: NSEvent) {
+        guard !isInteractionSuspended else { return }
         coordinator?.handleKeyDown(event)
         requestRedraw()
     }

@@ -323,21 +323,21 @@ enum ChemicalComponentStore {
     private static let session = rcsbSession
     private static let lock = NSLock()
     nonisolated(unsafe) private static var templates: [String: ChemicalComponentTemplate] = [:]
-    nonisolated(unsafe) private static var inFlight: Set<String> = []
+    nonisolated(unsafe) private static var inFlightTasks: [String: Task<Void, Never>] = [:]
 
     static func prefetchTemplates(referencedIn pdbContent: String) async {
         let componentIDs = extractComponentIDs(from: pdbContent)
         guard !componentIDs.isEmpty else { return }
 
-        await withTaskGroup(of: Void.self) { group in
-            // Templates already cached on disk are loaded locally; only missing ones hit the
-            // network (otherwise every load of a cached PDB re-downloads its CCD templates and
-            // stalls on the network timeout when offline).
-            for componentID in componentIDs where template(for: componentID) == nil && beginFetchIfNeeded(componentID) {
-                group.addTask {
-                    await fetchAndCacheTemplate(componentID: componentID)
-                }
+        var tasksToAwait: [Task<Void, Never>] = []
+        for componentID in componentIDs {
+            if template(for: componentID) != nil { continue }
+            if let task = taskForFetch(componentID) {
+                tasksToAwait.append(task)
             }
+        }
+        for task in tasksToAwait {
+            await task.value
         }
     }
 
@@ -364,15 +364,18 @@ enum ChemicalComponentStore {
         return parsed
     }
 
-    private static func beginFetchIfNeeded(_ componentID: String) -> Bool {
-        let key = componentID.uppercased()
+    private static func taskForFetch(_ componentID: String) -> Task<Void, Never>? {
+        let key = componentID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !key.isEmpty else { return nil }
         lock.lock()
         defer { lock.unlock() }
-        if templates[key] != nil || inFlight.contains(key) {
-            return false
+        if templates[key] != nil { return nil }
+        if let existing = inFlightTasks[key] { return existing }
+        let task = Task {
+            await fetchAndCacheTemplate(componentID: key)
         }
-        inFlight.insert(key)
-        return true
+        inFlightTasks[key] = task
+        return task
     }
 
     private static func finishFetch(_ componentID: String, template: ChemicalComponentTemplate?, rawCIF: String?) {
@@ -381,7 +384,7 @@ enum ChemicalComponentStore {
         if let template {
             templates[key] = template
         }
-        inFlight.remove(key)
+        inFlightTasks.removeValue(forKey: key)
         lock.unlock()
 
         guard let rawCIF else { return }

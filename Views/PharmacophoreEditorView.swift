@@ -708,7 +708,7 @@ struct PharmacophoreEditorView: View {
             Spacer()
             Button("Cancel", role: .cancel) { dismiss() }
                 .keyboardShortcut(.cancelAction)
-            Button("Apply to Docking") { applyFeatures(); dismiss() }
+            Button("Apply to Docking") { applyFeatures() }
                 .buttonStyle(DSPrimaryButtonStyle(fullWidth: false))
                 .keyboardShortcut(.defaultAction)
                 .disabled(active.isEmpty)
@@ -1064,7 +1064,7 @@ struct PharmacophoreEditorView: View {
 
         let pos3D: [SIMD3<Float>]?
         if let id = selectedEntryID,
-           let e = viewModel.ligandDB.entries.first(where: { $0.id == id }), !e.atoms.isEmpty {
+           let e = viewModel.ligandDB.entries.first(where: { $0.id == id }), e.smiles == activeSmiles, !e.atoms.isEmpty {
             pos3D = e.atoms.filter { $0.element != .H }.map(\.position)
         } else if let lig = viewModel.molecules.ligand, lig.smiles == activeSmiles {
             pos3D = lig.atoms.filter { $0.element != .H }.map(\.position)
@@ -1074,16 +1074,13 @@ struct PharmacophoreEditorView: View {
         }
         guard let positions = pos3D, !positions.isEmpty else { return }
 
-        let baseGroupID = viewModel.docking.pharmacophoreConstraints.count
-        var groupID = baseGroupID
-
+        var proposed = viewModel.docking.pharmacophoreConstraints
         for f in activeFeatures {
-            var centroid = SIMD3<Float>.zero; var count: Float = 0
-            for idx in f.atomIndices where idx < positions.count {
-                centroid += positions[idx]; count += 1
+            guard !f.atomIndices.isEmpty, f.atomIndices.allSatisfy(positions.indices.contains) else {
+                errorMessage = "The selected atoms no longer match the reference structure."
+                return
             }
-            guard count > 0 else { continue }
-            centroid /= count
+            let centroid = f.atomIndices.reduce(SIMD3<Float>.zero) { $0 + positions[$1] } / Float(f.atomIndices.count)
 
             let strength: ConstraintStrength = f.isEssential
                 ? .hard : .soft(kcalPerAngstromSq: 10.0)
@@ -1093,14 +1090,13 @@ struct PharmacophoreEditorView: View {
                 strength: strength, distanceThreshold: f.radius, sourceType: .receptor
             )
             def.targetPositions = [centroid]
-            def.groupID = groupID
+            def.groupID = proposed.count
             def.residueName = f.expression
             def.atomName = f.name
 
-            viewModel.docking.pharmacophoreConstraints.append(def)
-            groupID += 1
+            proposed.append(def)
         }
-        viewModel.pushToRenderer()
+        if viewModel.applyConstraints(proposed) { dismiss() } else { errorMessage = viewModel.workspace.statusMessage }
     }
 
     // =========================================================================

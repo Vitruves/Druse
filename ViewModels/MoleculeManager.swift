@@ -4,11 +4,30 @@
 import SwiftUI
 
 /// Molecule loading, preparation, and editing state extracted from AppViewModel.
-/// Value type — stored as a property on @Observable AppViewModel.
-struct MoleculeManager {
+/// `@Observable` reference type so SwiftUI tracks access per leaf property.
+@Observable
+final class MoleculeManager {
+    /// Notified when `surfaceMolecule` identity changes (protein or fallback ligand replaced).
+    @ObservationIgnored var onSurfaceMoleculeChanged: (() -> Void)?
+
     // Molecules
-    var protein: Molecule?
-    var ligand: Molecule?
+    var protein: Molecule? {
+        didSet {
+            if (oldValue ?? ligand) !== (protein ?? ligand) {
+                onSurfaceMoleculeChanged?()
+            }
+        }
+    }
+    var ligand: Molecule? {
+        didSet {
+            if (protein ?? oldValue) !== (protein ?? ligand) {
+                onSurfaceMoleculeChanged?()
+            }
+        }
+    }
+
+    /// Show the receptor surface in a complex, or the ligand's surface in a ligand-only scene.
+    var surfaceMolecule: Molecule? { protein ?? ligand }
 
     // Preparation state
     var preparationReport: ProteinPreparation.PreparationReport?

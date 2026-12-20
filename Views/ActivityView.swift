@@ -12,6 +12,7 @@ import SwiftUI
 struct ActivityView: View {
     let width: CGFloat
     @Environment(AppViewModel.self) private var viewModel
+    @Environment(AssistantSession.self) private var assistantSession
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("ui.consoleOpen") private var showConsole = false
     @AppStorage(BottomPanel.storageKey) private var bottomPanel = BottomPanel.terminal
@@ -26,7 +27,12 @@ struct ActivityView: View {
                     ViewThatFits(in: .horizontal) {
                         statusLabel(operationText)
                         statusLabel(Self.compact(operationText))
-                        Color.clear.frame(width: 0)
+                        Text(operationText)
+                            .font(DS.Font.label.weight(isBusy ? .medium : .regular))
+                            .monospacedDigit()
+                            .foregroundStyle(isBusy ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -46,16 +52,18 @@ struct ActivityView: View {
                     ProgressView().controlSize(.mini)
                 }
 
-                Button(action: stopCurrentOperation) {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(DS.Font.body)
-                        .symbolRenderingMode(.hierarchical)
-                        .foregroundStyle(.secondary)
+                if let stopButtonHint {
+                    Button(action: stopCurrentOperation) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(DS.Font.body)
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help(stopButtonHint)
+                    .accessibilityLabel(stopButtonHint)
+                    .accessibilityIdentifier(AccessibilityID.statusStop)
                 }
-                .buttonStyle(.borderless)
-                .help(stopButtonHint)
-                .accessibilityLabel(stopButtonHint)
-                .accessibilityIdentifier(AccessibilityID.statusStop)
             }
         }
         .padding(.horizontal, DS.Space.m)
@@ -86,15 +94,11 @@ struct ActivityView: View {
     // MARK: - State
 
     private var isScreeningActive: Bool {
-        if case .idle = viewModel.docking.screeningState { return false }
-        return true
+        viewModel.docking.screeningTask != nil
     }
 
     private var isBusy: Bool {
-        viewModel.docking.isDocking || viewModel.docking.isBatchDocking || viewModel.molecules.isMinimizing
-            || viewModel.workspace.isGeneratingSurface || viewModel.workspace.isLoading || viewModel.workspace.isSearching
-            || isScreeningActive || viewModel.leadOpt.isGenerating || viewModel.leadOpt.isDocking
-            || viewModel.workspace.statusMessage.hasSuffix("...")
+        stopButtonHint != nil || viewModel.docking.specializedRun != nil
     }
 
     private var hasRecentError: Bool {
@@ -115,6 +119,7 @@ struct ActivityView: View {
             return "Docking · \(DockingProgress(docking).percentText)"
         }
         if isScreeningActive { return "Virtual screening" }
+        if let run = docking.specializedRun { return run }
         if viewModel.leadOpt.isGenerating { return "Generating analogs" }
         if viewModel.leadOpt.isDocking {
             let p = viewModel.leadOpt.dockingProgress
@@ -127,6 +132,11 @@ struct ActivityView: View {
             return message.isEmpty ? "Loading" : message
         }
         if viewModel.workspace.isSearching { return "Searching RCSB" }
+        if viewModel.pocketDetectionTask != nil { return "Detecting pockets" }
+        if assistantSession.isDownloadingPackages {
+            let pct = Int((assistantSession.packageDownloadProgress * 100).rounded())
+            return pct > 0 ? "Downloading packages · \(pct)%" : "Downloading packages"
+        }
         let message = viewModel.workspace.statusMessage
         if !message.isEmpty, message != "Ready" { return message }
         if let last = log.entries.last?.message, !last.isEmpty { return last }
@@ -151,6 +161,9 @@ struct ActivityView: View {
         if viewModel.leadOpt.isDocking, viewModel.leadOpt.dockingProgress.total > 0 {
             let p = viewModel.leadOpt.dockingProgress
             return Double(p.current) / Double(p.total)
+        }
+        if assistantSession.isDownloadingPackages, assistantSession.packageDownloadProgress > 0 {
+            return min(assistantSession.packageDownloadProgress, 1.0)
         }
         return nil
     }
@@ -218,7 +231,7 @@ struct ActivityView: View {
 
     // MARK: - Stop
 
-    private var stopButtonHint: String {
+    private var stopButtonHint: String? {
         if viewModel.docking.isBatchDocking { return "Stop batch docking" }
         if viewModel.docking.isDocking { return "Stop docking" }
         if isScreeningActive { return "Stop virtual screening" }
@@ -226,7 +239,10 @@ struct ActivityView: View {
         if viewModel.molecules.isMinimizing { return "Stop structure cleanup" }
         if viewModel.workspace.isGeneratingSurface { return "Stop surface generation" }
         if viewModel.workspace.isLoading { return "Cancel loading" }
-        return "Cancel current operation"
+        if viewModel.workspace.isSearching { return "Stop search" }
+        if viewModel.pocketDetectionTask != nil { return "Stop pocket detection" }
+        if assistantSession.isDownloadingPackages { return "Pause Drusio package download" }
+        return nil
     }
 
     private func stopCurrentOperation() {
@@ -239,16 +255,20 @@ struct ActivityView: View {
         } else if viewModel.leadOpt.isGenerating || viewModel.leadOpt.isDocking {
             viewModel.cancelLeadOptimization()
         } else if viewModel.molecules.isMinimizing {
-            viewModel.molecules.isMinimizing = false
+            viewModel.cancelPreparation()
         } else if viewModel.workspace.isGeneratingSurface {
-            viewModel.workspace.isGeneratingSurface = false
+            viewModel.cancelSurface()
         } else if viewModel.workspace.isLoading {
-            viewModel.workspace.isLoading = false
+            viewModel.cancelLoading()
+        } else if viewModel.workspace.isSearching {
+            viewModel.cancelSearch()
+        } else if viewModel.pocketDetectionTask != nil {
+            viewModel.cancelPocketDetection()
+        } else if assistantSession.isDownloadingPackages {
+            assistantSession.cancelPackageDownload()
+            return
         }
-        // Reset status for operations tracked only by statusMessage
-        if viewModel.workspace.statusMessage.hasSuffix("...") {
-            viewModel.workspace.statusMessage = "Cancelled"
-        }
+        viewModel.workspace.statusMessage = "Cancelled"
     }
 }
 
@@ -276,8 +296,6 @@ struct DockingProgress {
 
         let config = docking.dockingConfig
         switch config.searchMethod {
-        case .diffusionGuided:
-            summary = "Denoising step \(step)/\(total)"
         case .fragmentBased:
             summary = "Fragment step \(step)/\(total)"
         default:

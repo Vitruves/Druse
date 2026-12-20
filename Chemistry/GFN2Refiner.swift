@@ -114,6 +114,7 @@ enum GFN2Refiner {
     ) async throws -> GFN2RefinementResult {
         let n = atoms.count
         guard n >= 2 else { throw GFN2Error.tooFewAtoms }
+        await XTBMetalAccelerator.prepare(atomCount: n, solvated: solvation != .none, gradient: false)
 
         var positions = packPositions(atoms)
         var atomicNumbers = packAtomicNumbers(atoms)
@@ -151,63 +152,6 @@ enum GFN2Refiner {
         }.value
     }
 
-    // MARK: - Gradient
-
-    /// Compute GFN2-xTB energy and analytical nuclear gradients.
-    static func computeGradient(
-        atoms: [Atom],
-        totalCharge: Int = 0,
-        solvation: GFN2SolvationMode = .water
-    ) async throws -> (energy: GFN2RefinementResult, gradient: [SIMD3<Float>]) {
-        let n = atoms.count
-        guard n >= 2 else { throw GFN2Error.tooFewAtoms }
-
-        var positions = packPositions(atoms)
-        var atomicNumbers = packAtomicNumbers(atoms)
-        let solv = solvation.cConfig
-
-        return try await Task.detached(priority: .userInitiated) {
-            guard let result = druse_xtb_compute_gradient(
-                &positions, &atomicNumbers,
-                Int32(n), Int32(totalCharge), 50, solv
-            ) else {
-                throw GFN2Error.calculationFailed("gradient computation returned nil")
-            }
-            defer { druse_xtb_free_gradient_result(result) }
-
-            guard result.pointee.success else {
-                let msg = extractErrorMessage(result.pointee.errorMessage)
-                throw GFN2Error.calculationFailed(msg)
-            }
-
-            let charges = Array(UnsafeBufferPointer(
-                start: result.pointee.charges, count: n))
-            let gradFlat = Array(UnsafeBufferPointer(
-                start: result.pointee.gradient, count: 3 * n))
-
-            // Convert flat gradient to SIMD3 array
-            var grad = [SIMD3<Float>]()
-            grad.reserveCapacity(n)
-            for i in 0..<n {
-                grad.append(SIMD3(gradFlat[3*i], gradFlat[3*i+1], gradFlat[3*i+2]))
-            }
-
-            let res = GFN2RefinementResult(
-                totalEnergy: result.pointee.totalEnergy,
-                electronicEnergy: result.pointee.electronicEnergy,
-                repulsionEnergy: result.pointee.repulsionEnergy,
-                dispersionEnergy: result.pointee.dispersionEnergy,
-                solvationEnergy: result.pointee.solvationEnergy,
-                charges: charges,
-                optimizedPositions: nil,
-                converged: result.pointee.converged,
-                steps: 0,
-                gradientNorm: result.pointee.gradientNorm
-            )
-            return (res, grad)
-        }.value
-    }
-
     // MARK: - Geometry Optimization
 
     /// Optimize molecular geometry using GFN2-xTB L-BFGS.
@@ -233,6 +177,7 @@ enum GFN2Refiner {
     ) async throws -> GFN2RefinementResult {
         let n = atoms.count
         guard n >= 2 else { throw GFN2Error.tooFewAtoms }
+        await XTBMetalAccelerator.prepare(atomCount: n, solvated: solvation != .none, gradient: true)
 
         var positions = packPositions(atoms)
         var atomicNumbers = packAtomicNumbers(atoms)

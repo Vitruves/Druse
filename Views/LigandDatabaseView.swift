@@ -15,6 +15,7 @@ struct LigandDatabaseView: View {
     @State private var inputCheck: LigandDescriptors?? = nil
     @State private var lastAddedName: String?
     @State private var libraryFilter: String = ""
+    @State private var preparingEntryIDs: Set<UUID> = []
 
     private var db: LigandDatabase { viewModel.ligandDB }
 
@@ -69,7 +70,7 @@ struct LigandDatabaseView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.borderless)
-                        .help("Remove ligand from view and database")
+                        .help("Unload ligand (keep in database)")
                         .accessibilityLabel("Remove active ligand")
                         .accessibilityIdentifier(AccessibilityID.ligClearLigand)
                     }
@@ -146,18 +147,18 @@ struct LigandDatabaseView: View {
                         text: $smilesInput,
                         placeholder: "Paste SMILES…",
                         font: .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular),
-                        onSubmit: { if !trimmedInput.isEmpty { addFromSMILES() } }
+                        onSubmit: { if !trimmedInput.isEmpty { addAndPrepareFromSMILES() } }
                     )
                     .accessibilityLabel("SMILES")
                     .accessibilityIdentifier(AccessibilityID.ligSmilesField)
 
-                    Button(action: addFromSMILES) {
-                        Label("Add", systemImage: "plus")
+                    Button(action: addAndPrepareFromSMILES) {
+                        Label("Add & Prepare", systemImage: "wand.and.stars")
                     }
-                    .buttonStyle(DSSecondaryButtonStyle(fullWidth: false))
+                    .buttonStyle(DSPrimaryButtonStyle(fullWidth: false))
                     .fixedSize()
-                    .disabled(trimmedInput.isEmpty)
-                    .help("Add this SMILES to the ligand library (↩ in the field)")
+                    .disabled(trimmedInput.isEmpty || db.preparation.isRunning)
+                    .help("Add this SMILES and prepare 3D coordinates at pH \(String(format: "%.1f", db.preparation.settings.pH)) (↩)")
                     .accessibilityIdentifier(AccessibilityID.ligAddSmiles)
                 }
 
@@ -170,8 +171,8 @@ struct LigandDatabaseView: View {
                 // cross-fading in a VStack overlap while the removed one
                 // animates out, garbling both lines of text.
                 PanelHint(
-                    text: lastAddedName.map { "Added \($0) to the library — prepare it in the Manager before docking." }
-                        ?? "New compounds are added unprepared — run Prepare in the Manager before docking.",
+                    text: lastAddedName.map { "Added \($0) — preparing 3D coordinates at pH \(String(format: "%.1f", db.preparation.settings.pH))." }
+                        ?? "Adds and prepares the dominant protonation state & 3D conformers automatically.",
                     icon: lastAddedName == nil ? "info.circle" : "checkmark.circle.fill",
                     color: lastAddedName == nil ? .secondary : DS.Color.success
                 )
@@ -179,7 +180,7 @@ struct LigandDatabaseView: View {
             .task(id: lastAddedName) {
                 // Restartable: each new add cancels the previous dismissal.
                 guard lastAddedName != nil else { return }
-                try? await Task.sleep(for: .seconds(2.5))
+                try? await Task.sleep(for: .seconds(3.0))
                 guard !Task.isCancelled else { return }
                 lastAddedName = nil
             }
@@ -222,12 +223,20 @@ struct LigandDatabaseView: View {
                     }
                 }
             }
-            TextField("Name (optional, default \(defaultName))", text: $nameInput)
-                .textFieldStyle(.roundedBorder)
-                .font(DS.Font.label)
-                .onSubmit { addFromSMILES() }
-                .accessibilityLabel("Ligand name")
-                .help("Library name for this compound; leave empty to use \(defaultName)")
+            HStack(spacing: DS.Space.s) {
+                TextField("Name (optional, default \(defaultName))", text: $nameInput)
+                    .textFieldStyle(.roundedBorder)
+                    .font(DS.Font.label)
+                    .onSubmit { addAndPrepareFromSMILES() }
+                    .accessibilityLabel("Ligand name")
+                    .help("Library name for this compound; leave empty to use \(defaultName)")
+
+                Button("Add Only") { addFromSMILESOnly() }
+                    .buttonStyle(DSSecondaryButtonStyle(fullWidth: false))
+                    .fixedSize()
+                    .disabled(trimmedInput.isEmpty)
+                    .help("Add without running 3D preparation")
+            }
         }
     }
 
@@ -287,10 +296,11 @@ struct LigandDatabaseView: View {
                 .help("Open the Ligand Database window (⌘L)")
                 .accessibilityIdentifier(AccessibilityID.ligOpenManager)
 
-                PanelChoiceGrid(columns: 2) {
+                PanelButtonGrid(columns: 2) {
                     Button {
-                        db.save()
-                        viewModel.log.success("Saved \(db.count) ligands", category: .molecule)
+                        if db.save() {
+                            viewModel.log.success("Saved \(db.count) ligands", category: .molecule)
+                        }
                     } label: {
                         Label("Save", systemImage: "square.and.arrow.down")
                     }
@@ -311,30 +321,7 @@ struct LigandDatabaseView: View {
     }
 
     private var librarySearchField: some View {
-        HStack(spacing: DS.Space.xs) {
-            Image(systemName: "magnifyingglass")
-                .font(DS.Font.secondary)
-                .foregroundStyle(.tertiary)
-            TextField("Filter by name or SMILES", text: $libraryFilter)
-                .textFieldStyle(.plain)
-                .font(DS.Font.label)
-            if !libraryFilter.isEmpty {
-                Button { libraryFilter = "" } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(DS.Font.secondary)
-                        .foregroundStyle(.tertiary)
-                }
-                .buttonStyle(.borderless)
-                .help("Clear filter")
-                .accessibilityLabel("Clear filter")
-            }
-        }
-        .padding(.horizontal, DS.Space.m)
-        .frame(height: DS.Size.buttonHeight)
-        .background(
-            RoundedRectangle(cornerRadius: DS.Radius.s, style: .continuous)
-                .fill(DS.Color.controlFill)
-        )
+        DSSearchField(text: $libraryFilter, prompt: "Filter by name or SMILES")
     }
 
     @ViewBuilder
@@ -365,7 +352,7 @@ struct LigandDatabaseView: View {
     private func libraryRow(_ entry: LigandEntry, index: Int) -> some View {
         let isActive = viewModel.activeLigandEntryID == entry.id
             || (viewModel.activeLigandEntryID == nil && viewModel.molecules.ligand?.name == entry.name)
-        let canUse = !entry.atoms.isEmpty
+        let canUse = entry.hasPreparedStructure
 
         HStack(spacing: DS.Space.m) {
             // Mini depiction so compounds are recognisable by shape, not only by name.
@@ -397,24 +384,39 @@ struct LigandDatabaseView: View {
 
             Spacer(minLength: DS.Space.xs)
 
-            statusTag(entry)
+            if preparingEntryIDs.contains(entry.id) {
+                ProgressView()
+                    .controlSize(.mini)
+                    .help("Preparing \(entry.name)…")
+            } else if !canUse {
+                statusTag(entry)
+                Button {
+                    prepareInline(entry)
+                } label: {
+                    Label("Prepare", systemImage: "wand.and.stars")
+                        .font(DS.Font.secondary.weight(.medium))
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(DS.Color.accent)
+                .disabled(entry.smiles.isEmpty || db.preparation.isRunning)
+                .help("Prepare \(entry.name) at pH \(String(format: "%.1f", db.preparation.settings.pH))")
+                .accessibilityIdentifier(AccessibilityID.ligUseEntry(index))
+            } else {
+                statusTag(entry)
 
-            Button {
-                useAsLigand(entry)
-            } label: {
-                Text(isActive ? "Active" : "Use")
-                    .font(DS.Font.secondary.weight(.medium))
-                    .frame(minWidth: 36)
+                Button {
+                    useAsLigand(entry)
+                } label: {
+                    Text(isActive ? "Active" : "Use")
+                        .font(DS.Font.secondary.weight(.medium))
+                        .frame(minWidth: 36)
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(isActive ? DS.Color.ligand : DS.Color.accent)
+                .disabled(isActive)
+                .help(isActive ? "This is the active ligand" : "Use \(entry.name) as the docking ligand")
+                .accessibilityIdentifier(AccessibilityID.ligUseEntry(index))
             }
-            .buttonStyle(.borderless)
-            // An explicit tint overrides the disabled dimming, so only tint
-            // buttons that can actually be pressed.
-            .foregroundStyle(isActive ? DS.Color.ligand : canUse ? DS.Color.accent : Color.secondary.opacity(0.5))
-            .disabled(isActive || !canUse)
-            .help(isActive ? "This is the active ligand"
-                  : canUse ? "Use \(entry.name) as the docking ligand"
-                  : "Prepare \(entry.name) in the Manager first")
-            .accessibilityIdentifier(AccessibilityID.ligUseEntry(index))
         }
         .padding(.horizontal, DS.Space.s)
         .padding(.vertical, DS.Space.xs)
@@ -477,7 +479,22 @@ struct LigandDatabaseView: View {
 
     // MARK: - Actions
 
-    private func addFromSMILES() {
+    private func addAndPrepareFromSMILES() {
+        let smiles = trimmedInput
+        guard !smiles.isEmpty else { return }
+        let typedName = nameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = typedName.isEmpty ? defaultName : typedName
+        db.addFromSMILES(smiles, name: name)
+        let added = db.entries.last
+        smilesInput = ""
+        nameInput = ""
+        lastAddedName = name
+        if let entry = added {
+            prepareInline(entry, activateWhenDone: viewModel.molecules.ligand == nil)
+        }
+    }
+
+    private func addFromSMILESOnly() {
         let smiles = trimmedInput
         guard !smiles.isEmpty else { return }
         let typedName = nameInput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -488,9 +505,24 @@ struct LigandDatabaseView: View {
         lastAddedName = name
     }
 
+    private func prepareInline(_ entry: LigandEntry, activateWhenDone: Bool = false) {
+        let id = entry.id
+        preparingEntryIDs.insert(id)
+        let run = db.preparation.prepare([entry], mode: .dominant)
+        Task {
+            _ = await run.value
+            preparingEntryIDs.remove(id)
+            if activateWhenDone,
+               let prepared = db.entries.first(where: { $0.id == id }),
+               prepared.hasPreparedStructure {
+                useAsLigand(prepared)
+            }
+        }
+    }
+
     private func useAsLigand(_ entry: LigandEntry) {
-        guard !entry.atoms.isEmpty else {
-            viewModel.log.warn("\(entry.name) has no 3D coordinates — prepare it first", category: .molecule)
+        guard entry.hasPreparedStructure else {
+            viewModel.log.warn("\(entry.name) needs a prepared 3D structure — prepare it first", category: .molecule)
             return
         }
         let mol = Molecule(name: entry.name, atoms: entry.atoms, bonds: entry.bonds, title: entry.smiles, smiles: entry.smiles)

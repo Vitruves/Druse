@@ -86,6 +86,7 @@ final class DruseInterpreter {
             ligandCommands(),
             dockingCommands(),
             analysisCommands(),
+            qsarCommands(),
             exportCommands(),
             leadOptimizationCommands(),
             viewCommands(),
@@ -228,16 +229,24 @@ final class DruseInterpreter {
     /// Finds the command for a statement, binds its arguments and options to a form, and runs it.
     private func dispatch(_ statement: ScriptCommand) async throws {
         guard let command = command(named: statement.verb) else {
-            var message = "unknown command '\(statement.verb)'"
-            if let hint = ConsoleSuggest.closest(statement.verb, in: commands.map(\.name)) {
-                message += " — did you mean '\(hint)'?"
-            } else {
-                message += " — type 'help' for the list of commands"
-            }
-            throw ConsoleError(message, at: statement.location)
+            throw ConsoleError(unknownCommandMessage(for: statement.verb), at: statement.location)
+        }
+        // `<command> --help` / `<command> -h` / `<command> <subcmd> --help` shows help intuitively.
+        if command.name != "help",
+           statement.arguments.contains(where: { !$0.isQuoted && ($0.text == "--help" || $0.text == "-h") }) {
+            let subWords = statement.arguments
+                .filter { !$0.isQuoted && $0.text != "--help" && $0.text != "-h" }
+                .map { $0.text.lowercased() }
+            let path = command.forms
+                .map(\.path)
+                .filter { !$0.isEmpty && subWords.starts(with: $0) }
+                .max { $0.count < $1.count } ?? []
+            emit(.output, ConsoleHelp.detail(command, path: path, style: textStyle))
+            return
         }
         let substituted = try substitute(statement)
-        let (form, values) = try ConsoleBinder.bind(substituted, to: command, baseDirectory: currentDirectory)
+        let snapshot = ConsoleCompletionSnapshot.from(viewModel: viewModel)
+        let (form, values) = try ConsoleBinder.bind(substituted, to: command, baseDirectory: currentDirectory, snapshot: snapshot)
         if form.isGUIOnly && mode == .headless {
             emit(.warning, "'\(ConsoleBinder.display(command, form))' only affects the 3D view — ignored in headless mode")
             return
@@ -248,6 +257,61 @@ final class DruseInterpreter {
         currentStatement = task
         defer { currentStatement = nil }
         try await task.value
+    }
+
+    /// Actionable message for an unknown verb: closest typo match, common synonym, or `apropos` hits.
+    private func unknownCommandMessage(for verb: String) -> String {
+        let lower = verb.lowercased()
+        var message = "unknown command '\(verb)'"
+        if let hint = ConsoleSuggest.closest(lower, in: commands.map(\.name)) {
+            message += " — did you mean '\(hint)'?"
+            return message
+        }
+        let synonyms: [String: String] = [
+            "download": "fetch <PDBID>",
+            "get": "fetch <PDBID>",
+            "open": "load <file>  or  project open <dir>",
+            "import": "load <file>  or  ligand load <file>",
+            "save": "project save <dir>  or  export …",
+            "write": "export …",
+            "delete": "residue remove …  or  ligand remove …",
+            "remove": "residue remove …  or  ligand remove …",
+            "rm": "ligand remove …  or  residue remove …",
+            "ls": "status, chain list, ligand list, pocket list",
+            "list": "chain list, ligand list, pocket list, results",
+            "info": "status, protein info, ligand show <name>",
+            "prepare": "prep  or  ligand prep <ligands>",
+            "protonate": "prep protonate",
+            "minimize": "prep minimize",
+            "charges": "prep charges",
+            "smiles": "ligand smiles \"…\"",
+            "search": "apropos <word>",
+            "find": "apropos <word>",
+            "quit": "exit",
+            "cls": "clear"
+        ]
+        if let suggestion = synonyms[lower] {
+            message += " — try '\(suggestion)'"
+            return message
+        }
+        // Fallback: search subcommand names and summaries so users discover the right verb.
+        var related: [(String, String)] = []
+        for cmd in commands {
+            for form in cmd.forms {
+                if form.path.contains(lower) || form.summary.lowercased().contains(lower) {
+                    related.append((ConsoleBinder.display(cmd, form), form.summary))
+                    break
+                }
+            }
+            if related.count >= 3 { break }
+        }
+        if !related.isEmpty {
+            message += "\n  related commands:\n" + related.map { "    \($0.0) — \($0.1)" }.joined(separator: "\n")
+            message += "\n  hint: type 'help' for all commands or 'apropos \(verb)' to search"
+        } else {
+            message += " — type 'help' for all commands or 'apropos <word>' to search"
+        }
+        return message
     }
 
     /// Runs an assignment through the registry's `set` command, which validates session
@@ -293,6 +357,11 @@ final class DruseInterpreter {
         if vm.docking.screeningState.isActive {
             vm.cancelScreening()
         }
+        vm.cancelPreparation()
+        vm.cancelLoading()
+        vm.cancelPocketDetection()
+        vm.cancelSurface()
+        vm.qsar.cancelActiveTask()
     }
 
     // MARK: - Variables
@@ -359,11 +428,20 @@ final class DruseInterpreter {
 
     // MARK: - Completion
 
-    /// Structured completions for the word at the end of `line` (registry words, `$variables`
-    /// and file paths relative to the current directory), for rich UIs such as the in-app popup.
+    /// True while this interpreter serves an interactive terminal REPL (offers `exit`/`quit`).
+    var isInteractiveREPL = false
+
+    /// Structured completions for the word at the end of `line` (registry words, `$variables`,
+    /// live workspace ligands/proteins/chains/residues/pockets/poses, and file paths),
+    /// for both the in-app popup and the headless REPL.
     func completionCandidates(for line: String) -> [ConsoleCompletion] {
-        ConsoleCompleter(commands: commands, variables: variables, directory: currentDirectory)
-            .completions(for: line)
+        ConsoleCompleter(
+            commands: commands,
+            variables: variables,
+            directory: currentDirectory,
+            snapshot: ConsoleCompletionSnapshot.from(viewModel: viewModel),
+            includeREPLCommands: isInteractiveREPL
+        ).completions(for: line)
     }
 
     /// Plain variant of `completionCandidates(for:)`: each candidate as the full completed line.

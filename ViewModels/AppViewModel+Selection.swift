@@ -41,13 +41,11 @@ extension AppViewModel {
                     let adjustedIdx = idx - (molecules.protein?.atoms.count ?? 0)
                     if adjustedIdx >= 0, let resIdx = lig.residueIndex(forAtom: adjustedIdx) {
                         let offset = molecules.protein?.atoms.count ?? 0
-                        if toggle && workspace.selectedResidueIndices.contains(resIdx) {
-                            workspace.selectedResidueIndices.remove(resIdx)
-                            let resAtoms = Set(lig.residues[resIdx].atomIndices.map { $0 + offset })
-                            workspace.selectedAtomIndices.subtract(resAtoms)
+                        let atoms = Set(lig.residues[resIdx].atomIndices.map { $0 + offset })
+                        if toggle && atoms.isSubset(of: workspace.selectedAtomIndices) {
+                            workspace.selectedAtomIndices.subtract(atoms)
                         } else {
-                            workspace.selectedResidueIndices.insert(resIdx)
-                            workspace.selectedAtomIndices.formUnion(lig.residues[resIdx].atomIndices.map { $0 + offset })
+                            workspace.selectedAtomIndices.formUnion(atoms)
                         }
                     }
                 }
@@ -73,23 +71,21 @@ extension AppViewModel {
     }
 
     func focusOnAtom(_ atomIndex: Int) {
-        let allAtoms = (molecules.protein?.atoms ?? []) + (molecules.ligand?.atoms ?? [])
-        guard atomIndex < allAtoms.count else {
-            log.debug("[Selection] focusOnAtom skipped: index \(atomIndex) out of range (\(allAtoms.count) atoms)", category: .selection)
+        guard let target = atom(at: atomIndex) else {
+            let total = (molecules.protein?.atoms.count ?? 0) + (molecules.ligand?.atoms.count ?? 0)
+            log.debug("[Selection] focusOnAtom skipped: index \(atomIndex) out of range (\(total) atoms)", category: .selection)
             return
         }
-        renderer?.camera.focusOnPoint(allAtoms[atomIndex].position)
-        renderer?.setNeedsRedraw()
+        renderer?.focusOnPoint(target.position)
     }
 
     // MARK: - Extended Selection
 
     /// Double-click: select the entire chain that the atom belongs to.
     func selectChainOfAtom(_ atomIndex: Int) {
-        let allAtoms = (molecules.protein?.atoms ?? []) + (molecules.ligand?.atoms ?? [])
-        guard atomIndex < allAtoms.count else { return }
-        let chainID = allAtoms[atomIndex].chainID
-        selectChain(chainID)
+        guard let target = atom(at: atomIndex) else { return }
+        let chainID = target.chainID
+        selectChain(chainID, ligandOnly: atomIndex >= (molecules.protein?.atoms.count ?? 0))
     }
 
     /// Invert the current selection: deselect what's selected, select what wasn't.
@@ -189,6 +185,21 @@ extension AppViewModel {
         log.info("Render mode → \(mode.rawValue)", category: .render)
     }
 
+    func setColorScheme(_ scheme: WorkspaceState.MoleculeColorScheme) {
+        workspace.colorScheme = scheme
+        workspace.uniformProteinColor = scheme.proteinColor
+        workspace.ligandCarbonColor = nil
+        workspace.ligandColorCarbonsOnly = true
+        pushToRenderer()
+    }
+
+    func setLigandCarbonColor(_ color: SIMD3<Float>) {
+        let schemeColor = workspace.colorScheme.ligandCarbon ?? WorkspaceState.cpkCarbon
+        workspace.ligandCarbonColor = color == schemeColor ? nil : color
+        workspace.ligandColorCarbonsOnly = true
+        pushToRenderer()
+    }
+
     func setLigandRenderMode(_ mode: RenderMode) {
         workspace.ligandRenderMode = mode
         pushToRenderer()
@@ -205,6 +216,12 @@ extension AppViewModel {
         workspace.useDirectionalLighting.toggle()
         renderer?.lightingMode = workspace.useDirectionalLighting ? 1 : 0
         log.info("Directional lighting \(workspace.useDirectionalLighting ? "on" : "off")", category: .render)
+    }
+
+    func setDepthCueing(_ enabled: Bool) {
+        workspace.depthCueing = enabled
+        renderer?.depthCueing = enabled
+        log.info("Depth cueing \(enabled ? "on" : "off")", category: .render)
     }
 
     // MARK: - Box Selection
@@ -228,7 +245,6 @@ extension AppViewModel {
                 if let lig = molecules.ligand {
                     let adjustedIdx = idx - proteinOffset
                     if adjustedIdx >= 0, let resIdx = lig.residueIndex(forAtom: adjustedIdx) {
-                        workspace.selectedResidueIndices.insert(resIdx)
                         workspace.selectedAtomIndices.formUnion(
                             lig.residues[resIdx].atomIndices.map { $0 + proteinOffset }
                         )
@@ -245,7 +261,11 @@ extension AppViewModel {
             log.info("Selected \(count) atom\(count == 1 ? "" : "s") by box selection", category: .molecule)
             workspace.statusMessage = "\(count) atom\(count == 1 ? "" : "s") selected"
         } else {
-            let count = workspace.selectedResidueIndices.count
+            let offset = molecules.protein?.atoms.count ?? 0
+            let ligandResidues = Set(workspace.selectedAtomIndices.compactMap { idx in
+                idx >= offset ? molecules.ligand?.residueIndex(forAtom: idx - offset) : nil
+            })
+            let count = workspace.selectedResidueIndices.count + ligandResidues.count
             log.info("Selected \(count) residue\(count == 1 ? "" : "s") by box selection", category: .molecule)
             workspace.statusMessage = "\(count) residue\(count == 1 ? "" : "s") selected"
         }
@@ -254,14 +274,28 @@ extension AppViewModel {
     // MARK: - Molecular Surface
 
     func toggleSurface() {
-        workspace.showSurface.toggle()
-        log.info("Surface \(workspace.showSurface ? "enabled" : "disabled")", category: .render)
-        if workspace.showSurface {
+        setSurfaceVisible(!workspace.showSurface)
+    }
+
+    func setSurfaceVisible(_ visible: Bool) {
+        guard visible != workspace.showSurface else { return }
+        if visible {
+            guard molecules.surfaceMolecule != nil else { return }
+            workspace.showSurface = true
             generateSurface()
         } else {
-            workspace.surfaceLegend = nil
-            renderer?.clearSurfaceMesh()
+            cancelSurface()
         }
+        log.info("Surface \(visible ? "enabled" : "disabled")", category: .render)
+    }
+
+    func cancelSurface() {
+        surfaceTask?.cancel()
+        surfaceTask = nil
+        workspace.isGeneratingSurface = false
+        workspace.showSurface = false
+        workspace.surfaceLegend = nil
+        renderer?.clearSurfaceMesh()
     }
 
     func setSurfaceColorMode(_ mode: SurfaceColorMode) {
@@ -281,39 +315,32 @@ extension AppViewModel {
     }
 
     func generateSurface() {
-        guard let prot = molecules.protein, let renderer else {
-            log.debug("[Surface] generateSurface skipped: no protein or renderer", category: .selection)
-            return
-        }
+        guard let molecule = molecules.surfaceMolecule, let renderer else { return }
+        surfaceTask?.cancel()
         workspace.isGeneratingSurface = true
         workspace.statusMessage = "Generating surface..."
+        let settings = currentSurfaceSettings()
 
-        Task {
-            // Auto-compute charges for electrostatic surface if not yet available
-            if workspace.surfaceColorMode == .esp {
-                let hasCharges = prot.atoms.contains { abs($0.charge) > 0.0001 }
-                if !hasCharges {
-                    workspace.statusMessage = "Computing charges for electrostatic surface..."
-                    let calculator = EEMChargeCalculator(device: renderer.device)
-                    if let charges = try? await calculator.computeCharges(
-                        atoms: prot.atoms, bonds: prot.bonds, totalCharge: 0
-                    ) {
-                        for i in 0..<min(charges.count, prot.atoms.count) {
-                            molecules.protein?.atoms[i].charge = charges[i]
-                        }
-                        // Apply formal charge fallback for any atoms still uncharged
-                        if var atoms = molecules.protein?.atoms {
-                            atoms = applyElectrostaticFallback(to: atoms)
-                            molecules.protein?.atoms = atoms
-                        }
-                        log.info("Auto-computed EEM charges for electrostatic surface", category: .molecule)
-                    }
+        surfaceTask = Task {
+            defer {
+                if !Task.isCancelled {
+                    workspace.isGeneratingSurface = false
+                    surfaceTask = nil
                 }
             }
-
-            guard let prot = molecules.protein else {
-                workspace.isGeneratingSurface = false
-                return
+            guard !Task.isCancelled else { return }
+            var atoms = molecule.atoms
+            if settings.colorMode == .esp, !atoms.contains(where: { abs($0.charge) > 0.0001 }) {
+                workspace.statusMessage = "Computing charges for electrostatic surface..."
+                let result = await ProteinPreparation.assignPartialCharges(
+                    atoms: atoms, bonds: molecule.bonds, method: .eem, device: renderer.device)
+                guard !Task.isCancelled, molecules.surfaceMolecule === molecule else { return }
+                if result.assigned {
+                    atoms = result.atoms
+                    // A ligand preview must not modify the input ligand.
+                    if molecule === molecules.protein { molecule.atoms = atoms }
+                    log.info("Auto-computed EEM charges for electrostatic surface", category: .molecule)
+                }
             }
 
             if workspace.surfaceGenerator == nil {
@@ -323,36 +350,31 @@ extension AppViewModel {
                 )
             }
             guard let gen = workspace.surfaceGenerator else {
-                workspace.isGeneratingSurface = false
-                log.error("Failed to create surface generator", category: .molecule)
+                surfaceFailed("Failed to create surface generator")
                 return
             }
 
-            let settings = currentSurfaceSettings()
-            let atoms = prot.atoms.filter { $0.element != .H }
-            // Runs off the main actor (grid + marching cubes + prefix sum on large proteins).
-            let result = await gen.generateSurface(atoms: atoms, settings: settings)
+            let result = await gen.generateSurface(atoms: atoms.filter { $0.element != .H }, settings: settings)
+            // A newer request, a different structure or a closed surface supersedes this mesh.
+            guard !Task.isCancelled, workspace.showSurface, molecules.surfaceMolecule === molecule,
+                  currentSurfaceSettings() == settings else { return }
 
-            // The surface was hidden meanwhile, or a newer request with different settings
-            // is in flight: drop this result instead of overwriting the newer state.
-            guard workspace.showSurface else {
-                workspace.isGeneratingSurface = false
+            guard let result else {
+                surfaceFailed("Surface generation failed")
                 return
             }
-            guard currentSurfaceSettings() == settings else { return }
-
-            if let result {
-                renderer.updateSurfaceMesh(result)
-                workspace.surfaceLegend = result.legend
-                log.success("Surface: \(result.vertexCount) vertices, \(result.indexCount / 3) triangles", category: .molecule)
-                workspace.statusMessage = "Surface generated"
-            } else {
-                workspace.surfaceLegend = nil
-                log.error("Surface generation failed", category: .molecule)
-                workspace.statusMessage = "Surface failed"
-            }
-            workspace.isGeneratingSurface = false
+            renderer.surfaceOpacity = workspace.surfaceOpacity
+            renderer.updateSurfaceMesh(result)
+            workspace.surfaceLegend = result.legend
+            log.success("Surface: \(result.vertexCount) vertices, \(result.indexCount / 3) triangles", category: .molecule)
+            workspace.statusMessage = "Surface generated"
         }
+    }
+
+    private func surfaceFailed(_ message: String) {
+        cancelSurface()
+        log.error(message, category: .render)
+        workspace.statusMessage = message
     }
 
     private func currentSurfaceSettings() -> SurfaceGenerator.Settings {
@@ -366,18 +388,18 @@ extension AppViewModel {
 
     // MARK: - Context Menu Actions
 
-    func selectChain(_ chainID: String) {
+    func selectChain(_ chainID: String, ligandOnly: Bool = false) {
         workspace.selectedAtomIndices.removeAll()
         workspace.selectedResidueIndices.removeAll()
 
-        if let prot = molecules.protein {
+        if !ligandOnly, let prot = molecules.protein {
             let indices = prot.atomIndices(forChainID: chainID)
             workspace.selectedAtomIndices.formUnion(indices)
             if let chain = prot.chains.first(where: { $0.id == chainID }) {
                 workspace.selectedResidueIndices.formUnion(chain.residueIndices)
             }
         }
-        if let lig = molecules.ligand {
+        if ligandOnly, let lig = molecules.ligand {
             let offset = molecules.protein?.atoms.count ?? 0
             let indices = lig.atomIndices(forChainID: chainID).map { $0 + offset }
             workspace.selectedAtomIndices.formUnion(indices)
@@ -514,19 +536,25 @@ extension AppViewModel {
     func removeSelection() {
         guard !workspace.selectedAtomIndices.isEmpty else { return }
         let removedCount = workspace.selectedAtomIndices.count
+        // Capture original protein atom count BEFORE mutating molecules.protein so ligand offsets stay aligned.
+        let originalProteinCount = molecules.protein?.atoms.count ?? 0
 
         if let prot = molecules.protein {
-            let keepAtoms = prot.atoms.filter { !workspace.selectedAtomIndices.contains($0.id) }
-            if keepAtoms.count < prot.atoms.count {
+            let protRemovePositions = Set(workspace.selectedAtomIndices.filter { $0 >= 0 && $0 < originalProteinCount })
+            if !protRemovePositions.isEmpty {
                 var newAtoms: [Atom] = []
+                newAtoms.reserveCapacity(prot.atoms.count - protRemovePositions.count)
                 var indexMap: [Int: Int] = [:]
-                for atom in keepAtoms {
-                    indexMap[atom.id] = newAtoms.count
+                indexMap.reserveCapacity(prot.atoms.count - protRemovePositions.count)
+                for (oldIdx, atom) in prot.atoms.enumerated() where !protRemovePositions.contains(oldIdx) {
+                    let newIdx = newAtoms.count
+                    indexMap[oldIdx] = newIdx
                     newAtoms.append(Atom(
-                        id: newAtoms.count, element: atom.element, position: atom.position,
+                        id: newIdx, element: atom.element, position: atom.position,
                         name: atom.name, residueName: atom.residueName, residueSeq: atom.residueSeq,
                         chainID: atom.chainID, charge: atom.charge, formalCharge: atom.formalCharge,
-                        isHetAtom: atom.isHetAtom, occupancy: atom.occupancy, tempFactor: atom.tempFactor
+                        isHetAtom: atom.isHetAtom, occupancy: atom.occupancy, tempFactor: atom.tempFactor,
+                        altLoc: atom.altLoc, insertionCode: atom.insertionCode
                     ))
                 }
                 var newBonds: [Bond] = []
@@ -535,28 +563,31 @@ extension AppViewModel {
                         newBonds.append(Bond(id: newBonds.count, atomIndex1: a, atomIndex2: b, order: bond.order))
                     }
                 }
-                molecules.protein = Molecule(name: prot.name, atoms: newAtoms, bonds: newBonds, title: prot.title)
-                molecules.protein?.secondaryStructureAssignments = prot.secondaryStructureAssignments
+                let updatedProt = Molecule(name: prot.name, atoms: newAtoms, bonds: newBonds, title: prot.title)
+                updatedProt.secondaryStructureAssignments = prot.secondaryStructureAssignments
+                molecules.protein = updatedProt
             }
         }
 
         if let lig = molecules.ligand {
-            let offset = molecules.protein?.atoms.count ?? 0
-            let ligRemoveIDs = Set(workspace.selectedAtomIndices.compactMap { idx -> Int? in
-                let adj = idx - offset
-                return adj >= 0 && adj < lig.atoms.count ? lig.atoms[adj].id : nil
+            let ligRemovePositions = Set(workspace.selectedAtomIndices.compactMap { idx -> Int? in
+                let adj = idx - originalProteinCount
+                return adj >= 0 && adj < lig.atoms.count ? adj : nil
             })
-            if !ligRemoveIDs.isEmpty {
-                let keepAtoms = lig.atoms.filter { !ligRemoveIDs.contains($0.id) }
+            if !ligRemovePositions.isEmpty {
                 var newAtoms: [Atom] = []
+                newAtoms.reserveCapacity(lig.atoms.count - ligRemovePositions.count)
                 var indexMap: [Int: Int] = [:]
-                for atom in keepAtoms {
-                    indexMap[atom.id] = newAtoms.count
+                indexMap.reserveCapacity(lig.atoms.count - ligRemovePositions.count)
+                for (oldIdx, atom) in lig.atoms.enumerated() where !ligRemovePositions.contains(oldIdx) {
+                    let newIdx = newAtoms.count
+                    indexMap[oldIdx] = newIdx
                     newAtoms.append(Atom(
-                        id: newAtoms.count, element: atom.element, position: atom.position,
+                        id: newIdx, element: atom.element, position: atom.position,
                         name: atom.name, residueName: atom.residueName, residueSeq: atom.residueSeq,
                         chainID: atom.chainID, charge: atom.charge, formalCharge: atom.formalCharge,
-                        isHetAtom: atom.isHetAtom
+                        isHetAtom: atom.isHetAtom, occupancy: atom.occupancy, tempFactor: atom.tempFactor,
+                        altLoc: atom.altLoc, insertionCode: atom.insertionCode
                     ))
                 }
                 var newBonds: [Bond] = []
@@ -578,23 +609,20 @@ extension AppViewModel {
         workspace.selectedAtomIndices.removeAll()
         workspace.selectedResidueIndices.removeAll()
         workspace.selectedAtomIndex = nil
+        workspace.hiddenAtomIndices.removeAll()
+        workspace.residueSubsets.removeAll()
         pushToRenderer()
         log.success("Removed \(removedCount) atoms", category: .molecule)
         workspace.statusMessage = "\(removedCount) atoms removed"
     }
 
     func centerOnSelection() {
-        let allAtoms = (molecules.protein?.atoms ?? []) + (molecules.ligand?.atoms ?? [])
-        let selectedPositions = workspace.selectedAtomIndices.compactMap { idx -> SIMD3<Float>? in
-            idx < allAtoms.count ? allAtoms[idx].position : nil
-        }
+        let selectedPositions = workspace.selectedAtomIndices.compactMap { atom(at: $0)?.position }
         guard !selectedPositions.isEmpty else {
             log.debug("[Selection] centerOnSelection skipped: no selected positions", category: .selection)
             return
         }
-        let c = centroid(selectedPositions)
-        renderer?.camera.focusOnPoint(c)
-        renderer?.setNeedsRedraw()
+        renderer?.focusOnPoint(centroid(selectedPositions))
         log.info("Centered on selection", category: .molecule)
     }
 
@@ -657,12 +685,14 @@ extension AppViewModel {
             log.debug("[Selection] definePocketFromSubset skipped: no protein or subset not found", category: .selection)
             return
         }
+        cancelPocketDetection()
         Task {
             let pocket = BindingSiteDetector.pocketFromResidues(
                 protein: prot, residueIndices: subset.residueIndices
             )
             docking.selectedPocket = pocket
             docking.detectedPockets = [pocket]
+            showGridBoxForPocket(pocket)
             log.success("Defined pocket from subset '\(subset.name)': \(String(format: "%.0f", pocket.volume)) Å³", category: .dock)
         }
     }
@@ -677,6 +707,9 @@ extension AppViewModel {
         let count = workspace.selectedResidueIndices.count
         prot.removeResidues(at: workspace.selectedResidueIndices)
 
+        if workspace.showSurface {
+            cancelSurface()
+        }
         workspace.residueSubsets.removeAll()
         workspace.selectedResidueIndices.removeAll()
         workspace.selectedAtomIndices.removeAll()
@@ -755,8 +788,11 @@ extension AppViewModel {
     /// Fills `secondaryStructureAssignments` from backbone geometry when the source file
     /// carried no HELIX/SHEET records, so the ribbon, the Sequence step and structure-based
     /// selection all read the same per-residue assignment.
-    func ensureSecondaryStructure() {
-        guard let prot = molecules.protein, prot.secondaryStructureAssignments.isEmpty else { return }
+    func ensureSecondaryStructure(pushUpdate: Bool = true) {
+        guard let prot = molecules.protein,
+              prot.secondaryStructureAssignments.isEmpty,
+              ssEvaluatedProteinID != prot.id else { return }
+        ssEvaluatedProteinID = prot.id
         let backbone: [BackboneResidue] = prot.chains.filter { $0.type == .protein }.flatMap { chain in
             chain.residueIndices.compactMap { idx -> BackboneResidue? in
                 guard idx < prot.residues.count, prot.residues[idx].isStandard else { return nil }
@@ -778,7 +814,9 @@ extension AppViewModel {
         let segments = BackboneSecondaryStructure.segments(backbone, BackboneSecondaryStructure.assign(backbone))
         guard !segments.isEmpty else { return }
         prot.secondaryStructureAssignments = segments
-        pushToRenderer()
+        if pushUpdate {
+            pushToRenderer()
+        }
         let helices = segments.filter { $0.type == .helix }.count
         let strands = segments.filter { $0.type == .sheet }.count
         log.info("Assigned secondary structure from backbone H-bonds: \(helices) helices, \(strands) strands", category: .molecule)
@@ -827,9 +865,8 @@ extension AppViewModel {
     }
 
     func resetView() {
-        renderer?.camera.reset()
         pushToRenderer()
-        renderer?.fitToContent()
+        renderer?.fitToContent(animated: true)
         log.info("View reset", category: .molecule)
         workspace.statusMessage = "View reset"
     }
@@ -838,44 +875,38 @@ extension AppViewModel {
         guard let renderer else { return }
 
         // During docking, only use protein positions (ligand is replaced by ghost pose)
-        let allAtoms: [Atom]
-        if docking.isDocking {
-            allAtoms = molecules.protein?.atoms ?? []
-        } else {
-            allAtoms = (molecules.protein?.atoms ?? []) + (molecules.ligand?.atoms ?? [])
-        }
-
+        let includeLigand = !docking.isDocking
         if !workspace.selectedAtomIndices.isEmpty {
-            let selectedPositions = workspace.selectedAtomIndices.compactMap { idx -> SIMD3<Float>? in
-                idx < allAtoms.count ? allAtoms[idx].position : nil
+            let selectedPositions = workspace.selectedAtomIndices.compactMap {
+                atom(at: $0, includeLigand: includeLigand)?.position
             }
             if !selectedPositions.isEmpty {
-                renderer.fitToPositions(selectedPositions)
+                renderer.fitToPositions(selectedPositions, animated: true)
                 log.info("Fit to selection (\(selectedPositions.count) atoms)", category: .molecule)
                 return
             }
         }
 
-        renderer.fitToContent()
+        renderer.fitToContent(animated: true)
     }
 
     func fitToLigand() {
         guard let renderer else { return }
         // During docking, focus on the pocket center instead of the moving ligand
         if docking.isDocking, let pocket = docking.selectedPocket {
-            renderer.fitToPositions([pocket.center])
+            renderer.fitToPositions([pocket.center], animated: true)
             log.info("Camera fit to pocket center (live docking)", category: .render)
             return
         }
         guard let lig = molecules.ligand, !lig.atoms.isEmpty else { return }
-        renderer.fitToPositions(lig.atoms.map(\.position))
+        renderer.fitToPositions(lig.atoms.map(\.position), animated: true)
         log.info("Camera fit to ligand (\(lig.name))", category: .render)
     }
 
     func fitToProtein() {
         guard let renderer else { return }
         guard let prot = molecules.protein, !prot.atoms.isEmpty else { return }
-        renderer.fitToPositions(prot.atoms.map(\.position))
+        renderer.fitToPositions(prot.atoms.map(\.position), animated: true)
         log.info("Camera fit to protein (\(prot.name))", category: .render)
     }
 

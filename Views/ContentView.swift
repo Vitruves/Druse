@@ -2,27 +2,28 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import SwiftUI
+import UniformTypeIdentifiers
 
-/// Main window: navigator pane | canvas over the debug bar | inspector pane, laid out as one
-/// integrated window under a unified toolbar. Both side panes are part of the window (window
-/// background, hairline dividers), resizable from their inner edge, and collapsible.
+/// Main window: compact left command rail | 3D Metal canvas + minimal console strip | right inspector,
+/// laid out as one integrated window under a unified toolbar with live hardware telemetry.
 struct ContentView: View {
     @Environment(AppViewModel.self) private var viewModel
     @Environment(ConsoleSession.self) private var consoleSession
+    @Environment(AssistantSession.self) private var assistantSession
     @Environment(\.openWindow) private var openWindow
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("ui.navigatorOpen") private var showNavigator = true
-    @AppStorage("ui.inspectorOpen") private var showInspector = false
+    @AppStorage("ui.inspectorOpen") private var showInspector = true
     @AppStorage("ui.consoleOpen") private var showConsole = false
+    @AppStorage("ui.showDrusioAvatar") private var showDrusioAvatar = true
     @AppStorage(BottomPanel.storageKey) private var bottomPanel = BottomPanel.terminal
-    @AppStorage("ui.navigatorWidth") private var navigatorWidth = Double(DS.Size.navigatorIdeal)
     @AppStorage("ui.inspectorWidth") private var inspectorWidth = Double(DS.Size.inspectorIdeal)
-    @State private var consoleHeight: CGFloat = 130
     @State private var isDragTargeted = false
+    @State private var scriptInProgress = false
     @State private var pipelineTab: SidebarTab = .search
     @State private var windowWidth: CGFloat = DS.Size.windowDefault.width
-    @State private var stepBarWidth: CGFloat = 0
+    @State private var telemetryWidth: CGFloat = 0
     /// Set when the window got too narrow and the shell hid the inspector; widening the window
     /// again brings it back. A user toggle clears it.
     @State private var inspectorAutoCollapsed = false
@@ -31,43 +32,17 @@ struct ContentView: View {
     private static let inspectorAutoOpenMinWidth: CGFloat = 1400
     /// Below this width the inspector steps aside so the canvas keeps a comfortable size.
     private static let inspectorAutoCollapseWidth: CGFloat = 1300
-    /// Side panes give way (down to their minimum widths) before the canvas gets narrower than this.
-    private static let canvasMinWidth: CGFloat = 520
 
     var body: some View {
-        let widths = paneWidths
-        HStack(spacing: 0) {
-            if showNavigator {
-                NavigatorColumn(selection: pipelineTab)
-                    .frame(width: widths.navigator)
-                    .background(.background)
-                    .overlay(alignment: .trailing) {
-                        PaneResizeHandle(width: $navigatorWidth, range: DS.Size.navigatorMin...DS.Size.navigatorMax, edge: .trailing)
-                    }
-                    .transition(.move(edge: .leading))
-                Divider()
-            }
-
-            VStack(spacing: 0) {
-                CanvasStage(currentStep: pipelineTab)
-                StatusStripView(showPanel: $showConsole, panel: $bottomPanel, panelHeight: $consoleHeight, currentStep: pipelineTab)
-            }
-            .frame(maxWidth: .infinity)
-            .layoutPriority(1)
-
-            if showInspector {
-                Divider()
-                InspectorPanel()
-                    .frame(width: widths.inspector)
-                    .background(.background)
-                    .overlay(alignment: .leading) {
-                        PaneResizeHandle(width: $inspectorWidth, range: DS.Size.inspectorMin...DS.Size.inspectorMax, edge: .leading)
-                    }
-                    .transition(.move(edge: .trailing))
-            }
-        }
-        // Hairline under the toolbar so the panes read as sitting below it.
-        .overlay(alignment: .top) { Divider() }
+        StudioWorkspaceView(
+            pipelineTab: $pipelineTab,
+            showLeftRail: $showNavigator,
+            showInspector: $showInspector,
+            inspectorWidth: $inspectorWidth,
+            showConsole: $showConsole,
+            bottomPanel: $bottomPanel,
+            windowWidth: windowWidth
+        )
         .clipped()
         .animation(DS.Motion.respecting(reduceMotion), value: showNavigator)
         .animation(DS.Motion.respecting(reduceMotion), value: showInspector)
@@ -122,15 +97,59 @@ struct ContentView: View {
                     .environment(viewModel)
             }
         }
-        .onDrop(of: [.fileURL], isTargeted: $isDragTargeted) { providers in
-            guard let provider = providers.first else { return false }
-            _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                guard let url, FileImportHandler.canHandle(url: url) else { return }
-                Task { @MainActor in
-                    viewModel.loadFromFile(url: url)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let script = viewModel.workspace.pendingScripts.first {
+                HStack {
+                    Label("Open script", systemImage: "doc.text")
+                    Text(script.path).lineLimit(1).truncationMode(.middle).help(script.path)
+                    Spacer()
+                    Button("Dismiss") { viewModel.workspace.pendingScripts.removeFirst() }
+                    Button("Run Script") {
+                        guard !consoleSession.isRunning, !scriptInProgress else { return }
+                        scriptInProgress = true
+                        viewModel.workspace.pendingScripts.removeFirst()
+                        if consoleSession.isDetached {
+                            openWindow(id: ConsoleWindow.id)
+                        } else {
+                            bottomPanel = .terminal
+                            showConsole = true
+                        }
+                        Task {
+                            await consoleSession.runScript(at: script)
+                            scriptInProgress = false
+                        }
+                    }
+                    .disabled(consoleSession.isRunning || scriptInProgress)
                 }
+                .padding(DS.Space.m)
+                .background(.regularMaterial)
             }
-            return true
+        }
+        .onDrop(of: [.fileURL, .utf8PlainText, .plainText], isTargeted: $isDragTargeted) { providers in
+            guard let provider = providers.first else { return false }
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                    guard let url, FileImportHandler.canHandle(url: url) else { return }
+                    Task { @MainActor in
+                        viewModel.loadFromFile(url: url)
+                    }
+                }
+                return true
+            }
+            if provider.canLoadObject(ofClass: NSString.self) {
+                _ = provider.loadObject(ofClass: NSString.self) { item, _ in
+                    guard let raw = (item as? NSString) as String? else { return }
+                    let ids = raw
+                        .components(separatedBy: .newlines)
+                        .compactMap { UUID(uuidString: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                    guard !ids.isEmpty else { return }
+                    Task { @MainActor in
+                        handleDroppedLigandIDs(ids)
+                    }
+                }
+                return true
+            }
+            return false
         }
         .overlay {
             if isDragTargeted { dropTargetOverlay }
@@ -170,20 +189,24 @@ struct ContentView: View {
             .accessibilityIdentifier(AccessibilityID.statusSaveProject)
         }
 
-        // The one step switcher: centred and always visible, even with the navigator collapsed.
-        // It draws its own capsule so it can pick a density that fits the space it is given.
-        ToolbarItem(placement: .principal) {
-            PipelineStepBar(selection: pipelineTab, availableWidth: toolbarLayout.stepBar, usedWidth: $stepBarWidth) { tab in
-                withAnimation(DS.Motion.respecting(reduceMotion, DS.Motion.snappy)) {
-                    pipelineTab = tab
-                    showNavigator = true
+        ToolbarSpacer(.fixed, placement: .navigation)
+
+        // Live customizable CPU / GPU / RAM & active-complex telemetry bar. It sits against the
+        // leading buttons, not in the centre, so the room up to the activity capsule is its to use.
+        ToolbarItem(placement: .navigation) {
+            StudioToolbarTelemetryView(availableWidth: toolbarTelemetryWidth)
+                .onGeometryChange(for: CGFloat.self, of: \.size.width) { _, w in
+                    if abs(telemetryWidth - w) > 2 { telemetryWidth = w }
                 }
-            }
         }
         .sharedBackgroundVisibility(.hidden)
 
+        // Push the activity capsule and trailing tool buttons flush into the top-right corner
+        // (without a .principal item, NSToolbar otherwise packs everything from the left).
+        ToolbarSpacer(.flexible)
+
         ToolbarItem(placement: .primaryAction) {
-            ActivityView(width: toolbarLayout.activity)
+            ActivityView(width: toolbarActivityWidth)
         }
 
         ToolbarSpacer(.fixed, placement: .primaryAction)
@@ -204,7 +227,26 @@ struct ContentView: View {
                 )) {
                     Label("Terminal", systemImage: BottomPanel.terminal.systemImage)
                 }
+                .accessibilityIdentifier("status_toggleConsole")
                 .help(showConsole && bottomPanel == .terminal ? "Hide Terminal ⌃`" : "Show Terminal ⌃`")
+            }
+
+            if assistantSession.isDetached {
+                Button { openWindow(id: AssistantWindow.id) } label: {
+                    Label("Drusio", systemImage: "sparkles")
+                }
+                .help("Bring the Drusio window forward")
+            } else {
+                Toggle(isOn: Binding(
+                    get: { showDrusioAvatar },
+                    set: { newValue in
+                        withAnimation(DS.Motion.respecting(reduceMotion)) { showDrusioAvatar = newValue }
+                    }
+                )) {
+                    Label("Drusio", systemImage: "sparkles")
+                }
+                .accessibilityIdentifier("status_toggleAssistant")
+                .help(showDrusioAvatar ? "Hide Drusio Icon ⇧⌘A" : "Show Drusio Icon ⇧⌘A")
             }
 
             Toggle(isOn: $showInspector) {
@@ -235,39 +277,47 @@ struct ContentView: View {
         }
     }
 
-    /// Toolbar budget. The step bar is centred in the window and has priority: it may use what is
-    /// left between the two sides with the activity capsule at its minimum. The capsule then
-    /// takes the trailing space the bar's chosen density leaves free.
-    private var toolbarLayout: (stepBar: CGFloat, activity: CGFloat) {
-        // Traffic lights + navigator toggle + file group; console/inspector/settings group plus the
-        // glass padding around the capsule; minimum gap NSToolbar keeps between neighbouring items.
-        let leading: CGFloat = 256, trailingChrome: CGFloat = 164, gap: CGFloat = 20
-        let activityRange: ClosedRange<CGFloat> = 132...320
-        let stepBar = max(windowWidth - 2 * (max(leading, trailingChrome + activityRange.lowerBound) + gap), 0)
-        let free = (windowWidth - min(stepBarWidth, stepBar)) / 2 - trailingChrome - gap
-        return (stepBar, min(max(free, activityRange.lowerBound), activityRange.upperBound))
+    /// Approximate widths of the toolbar's fixed parts on macOS 26 Liquid Glass: the window
+    /// controls, navigator toggle and file buttons before the telemetry bar, then the flexible
+    /// gap, activity capsule chrome, and trailing tool group (Terminal, Drusio, Inspector,
+    /// Settings) after it. Generous enough that NSToolbar never collapses trailing buttons into `>>`.
+    private static let toolbarLeadingChrome: CGFloat = 284
+    private static let toolbarTrailingChrome: CGFloat = 218
+    private static let toolbarActivityWidths: ClosedRange<CGFloat> = 140...560
+    /// Minimum space reserved for the activity capsule before telemetry sparklines grow past
+    /// their compact width, so live status messages remain easy to read.
+    private static let toolbarActivityReserved: CGFloat = 260
+
+    /// Width the telemetry bar may use: what the fixed parts leave, reserving comfortable room
+    /// for the live activity capsule.
+    private var toolbarTelemetryWidth: CGFloat {
+        max(windowWidth - Self.toolbarLeadingChrome - Self.toolbarTrailingChrome - Self.toolbarActivityReserved, 0)
     }
 
-    /// Stored pane widths, clamped to their ranges and shrunk towards their minimums when the
-    /// window is too narrow to keep `canvasMinWidth` for the canvas.
-    private var paneWidths: (navigator: CGFloat, inspector: CGFloat) {
-        var nav = min(max(CGFloat(navigatorWidth), DS.Size.navigatorMin), DS.Size.navigatorMax)
-        var insp = min(max(CGFloat(inspectorWidth), DS.Size.inspectorMin), DS.Size.inspectorMax)
-        let excess = (showNavigator ? nav : 0) + (showInspector ? insp : 0) + Self.canvasMinWidth - windowWidth
-        if excess > 0 {
-            let navSlack = showNavigator ? nav - DS.Size.navigatorMin : 0
-            let inspSlack = showInspector ? insp - DS.Size.inspectorMin : 0
-            let slack = navSlack + inspSlack
-            if slack > 0 {
-                let take = min(excess, slack) / slack
-                nav -= navSlack * take
-                insp -= inspSlack * take
-            }
-        }
-        return (nav, insp)
+    /// Width left for the trailing activity capsule once the telemetry bar has taken its place.
+    private var toolbarActivityWidth: CGFloat {
+        guard telemetryWidth > 0 else { return Self.toolbarActivityWidths.lowerBound }
+        let free = windowWidth - Self.toolbarLeadingChrome - telemetryWidth - Self.toolbarTrailingChrome
+        return min(max(free, Self.toolbarActivityWidths.lowerBound), Self.toolbarActivityWidths.upperBound)
     }
 
     // MARK: - Drop target
+
+    private func handleDroppedLigandIDs(_ ids: [UUID]) {
+        let idSet = Set(ids)
+        let matched = viewModel.ligandDB.entries.filter { idSet.contains($0.id) }
+        guard !matched.isEmpty else { return }
+        let prepared = matched.filter { $0.hasPreparedStructure && !viewModel.ligandDB.hasEnumeratedChildren($0) }
+        if prepared.count == 1, let entry = prepared.first {
+            let mol = Molecule(name: entry.name, atoms: entry.atoms, bonds: entry.bonds,
+                               title: entry.smiles, smiles: entry.smiles)
+            viewModel.setLigandForDocking(mol, entryID: entry.id)
+        } else if prepared.count > 1 {
+            viewModel.queueLigandsForBatchDocking(prepared)
+        } else if let first = matched.first {
+            viewModel.log.warn("\(first.name) needs preparation before docking — run Prepare first", category: .molecule)
+        }
+    }
 
     private var dropTargetOverlay: some View {
         let shape = RoundedRectangle(cornerRadius: DS.Radius.floating, style: .continuous)
@@ -276,7 +326,7 @@ struct ContentView: View {
             .background(shape.fill(DS.Color.accentSoft.opacity(0.5)))
             .padding(DS.Space.m)
             .overlay {
-                Label("Drop to import", systemImage: "arrow.down.doc")
+                Label("Drop to import or dock", systemImage: "arrow.down.doc")
                     .font(DS.Font.sectionTitle)
                     .padding(.horizontal, DS.Space.xl)
                     .padding(.vertical, DS.Space.l)

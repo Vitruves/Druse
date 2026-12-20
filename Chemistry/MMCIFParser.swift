@@ -80,13 +80,9 @@ enum MMCIFParser {
     private static func preferredAtomIndices(in atoms: [Atom]) -> [Int] {
         let proteinIndices = atoms.indices.filter { atomIndex in
             let atom = atoms[atomIndex]
-            return !atom.isHetAtom || isWaterResidue(atom.residueName)
+            return !atom.isHetAtom || Residue.isWaterName(atom.residueName) || ProteinPreparation.isStructuralMetalIon(atom)
         }
         return proteinIndices.isEmpty ? Array(atoms.indices) : proteinIndices
-    }
-
-    private static func isWaterResidue(_ residueName: String) -> Bool {
-        ["HOH", "WAT", "DOD", "H2O"].contains(residueName.uppercased())
     }
 
     private static func parseSimpleAtomSiteLoop(

@@ -1,0 +1,237 @@
+{
+  "version": 2,
+  "topics": [
+    {
+      "id": "cli_headless",
+      "category": "cli",
+      "title": "Headless CLI & Installation",
+      "file": "cli_headless.md",
+      "deciderQuestion": "Does the user ask about installing or running the druse CLI, headless flags (-c, --eval, --var, --cores, --log-level, -i), shell completions, exit codes, or software settings?",
+      "keywords": ["cli", "headless", "eval", "var", "cores", "log-level", "completions", "install", "zsh", "fish", "bash", "settings", "repl", "stdin"]
+    },
+    {
+      "id": "drusescript_syntax",
+      "category": "cli",
+      "title": "DruseScript Syntax & Session",
+      "file": "drusescript_syntax.md",
+      "deciderQuestion": "Does the user ask about DruseScript syntax rules, variables (set/$var), onerror, running .druse scripts, logs, history, status, or help/apropos commands?",
+      "keywords": ["syntax", "set", "unset", "vars", "onerror", "script_dir", "echo", "run", "wait", "log", "history", "status", "version", "help", "apropos", "clear"]
+    },
+    {
+      "id": "drusescript_recipes",
+      "category": "cli",
+      "title": "DruseScript Command Cookbook & End-to-End Pipelines",
+      "file": "drusescript_recipes.md",
+      "deciderQuestion": "Does the user want runnable DruseScript commands, a multi-step pipeline, or an example script to launch docking, redocking, covalent/template docking, virtual screening, post-docking analysis, mini-MD stability, lead optimization, QSAR, or figure/report export?",
+      "keywords": ["recipe", "cookbook", "workflow", "pipeline", "script", "command", "commands", "run", "execute", "launch", "example", "redock", "redocking", "blind", "automate", "end-to-end", "complete"]
+    },
+    {
+      "id": "structures_chains",
+      "category": "app",
+      "title": "Loading PDB, Projects, Chains & Residues",
+      "file": "structures_chains.md",
+      "deciderQuestion": "Does the user ask about fetching PDB IDs, loading PDB/mmCIF/SDF files, saving/opening .druse projects, inspecting protein info, or listing/editing chains, sequences, or residues?",
+      "keywords": ["fetch", "load", "pdb", "cif", "mmcif", "project", "protein", "chain", "sequence", "fasta", "residue", "het", "rcsb"]
+    },
+    {
+      "id": "selection_subsets",
+      "category": "app",
+      "title": "Residue Selection & Subsets",
+      "file": "selection_subsets.md",
+      "deciderQuestion": "Does the user ask about selecting residues (by number, chain, distance within ligand/pocket, secondary structure), managing named subsets, or turning a selection into a pocket?",
+      "keywords": ["select", "selection", "subset", "within", "helix", "sheet", "invert", "extend", "shrink"]
+    },
+    {
+      "id": "prep_cleanup_repair",
+      "category": "app",
+      "title": "Protein Prep: Cleanup, Repair & FASPR",
+      "file": "prep_cleanup_repair.md",
+      "deciderQuestion": "Does the user ask about preparing a protein/receptor, cleaning altlocs/waters/nonstandard residues, capping chain breaks, repairing missing atoms or loops, or FASPR side-chain repacking?",
+      "keywords": ["prep", "clean", "altlocs", "nonstandard", "waters", "caps", "missing", "repair", "loops", "pack", "faspr", "sidechain"]
+    },
+    {
+      "id": "prep_protonation_charges",
+      "category": "app",
+      "title": "Protein Prep: pH Protonation, Charges & Minimization",
+      "file": "prep_protonation_charges.md",
+      "deciderQuestion": "Does the user ask about protein protonation at a target pH, PROPKA pKa shifts, histidine tautomers, adding/removing hydrogens, H-bond optimization, partial charges (Gasteiger/EEM/QEq/xTB), restrained minimization, or complex-protonate?",
+      "keywords": ["protonate", "propka", "states", "his", "ph", "hydrogens", "hbonds", "charges", "gasteiger", "eem", "qeq", "minimize", "complex-protonate", "report"]
+    },
+    {
+      "id": "ligands_import_prep",
+      "category": "app",
+      "title": "Ligand Import, Protomers, Tautomers & Conformers",
+      "file": "ligands_import_prep.md",
+      "deciderQuestion": "Does the user ask about adding ligands from SMILES, importing CSV/SDF/SMI/MOL2 files, preparing ligands (tautomers, protomers, stereoisomers, conformers, macrocycles), or managing the Ligand Database?",
+      "keywords": ["ligand", "smiles", "csv", "sdf", "mol2", "smi", "smiles-col", "pki-col", "tautomer", "protomer", "conformer", "stereo", "macrocycle", "enumerate", "dominant", "forms", "db"]
+    },
+    {
+      "id": "ligands_props_admet",
+      "category": "app",
+      "title": "Ligand pKa, Descriptors, ADMET & Scaffold Analogs",
+      "file": "ligands_props_admet.md",
+      "deciderQuestion": "Does the user ask about computing ligand descriptors, ADMET properties, per-site ligand pKa (GNN vs rules), attaching experimental Ki/IC50, scaffold-analogs enumeration, or FastDG benchmarking?",
+      "keywords": ["descriptors", "admet", "pka", "gnn", "affinity", "ki", "pki", "ic50", "scaffold-analogs", "bench3d", "fastdg", "lipinski", "veber"]
+    },
+    {
+      "id": "pocket_gridbox",
+      "category": "app",
+      "title": "Binding Site Detection & Grid Box",
+      "file": "pocket_gridbox.md",
+      "deciderQuestion": "Does the user ask about detecting binding pockets (auto, ML, geometric, ligand, residues), selecting a pocket, configuring or fitting the docking grid box, or inspecting pocket waters and structural metals?",
+      "keywords": ["pocket", "site", "grid", "box", "center", "size", "padding", "grid-spacing", "druggability", "alpha-sphere", "metals", "waters"]
+    },
+    {
+      "id": "dock_core_algorithms",
+      "category": "app",
+      "title": "Docking Presets, Search Algorithms & Batch Docking",
+      "file": "dock_core_algorithms.md",
+      "deciderQuestion": "Does the user ask about running dock or dock batch, choosing presets (auto/fast/standard/thorough), search algorithms (GA, REMC, fragment), placement, torsion settings, ligand ensemble docking, water policy, or random seed?",
+      "keywords": ["dock", "batch", "preset", "ga", "remc", "fragment", "placement", "triangle", "population", "generations", "runs", "seed", "torsion", "ensemble", "displaceable"]
+    },
+    {
+      "id": "dock_constraints_flex_covalent",
+      "category": "app",
+      "title": "Constraints, Flexible Sidechains, Template, Covalent & Receptor Ensemble",
+      "file": "dock_constraints_flex_covalent.md",
+      "deciderQuestion": "Does the user ask about pharmacophore constraints, flexible receptor sidechains (induced fit), template/core-constrained docking, covalent docking onto reactive residues (CYS/SER/LYS), or multi-receptor ensemble docking?",
+      "keywords": ["constraint", "pharmacophore", "flex", "flexible", "induced", "template", "tethered", "covalent", "warhead", "cys", "ensemble-receptors"]
+    },
+    {
+      "id": "refinement_rescoring",
+      "category": "app",
+      "title": "Post-Docking Refinement, Rescoring, Strain & Metal/OpenMM Mini-MD Stability",
+      "file": "refinement_rescoring.md",
+      "deciderQuestion": "Does the user ask about post-docking refinement (OpenMM, complex OBC-II GBSA, GFN2-xTB with ALPB/GBSA), rescoring existing poses (drusml1, pignet2, gbwsa), MMFF94 ligand strain penalties, or Metal GPU / OpenMM mini-MD dynamic stability checks?",
+      "keywords": ["refine", "openmm", "complex", "obc", "gbsa", "gfn2", "xtb", "alpb", "rescore", "gbwsa", "strain", "mmff94", "stability", "mini-md", "md", "trajectory", "persistence", "backend", "metal", "langevin"]
+    },
+    {
+      "id": "virtual_screening",
+      "category": "app",
+      "title": "Virtual Screening, Enrichment, Consensus & Diversity",
+      "file": "virtual_screening.md",
+      "deciderQuestion": "Does the user ask about virtual screening of a SMILES or SDF compound library (screen, prescreen-poses, shortlist, hits, ADMET), comparing screen vs dock batch, or post-screening enrichment (ROC, BEDROC, EF), consensus scoring, Murcko diversity, LE/LLE, or cross-docking?",
+      "keywords": ["screen", "screening", "virtual", "library", "shortlist", "prescreen", "hits", "enamine", "enrichment", "roc", "bedroc", "ef", "consensus", "rrf", "diverse", "murcko", "le", "lle", "lelp", "crossdock", "e_app"]
+    },
+    {
+      "id": "lead_optimization",
+      "category": "app",
+      "title": "Lead Optimization, 3D Exit Vectors & Analog Design",
+      "file": "lead_optimization.md",
+      "deciderQuestion": "Does the user ask about lead optimization (leadopt), 3D exit vectors, pocket-guided edits, core-constrained mini-docking / Core RMSD, generating analogs (scan, swap, bioisostere, fluorine-scan, escape-flatness, ring-closure), PAINS/Brenk/QED/SA Score/Fsp3 filters, protomer/stereoisomer enumeration, or mini-docking hits?",
+      "keywords": ["leadopt", "lead", "analog", "analogs", "bioisostere", "scan", "swap", "fluorine-scan", "escape-flatness", "ring-closure", "keep-scaffold", "polarity", "rigidity", "min-gain", "herg", "cyp", "pains", "brenk", "qed", "sa-score", "fsp3", "vectors", "exit-vector", "pocket-guided", "core-mode", "core-rmsd", "enumerate-states"]
+    },
+    {
+      "id": "qsar_studio",
+      "category": "app",
+      "title": "QSAR Studio: Datasets, Descriptors, WaveFP, Auto-QSAR & Training",
+      "file": "qsar_studio.md",
+      "deciderQuestion": "Does the user ask about QSAR modeling (qsar), cchem 3824 descriptors, WaveFP/Autocorr2D/PharmFP fingerprints, Auto-QSAR CV search, fetching ChEMBL/Wikipedia/MoleculeNet datasets, loading local CSV/SDF QSAR files, training XGBoost/GBDT/RF/PLS/Ridge models, or predicting SMILES?",
+      "keywords": ["qsar", "cchem", "wavefp", "autocorr2d", "pharmfp", "fcfp4", "auto-qsar", "chembl", "wikipedia", "moleculenet", "esol", "freesolv", "lipophilicity", "bace", "bbbp", "xgb", "xgboost", "gbdt", "rf", "pls", "ridge", "elasticnet", "ecfp", "maccs", "train", "predict", "huber", "oblivious", "goss", "efb"]
+    },
+    {
+      "id": "visualization_export",
+      "category": "app",
+      "title": "3D Visualization, Snapshots, Reports & File Export",
+      "file": "visualization_export.md",
+      "deciderQuestion": "Does the user ask about 3D rendering modes, colors, molecular surfaces (ESP/hydrophobicity), Z-slab clipping, 3D energy coloring or exit-vector arrows, camera/snapshots, GUI steps, or exporting HTML/Markdown reports, breakdowns, poses, complexes, CSV tables, proteins, ligands, or hits?",
+      "keywords": ["view", "ribbon", "ballstick", "surface", "esp", "clip", "slab", "camera", "rotate", "zoom", "snapshot", "png", "figure", "hide", "show", "center", "step", "export", "complex", "report", "html", "markdown", "breakdown"]
+    },
+    {
+      "id": "interpret_scoring_functions",
+      "category": "interpretation",
+      "title": "Interpreting Scoring Functions & Energy Breakdown",
+      "file": "interpret_scoring_functions.md",
+      "deciderQuestion": "Does the user ask to explain, compare, or interpret scoring functions (Vina, Drusina, DrusML1, PIGNet2), energy terms (Steric, Hydroph, HBond, Torsion, Intra+), Site_Rank_Delta, or Pose_Rank_Delta?",
+      "keywords": ["vina", "drusina", "drusml1", "pignet2", "scoring", "score", "kcal", "intra", "steric", "torsion", "energy", "compare", "interpret", "difference"]
+    },
+    {
+      "id": "interpret_poses_validity",
+      "category": "interpretation",
+      "title": "Interpreting Poses, Clusters, RMSD, Validity, Strain & Mini-MD Stability",
+      "file": "interpret_poses_validity.md",
+      "deciderQuestion": "Does the user ask how to inspect or interpret docking results, pose clusters, heavy-atom RMSD (redocking accuracy), PoseBusters validity checks, multi-pose comparison, high ligand strain, or Mini-MD stability verdicts and PLIF persistence?",
+      "keywords": ["results", "pose", "cluster", "clusters", "rmsd", "reference", "validity", "posebusters", "clash", "strain", "stability", "mini-md", "drift", "occupancy", "persistence", "compare", "interpret", "reliable"]
+    },
+    {
+      "id": "interpret_interactions_plif",
+      "category": "interpretation",
+      "title": "Interpreting Interactions, Energy Breakdown, BUPA, ΔSASA & PLIF",
+      "file": "interpret_interactions_plif.md",
+      "deciderQuestion": "Does the user ask how to analyze or interpret protein-ligand interactions (H-bonds, salt bridges, pi-stack, halogen, metal), per-residue energy breakdown, BUPA (buried unsatisfied polar atoms), ΔSASA / pocket complementarity, residue contacts, 2D LigX diagrams, AI pose diagnosis, or 11-bit PLIF fingerprints?",
+      "keywords": ["interactions", "contacts", "fingerprint", "plif", "tanimoto", "hbond", "salt-bridge", "pi-stack", "halogen", "metal", "ligx", "diagram", "breakdown", "bupa", "sasa", "dsasa", "complementarity", "hotspot", "diagnose"]
+    },
+    {
+      "id": "interpret_qsar_admet",
+      "category": "interpretation",
+      "title": "Interpreting QSAR Metrics, Williams Plot, Applicability Domain & ADMET/pKa",
+      "file": "interpret_qsar_admet.md",
+      "deciderQuestion": "Does the user ask how to interpret QSAR validation metrics (R2, Q2, RMSE, ROC-AUC, scaffold split), Williams plot, activity cliffs, feature importances, Auto-QSAR leaderboard, Applicability Domain warnings, ADMET liabilities (Lipinski, Veber, hERG, CYP, BBB), or pKa/Boltzmann populations?",
+      "keywords": ["r2", "q2", "auc", "rmse", "spearman", "scaffold", "applicability", "domain", "williams", "cliff", "residual", "importance", "leaderboard", "admet", "herg", "cyp", "bbb", "lipinski", "veber", "boltzmann", "pka", "interpret"]
+    },
+    {
+      "id": "guide_preparation_choices",
+      "category": "guidance",
+      "title": "Guide: Choosing Protein & Ligand Preparation Options",
+      "file": "guide_preparation_choices.md",
+      "deciderQuestion": "Does the user ask for advice on WHICH preparation options to choose for their protein or ligands (holo vs apo vs AlphaFold, metalloprotein, waters, charges gasteiger/eem/qeq/xtb, complex-protonate, FASPR, enumerate vs dominant vs basic, pKa GNN vs rules, conformers, stereo)?",
+      "keywords": ["choose", "best", "recommend", "should", "options", "when", "holo", "apo", "alphafold", "metalloprotein", "charges", "enumerate", "dominant", "basic", "conformers", "ph"]
+    },
+    {
+      "id": "guide_docking_choices",
+      "category": "guidance",
+      "title": "Guide: Choosing Pocket, Scoring, Search, Flexibility & Refinement Options",
+      "file": "guide_docking_choices.md",
+      "deciderQuestion": "Does the user ask for advice on WHICH docking options or workflow to choose (pocket method, box size, grid spacing, Vina vs Drusina vs DrusML1 vs PIGNet2, GA vs REMC vs fragment, presets, rigid vs flex vs ensemble-receptors, soft vs hard constraints, template/covalent, or refinement)?",
+      "keywords": ["choose", "best", "recommend", "should", "when", "preset", "ga", "remc", "fragment", "rigid", "flex", "induced", "ensemble", "soft", "hard", "spacing", "box", "refine", "strategy"]
+    },
+    {
+      "id": "guide_troubleshooting_docking",
+      "category": "interpretation",
+      "title": "Troubleshooting: Docking, Mini-MD Stability, QSAR Overfitting & Drusio Issues",
+      "file": "guide_troubleshooting_docking.md",
+      "deciderQuestion": "Does the user report a problem or ask why their docking, mini-MD stability, QSAR model, or Drusio assistant behaves unexpectedly (positive/weak scores, high Intra+ penalty, redocking RMSD > 2 A, clashes or validity failure, high strain, competing clusters, huge DrusML1 energy, FASPR failure, mini-MD drift, QSAR overfitting, or slow GPU/Drusio runs)?",
+      "keywords": ["why", "problem", "error", "bad", "positive", "clash", "rmsd", "high", "strain", "failed", "slow", "weird", "fix", "troubleshoot", "drift", "overfit", "overfitting", "offline"]
+    },
+    {
+      "id": "guide_qsar_leadopt_strategy",
+      "category": "guidance",
+      "title": "Guide: Choosing Virtual Screening, Lead Optimization & QSAR Strategies",
+      "file": "guide_qsar_leadopt_strategy.md",
+      "deciderQuestion": "Does the user ask for strategic advice on choosing between screen vs dock batch vs leadopt, tuning shortlist/prescreen, designing a lead optimization campaign (LE/LLE, ADMET fixes), or picking QSAR features/models/boosting/loss?",
+      "keywords": ["choose", "strategy", "best", "recommend", "screen", "batch", "leadopt", "qsar", "features", "cchem", "fingerprints", "hybrid", "boost", "oblivious", "huber", "linear", "overfitting", "lle", "herg", "solubility"]
+    },
+    {
+      "id": "drusio_assistant",
+      "category": "app",
+      "title": "Drusio AI Assistant: Local MLX, Free OpenRouter API Key & Fallback",
+      "file": "drusio_assistant.md",
+      "deciderQuestion": "Does the user ask about configuring Drusio, improving Drusio's power or accuracy, using an external API provider like OpenRouter, getting a free OpenRouter API key without a credit card, free models (glm-5.3, nemotron, lfm-3), full markdown docs context, or offline local MLX fallback?",
+      "keywords": ["drusio", "assistant", "openrouter", "api", "key", "free", "glm", "nemotron", "lfm", "openai", "mistral", "groq", "ollama", "mlx", "settings", "fallback", "offline", "model"]
+    },
+    {
+      "id": "studio_workspace_ui",
+      "category": "app",
+      "title": "Druse Studio Interface, Telemetry, Inspector, Settings & Shortcuts",
+      "file": "studio_workspace_ui.md",
+      "deciderQuestion": "Does the user ask how to navigate the Druse Studio GUI (left rail, Inspector, toolbar CPU/GPU/RAM telemetry, activity capsule, standalone windows, Show Me Around demo, drag-and-drop, Bug Report, Settings tabs, or keyboard shortcuts)?",
+      "keywords": ["ui", "gui", "interface", "studio", "rail", "inspector", "toolbar", "telemetry", "sparkline", "ram", "shortcut", "shortcuts", "settings", "preferences", "theme", "dark", "light", "demo", "welcome", "drag", "drop", "bug", "window"]
+    },
+    {
+      "id": "sketcher_pharmacophore_2d",
+      "category": "app",
+      "title": "2D Chemical Sketcher (Ketcher), Visual Pharmacophore Designer & 2D Diagrams",
+      "file": "sketcher_pharmacophore_2d.md",
+      "deciderQuestion": "Does the user ask about drawing molecules in 2D with Ketcher, painting pharmacophore constraints on a 2D scaffold in the Pharma modal, inspecting 2D LigX interaction diagrams, or comparing multiple poses in the Multi-Pose Analysis sheet (RMSD matrix & heatmap)?",
+      "keywords": ["ketcher", "draw", "sketch", "sketcher", "2d", "pharma", "pharmacophore", "brush", "scaffold", "mcs", "diagram", "ligx", "multi-pose", "multipose", "heatmap", "matrix"]
+    },
+    {
+      "id": "apple_silicon_performance",
+      "category": "app",
+      "title": "Apple Silicon Acceleration, Metal GPU Engines & Performance Tuning",
+      "file": "apple_silicon_performance.md",
+      "deciderQuestion": "Does the user ask which computations run on Metal GPU vs ARM NEON CPU, how to speed up docking/mini-MD/QSAR/conformers, how much RAM/memory is needed on Apple Silicon (M1/M2/M3/M4), or how to tune CPU cores and benchmarks?",
+      "keywords": ["metal", "gpu", "neon", "simd", "apple silicon", "m1", "m2", "m3", "m4", "speed", "fast", "performance", "acceleration", "memory", "ram", "cores", "threads", "benchmark", "bench3d", "fastdg"]
+    }
+  ]
+}

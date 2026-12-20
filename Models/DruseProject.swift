@@ -53,9 +53,10 @@ enum DruseProjectIO {
         let results = ProjectResults(
             pockets: viewModel.docking.detectedPockets.map(SerializedPocket.init),
             selectedPocketID: viewModel.docking.selectedPocket?.id,
+            resultPocket: viewModel.docking.resultPocket.map(SerializedPocket.init),
             dockingConfig: SerializedDockingConfig(from: viewModel.docking.dockingConfig),
             dockingResults: viewModel.docking.dockingResults.map(SerializedDockingResult.init),
-            scoringMethod: viewModel.docking.scoringMethod.rawValue,
+            scoringMethod: viewModel.docking.resultScoringMethod.rawValue,
             ligandName: viewModel.molecules.ligand?.name,
             ligandSMILES: viewModel.molecules.ligand?.smiles,
             proteinPrepared: viewModel.molecules.proteinPrepared,
@@ -112,6 +113,14 @@ enum DruseProjectIO {
         let results: ProjectResults? = try fm.fileExists(atPath: resultsURL.path)
             ? JSONDecoder().decode(ProjectResults.self, from: Data(contentsOf: resultsURL))
             : nil
+        // A retired scorer may store a different physical quantity in the energy field.
+        // Reject it before replacing any part of the current workspace.
+        let savedMethod = results.flatMap { ScoringMethod(rawValue: $0.scoringMethod) }
+        if let results, !results.dockingResults.isEmpty, savedMethod == nil {
+            throw CocoaError(.fileReadUnsupportedScheme, userInfo: [
+                NSLocalizedDescriptionKey: "The project uses an unsupported scoring method. Open it in the original app version to export the poses."
+            ])
+        }
 
         let settingsURL = url.appendingPathComponent(settingsFile)
         let settings: ProjectSettings? = try fm.fileExists(atPath: settingsURL.path)
@@ -127,6 +136,11 @@ enum DruseProjectIO {
         if let pdbContent, restoredProtein == nil || restoredLigand == nil {
             parsed = await Task.detached { PDBParser.parse(pdbContent) }.value
         }
+
+        try Task.checkCancellation()
+        viewModel.cancelLoading()
+        viewModel.replaceReceptor(nil)
+        viewModel.clearLigand()
 
         // 1. Protein — prefer the saved (prepared) structure; fall back to parsing protein.pdb.
         if pdbContent != nil || restoredProtein != nil {
@@ -177,16 +191,14 @@ enum DruseProjectIO {
             if let cfg = results.dockingConfig {
                 viewModel.docking.dockingConfig = cfg.toConfig()
             }
-            // Scores are interpreted (units, sign, display) according to the scoring method
-            // they were produced with.
-            if let method = ScoringMethod(rawValue: results.scoringMethod) {
-                viewModel.docking.scoringMethod = method
-            }
+            if let savedMethod { viewModel.docking.scoringMethod = savedMethod }
             // Poses are stored as transformed coordinates of the docking ligand's heavy atoms.
             if let restoredDockingLigand {
                 viewModel.docking.originalDockingLigand = restoredDockingLigand
             }
-            viewModel.docking.dockingResults = results.dockingResults.map { $0.toResult() }
+            viewModel.docking.replaceResults(results.dockingResults.map { $0.toResult() },
+                                             scoredWith: viewModel.docking.scoringMethod,
+                                             pocket: results.resultPocket?.toPocket())
             viewModel.docking.dockingPosesEvaluated = 0
             viewModel.molecules.proteinPrepared = results.proteinPrepared
             viewModel.molecules.protonationPH = results.protonationPH
@@ -197,13 +209,16 @@ enum DruseProjectIO {
 
         // 4. Workspace settings
         if let settings {
-            settings.apply(to: &viewModel.workspace)
+            settings.apply(to: viewModel.workspace)
             ActivityLog.shared.debug("[Project] Loaded workspace settings", category: .system)
         } else {
             ActivityLog.shared.debug("[Project] No settings.json found, using defaults", category: .system)
         }
 
         viewModel.pushToRenderer()
+        if viewModel.workspace.showSurface {
+            viewModel.generateSurface()
+        }
 
         // Show pocket + best pose if results exist
         if let pocket = viewModel.docking.selectedPocket {
@@ -222,6 +237,7 @@ enum DruseProjectIO {
 struct ProjectResults: Codable {
     var pockets: [SerializedPocket]
     var selectedPocketID: Int?
+    var resultPocket: SerializedPocket?
     var dockingConfig: SerializedDockingConfig?
     var dockingResults: [SerializedDockingResult]
     var scoringMethod: String
@@ -375,7 +391,7 @@ struct ProjectSettings: Codable {
     var showSurface: Bool
     var surfaceColorMode: String
 
-    func apply(to ws: inout WorkspaceState) {
+    func apply(to ws: WorkspaceState) {
         ws.renderMode = RenderMode(rawValue: renderMode) ?? ws.renderMode
         ws.showHydrogens = showHydrogens
         ws.showProtein = showProtein
@@ -415,6 +431,7 @@ struct SerializedPocket: Codable {
 }
 
 struct SerializedDockingConfig: Codable {
+    let vinaRanking: VinaRanking?
     let populationSize, numRuns, generationsPerRun: Int
     let gridSpacing: Float
     let enableFlexibility, useAnalyticalGradients: Bool
@@ -426,6 +443,7 @@ struct SerializedDockingConfig: Codable {
     let torsionPerturbationScale: Float?
 
     init(from c: DockingConfig) {
+        vinaRanking = c.vinaRanking
         populationSize = c.populationSize; numRuns = c.numRuns
         generationsPerRun = c.generationsPerRun; gridSpacing = c.gridSpacing
         enableFlexibility = c.enableFlexibility; useAnalyticalGradients = c.useAnalyticalGradients
@@ -439,31 +457,35 @@ struct SerializedDockingConfig: Codable {
 
     func toConfig() -> DockingConfig {
         var c = DockingConfig()
+        if let vinaRanking { c.vinaRanking = vinaRanking }
         c.populationSize = populationSize; c.numRuns = numRuns
         c.generationsPerRun = generationsPerRun; c.gridSpacing = gridSpacing
         c.enableFlexibility = enableFlexibility; c.useAnalyticalGradients = useAnalyticalGradients
         if let preset = torsionSearchPreset {
             c.applyTorsionSearchPreset(preset)
         }
-        if let torsionExactFraction {
-            c.torsionSearchPreset = .manual
-            c.torsionExactFraction = torsionExactFraction
-        }
-        if let torsionLocalFraction {
-            c.torsionSearchPreset = .manual
-            c.torsionLocalFraction = torsionLocalFraction
-        }
-        if let torsionLocalAmplitude {
-            c.torsionSearchPreset = .manual
-            c.torsionLocalAmplitude = torsionLocalAmplitude
-        }
-        if let torsionRandomResetProbability {
-            c.torsionSearchPreset = .manual
-            c.torsionRandomResetProbability = torsionRandomResetProbability
-        }
-        if let torsionPerturbationScale {
-            c.torsionSearchPreset = .manual
-            c.torsionPerturbationScale = torsionPerturbationScale
+        // Only apply individual torsion overrides when the saved preset is manual (or legacy nil).
+        if torsionSearchPreset == nil || torsionSearchPreset == .manual {
+            if let torsionExactFraction {
+                c.torsionSearchPreset = .manual
+                c.torsionExactFraction = torsionExactFraction
+            }
+            if let torsionLocalFraction {
+                c.torsionSearchPreset = .manual
+                c.torsionLocalFraction = torsionLocalFraction
+            }
+            if let torsionLocalAmplitude {
+                c.torsionSearchPreset = .manual
+                c.torsionLocalAmplitude = torsionLocalAmplitude
+            }
+            if let torsionRandomResetProbability {
+                c.torsionSearchPreset = .manual
+                c.torsionRandomResetProbability = torsionRandomResetProbability
+            }
+            if let torsionPerturbationScale {
+                c.torsionSearchPreset = .manual
+                c.torsionPerturbationScale = torsionPerturbationScale
+            }
         }
         return c
     }
@@ -477,6 +499,7 @@ struct SerializedDockingResult: Codable {
     let torsions: [Float]
     let positions: [Float]
     let refinementEnergy: Float?
+    let siteRankDelta: Float?
 
     init(from r: DockingResult) {
         id = r.id; energy = r.energy; stericEnergy = r.stericEnergy
@@ -489,6 +512,7 @@ struct SerializedDockingResult: Codable {
         torsions = r.pose.torsions
         positions = r.transformedAtomPositions.flatMap { [$0.x, $0.y, $0.z] }
         refinementEnergy = r.refinementEnergy
+        siteRankDelta = r.siteRankDelta
     }
 
     func toResult() -> DockingResult {
@@ -505,6 +529,7 @@ struct SerializedDockingResult: Codable {
         )
         r.clusterID = clusterID; r.clusterRank = clusterRank
         r.refinementEnergy = refinementEnergy
+        r.siteRankDelta = siteRankDelta
         var pos: [SIMD3<Float>] = []
         for i in stride(from: 0, to: positions.count - 2, by: 3) {
             pos.append(.init(positions[i], positions[i+1], positions[i+2]))

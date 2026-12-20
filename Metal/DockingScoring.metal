@@ -75,15 +75,58 @@ kernel void scorePoses(
     pose.energy = normalizedE + wPenalty * penalty + cPen;
 }
 
+/// Cooperatively transform ligand atoms across a 32-lane SIMDgroup into threadgroup memory.
+static inline void transformAtomsSIMD(
+    threadgroup float3         *tg_pos,
+    constant DockLigandAtom    *ligandAtoms,
+    uint                        nAtoms,
+    device const DockPose      &pose,
+    constant TorsionEdge       *torsionEdges,
+    constant int32_t           *movingIndices,
+    uint                        nTorsions,
+    uint                        simdLane,
+    uint                        simdSize)
+{
+    float3x3 rotMat = quatToMat3(pose.rotation);
+    float3 trans = pose.translation;
+    for (uint a = simdLane; a < nAtoms; a += simdSize) {
+        tg_pos[a] = rotMat * ligandAtoms[a].position + trans;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint t = 0; t < nTorsions; t++) {
+        float angle = pose.torsions[t];
+        if (abs(angle) < 1e-6f) continue;
+        TorsionEdge edge = torsionEdges[t];
+        if (edge.movingCount <= 0 || edge.atom1 < 0 || uint(edge.atom1) >= nAtoms
+            || edge.atom2 < 0 || uint(edge.atom2) >= nAtoms) continue;
+        float3 pivot = tg_pos[edge.atom1];
+        float3 axisVec = tg_pos[edge.atom2] - pivot;
+        float axisLen = length(axisVec);
+        if (axisLen < 1e-6f) continue;
+        float3 axis = axisVec / axisLen;
+        float cosA = cos(angle);
+        float sinA = sin(angle);
+        float oneMinusCos = 1.0f - cosA;
+        for (int i = int(simdLane); i < edge.movingCount; i += int(simdSize)) {
+            int atomIdx = movingIndices[edge.movingStart + i];
+            if (atomIdx < 0 || uint(atomIdx) >= nAtoms) continue;
+            float3 v = tg_pos[atomIdx] - pivot;
+            tg_pos[atomIdx] = pivot + v * cosA + cross(axis, v) * sinA + axis * (dot(axis, v) * oneMinusCos);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 /// Rescore poses against explicit receptor atoms instead of interpolated affinity maps.
 /// This mirrors Vina's late non-cache pose rescoring more closely for top basin representatives.
-/// Uses SIMD intrinsics: each SIMD group cooperatively scores one pose by distributing
-/// the protein atom inner loop across SIMD lanes, then reducing with simd_sum.
-/// Dispatch with (populationSize * simdWidth) threads so each SIMD group maps to one pose.
+/// Uses SIMD intrinsics: each SIMD group (1 threadgroup of simdWidth lanes) cooperatively
+/// transforms ligand atoms once into threadgroup memory, distributes the protein atom inner
+/// loop and intramolecular pairs across lanes, and reduces with simd_sum.
 kernel void scorePosesExplicit(
     device DockPose            *poses         [[buffer(0)]],
     constant DockLigandAtom    *ligandAtoms   [[buffer(1)]],
-    constant GridProteinAtom   *proteinAtoms  [[buffer(2)]],
+    device const GridProteinAtom *proteinAtoms [[buffer(2)]],
     constant GridParams        &gridParams    [[buffer(3)]],
     constant GAParams          &gaParams      [[buffer(4)]],
     constant TorsionEdge       *torsionEdges  [[buffer(5)]],
@@ -95,7 +138,6 @@ kernel void scorePosesExplicit(
     uint                        simdLane      [[thread_index_in_simdgroup]],
     uint                        simdSize      [[threads_per_simdgroup]])
 {
-    // Each SIMD group handles one pose; lanes split the protein atom loop
     uint poseIdx = tid / simdSize;
     if (poseIdx >= gaParams.populationSize) return;
 
@@ -103,50 +145,74 @@ kernel void scorePosesExplicit(
     uint nAtoms = min(gaParams.numLigandAtoms, 128u);
     uint nTorsions = min(gaParams.numTorsions, 32u);
 
-    float3 positions[128];
-    transformAtoms(positions, ligandAtoms, nAtoms, pose, torsionEdges, movingIndices, nTorsions);
+    threadgroup float3 tg_pos[128];
+    transformAtomsSIMD(tg_pos, ligandAtoms, nAtoms, pose, torsionEdges, movingIndices, nTorsions, simdLane, simdSize);
 
     float3 boxMin = searchBoxMin(gridParams);
     float3 boxMax = searchBoxMax(gridParams);
 
-    float totalSteric = 0.0f;
-    float totalHydrophobic = 0.0f;
-    float totalHBond = 0.0f;
-    float penalty = 0.0f;
+    // Compute ligand bounding sphere and out-of-box penalty once across the SIMD group.
+    float3 laneCentroid = float3(0.0f);
+    float lanePenalty = 0.0f;
+    for (uint a = simdLane; a < nAtoms; a += simdSize) {
+        float3 r = tg_pos[a];
+        laneCentroid += r;
+        lanePenalty += outOfBoxPenalty(r, boxMin, boxMax);
+    }
+    float3 ligCentroid = simd_sum(laneCentroid) / float(max(nAtoms, 1u));
+    float penalty = simd_sum(lanePenalty);
+    float laneMaxR2 = 0.0f;
+    for (uint a = simdLane; a < nAtoms; a += simdSize) {
+        laneMaxR2 = max(laneMaxR2, distance_squared(tg_pos[a], ligCentroid));
+    }
+    float cullR = sqrt(simd_max(laneMaxR2)) + 8.0f + 1e-4f;
+    float cullR2 = cullR * cullR;
 
-    for (uint a = 0; a < nAtoms; a++) {
-        float3 r = positions[a];
-
-        penalty += outOfBoxPenalty(r, boxMin, boxMax);
-
-        // SIMD-cooperative: distribute protein atoms across lanes, reduce with simd_sum
-        float laneSteric = 0.0f;
-        float laneHydrophobic = 0.0f;
-        float laneHBond = 0.0f;
-        for (uint p = simdLane; p < gridParams.numProteinAtoms; p += simdSize) {
-            float dist = distance(r, proteinAtoms[p].position);
-            if (dist < 8.0f) {
-                VinaTerms terms = vinaPairEnergyDecomposed(ligandAtoms[a].vinaType, proteinAtoms[p].vinaType, dist);
+    // Single pass over protein atoms with ligand bounding-sphere culling.
+    float laneSteric = 0.0f;
+    float laneHydrophobic = 0.0f;
+    float laneHBond = 0.0f;
+    uint nProt = gridParams.numProteinAtoms;
+    for (uint p = simdLane; p < nProt; p += simdSize) {
+        float3 pPos = proteinAtoms[p].position;
+        if (distance_squared(pPos, ligCentroid) >= cullR2) continue;
+        int pType = proteinAtoms[p].vinaType;
+        for (uint a = 0; a < nAtoms; a++) {
+            float dist2 = distance_squared(tg_pos[a], pPos);
+            if (dist2 < 64.0f) {
+                VinaTerms terms = vinaPairEnergyDecomposed(ligandAtoms[a].vinaType, pType, sqrt(dist2));
                 laneSteric += terms.steric;
                 laneHydrophobic += terms.hydrophobic;
                 laneHBond += terms.hbond;
             }
         }
-        // Reduce partial sums across SIMD lanes
-        totalSteric += simd_sum(laneSteric);
-        totalHydrophobic += simd_sum(laneHydrophobic);
-        totalHBond += simd_sum(laneHBond);
     }
+    float totalSteric = simd_sum(laneSteric);
+    float totalHydrophobic = simd_sum(laneHydrophobic);
+    float totalHBond = simd_sum(laneHBond);
 
-    // Only lane 0 writes the final result (all lanes have identical reduced values)
-    if (simdLane != 0) return;
+    // Parallelize intramolecular pair energy across SIMD lanes
+    float laneIntra = 0.0f;
+    uint nPairs = gaParams.numIntraPairs;
+    for (uint p = simdLane; p < nPairs; p += simdSize) {
+        uint packed = intraPairs[p];
+        uint i = packed & 0xFFFFu;
+        uint j = packed >> 16u;
+        if (i >= nAtoms || j >= nAtoms) continue;
+        float dist2 = distance_squared(tg_pos[i], tg_pos[j]);
+        if (dist2 < 64.0f) {
+            laneIntra += vinaPairEnergy(ligandAtoms[i].vinaType, ligandAtoms[j].vinaType, sqrt(dist2));
+        }
+    }
+    float totalIntra = simd_sum(laneIntra);
+
+    if (simdLane != 0u) return;
 
     float totalIntermolecular = totalSteric + totalHydrophobic + totalHBond;
-    float intraDelta = intramolecularLigandEnergy(positions, ligandAtoms, nAtoms, intraPairs, gaParams.numIntraPairs)
-        - gaParams.referenceIntraEnergy;
+    float intraDelta = totalIntra - gaParams.referenceIntraEnergy;
 
     float cPen = evaluateConstraintPenalty(
-        positions, ligandAtoms, nAtoms, pharmaConstraints, pharmaParams);
+        tg_pos, ligandAtoms, nAtoms, pharmaConstraints, pharmaParams);
 
     float nRotF = float(nTorsions);
     float normFactor = vinaRotNormalization(nRotF);
@@ -168,15 +234,15 @@ kernel void scorePosesExplicit(
 kernel void decomposeVinaEnergy(
     device DockPose            *poses         [[buffer(0)]],
     constant DockLigandAtom    *ligandAtoms   [[buffer(1)]],
-    constant GridProteinAtom   *proteinAtoms  [[buffer(2)]],
+    device const GridProteinAtom *proteinAtoms [[buffer(2)]],
     constant GridParams        &gridParams    [[buffer(3)]],
     constant GAParams          &gaParams      [[buffer(4)]],
     constant TorsionEdge       *torsionEdges  [[buffer(5)]],
     constant int32_t           *movingIndices [[buffer(6)]],
     uint                        tid           [[thread_position_in_grid]],
-    uint                        simdLane      [[thread_index_in_simdgroup]])
+    uint                        simdLane      [[thread_index_in_simdgroup]],
+    uint                        simdSize      [[threads_per_simdgroup]])
 {
-    uint simdSize = 32u;
     uint poseIdx = tid / simdSize;
     if (poseIdx >= gaParams.populationSize) return;
 
@@ -184,33 +250,44 @@ kernel void decomposeVinaEnergy(
     uint nAtoms = min(gaParams.numLigandAtoms, 128u);
     uint nTorsions = min(gaParams.numTorsions, 32u);
 
-    float3 positions[128];
-    transformAtoms(positions, ligandAtoms, nAtoms, pose, torsionEdges, movingIndices, nTorsions);
+    threadgroup float3 tg_pos[128];
+    transformAtomsSIMD(tg_pos, ligandAtoms, nAtoms, pose, torsionEdges, movingIndices, nTorsions, simdLane, simdSize);
 
-    float totalSteric = 0.0f;
-    float totalHydrophobic = 0.0f;
-    float totalHBond = 0.0f;
+    float3 laneCentroid = float3(0.0f);
+    for (uint a = simdLane; a < nAtoms; a += simdSize) {
+        laneCentroid += tg_pos[a];
+    }
+    float3 ligCentroid = simd_sum(laneCentroid) / float(max(nAtoms, 1u));
+    float laneMaxR2 = 0.0f;
+    for (uint a = simdLane; a < nAtoms; a += simdSize) {
+        laneMaxR2 = max(laneMaxR2, distance_squared(tg_pos[a], ligCentroid));
+    }
+    float cullR = sqrt(simd_max(laneMaxR2)) + 8.0f + 1e-4f;
+    float cullR2 = cullR * cullR;
 
-    for (uint a = 0; a < nAtoms; a++) {
-        float3 r = positions[a];
-        float laneSteric = 0.0f;
-        float laneHydrophobic = 0.0f;
-        float laneHBond = 0.0f;
-        for (uint p = simdLane; p < gridParams.numProteinAtoms; p += simdSize) {
-            float dist = distance(r, proteinAtoms[p].position);
-            if (dist < 8.0f) {
-                VinaTerms terms = vinaPairEnergyDecomposed(ligandAtoms[a].vinaType, proteinAtoms[p].vinaType, dist);
+    float laneSteric = 0.0f;
+    float laneHydrophobic = 0.0f;
+    float laneHBond = 0.0f;
+    uint nProt = gridParams.numProteinAtoms;
+    for (uint p = simdLane; p < nProt; p += simdSize) {
+        float3 pPos = proteinAtoms[p].position;
+        if (distance_squared(pPos, ligCentroid) >= cullR2) continue;
+        int pType = proteinAtoms[p].vinaType;
+        for (uint a = 0; a < nAtoms; a++) {
+            float dist2 = distance_squared(tg_pos[a], pPos);
+            if (dist2 < 64.0f) {
+                VinaTerms terms = vinaPairEnergyDecomposed(ligandAtoms[a].vinaType, pType, sqrt(dist2));
                 laneSteric += terms.steric;
                 laneHydrophobic += terms.hydrophobic;
                 laneHBond += terms.hbond;
             }
         }
-        totalSteric += simd_sum(laneSteric);
-        totalHydrophobic += simd_sum(laneHydrophobic);
-        totalHBond += simd_sum(laneHBond);
     }
+    float totalSteric = simd_sum(laneSteric);
+    float totalHydrophobic = simd_sum(laneHydrophobic);
+    float totalHBond = simd_sum(laneHBond);
 
-    if (simdLane != 0) return;
+    if (simdLane != 0u) return;
 
     pose.stericEnergy      = totalSteric;
     pose.hydrophobicEnergy = totalHydrophobic;
@@ -388,263 +465,252 @@ inline DrusinaDecomposition computeDrusinaCorrections(
         numValidLigRings++;
     }
 
-    // ---- π-π stacking (ligand rings vs protein rings) ----
-    // A ring has two faces and an edge girdle, so it takes at most three
-    // partners: the best face-to-face stack on each side plus the best
-    // T-shaped contact. Summing over every protein ring in range let a
-    // ring buried among aromatics collect an arbitrary number of stacks.
-    for (uint lr = 0; lr < numValidLigRings; lr++) {
-        float3 centroid = ligRingCentroid[lr];
-        float3 norm = ligRingNormal[lr];
-        float bestFaceUp = 0.0f, bestFaceDown = 0.0f, bestEdge = 0.0f;
+    // ---- π-π stacking (ligand rings vs protein rings, parallel-displaced face-to-face only) ----
+    if (params.wPiPi != 0.0f) {
+        for (uint lr = 0; lr < numValidLigRings; lr++) {
+            float3 centroid = ligRingCentroid[lr];
+            float3 norm = ligRingNormal[lr];
+            float bestFaceUp = 0.0f, bestFaceDown = 0.0f;
+
+            for (uint pr = 0; pr < params.numProteinRings; pr++) {
+                float3 prCentroid = proteinRings[pr].centroid;
+                if (distance_squared(ligCentroid, prCentroid) > cullRadiusSq) continue;
+                float d = distance(centroid, prCentroid);
+                if (d < kICPiStackDistMin || d > kICPiStackFaceDistMax) continue;
+                float3 prNormal = proteinRings[pr].normal;
+                float dotN = abs(dot(norm, prNormal));
+
+                // Face-to-face / parallel displaced
+                if (dotN >= kICPiStackFaceCosMin) {
+                    float offset = drusinaLateralOffset(centroid, norm, prCentroid);
+                    if (offset <= kICPiStackOffsetMax) {
+                        float gate = drusinaAngleGate(dotN, kICPiStackFaceCosMin, 1.0f);
+                        float score = params.wPiPi * gate *
+                            drusinaRamp(d - kICPiStackFaceDistOpt,
+                                        kICPiStackFaceRampInner, kICPiStackFaceRampOuter);
+                        if (dot(prCentroid - centroid, norm) >= 0.0f) bestFaceUp = min(bestFaceUp, score);
+                        else                                          bestFaceDown = min(bestFaceDown, score);
+                    }
+                }
+            }
+            if (bestFaceUp   < 0.0f) { piPiE += bestFaceUp;   interactionCount++; }
+            if (bestFaceDown < 0.0f) { piPiE += bestFaceDown; interactionCount++; }
+        }
+    }
+
+    // ---- π-cation (guarded by wPiCation != 0) ----
+    if (params.wPiCation != 0.0f) {
+        for (uint lr = 0; lr < numValidLigRings; lr++) {
+            float3 centroid = ligRingCentroid[lr];
+            float3 norm = ligRingNormal[lr];
+            float bestUp = 0.0f, bestDown = 0.0f;
+
+            for (uint pc = 0; pc < params.numProteinCations; pc++) {
+                float3 cPos = proteinCations[pc].xyz;
+                if (distance_squared(ligCentroid, cPos) > cullRadiusSq) continue;
+                float d = distance(centroid, cPos);
+                if (d < 1e-4f || d > kICPiCationDistMax) continue;
+                if (drusinaLateralOffset(centroid, norm, cPos) > kICPiCationOffsetMax) continue;
+                float cosA = abs(dot((cPos - centroid) / d, norm));
+                if (cosA < kICPiCationCosMin) continue;
+                float score = params.wPiCation * drusinaAngleGate(cosA, kICPiCationCosMin, 1.0f) *
+                    drusinaRamp(d - kICPiCationDistOpt, kICPiCationRampInner, kICPiCationRampOuter);
+                if (dot(cPos - centroid, norm) >= 0.0f) bestUp = min(bestUp, score);
+                else                                    bestDown = min(bestDown, score);
+            }
+            if (bestUp   < 0.0f) { piCationE += bestUp;   interactionCount++; }
+            if (bestDown < 0.0f) { piCationE += bestDown; interactionCount++; }
+        }
 
         for (uint pr = 0; pr < params.numProteinRings; pr++) {
             float3 prCentroid = proteinRings[pr].centroid;
             if (distance_squared(ligCentroid, prCentroid) > cullRadiusSq) continue;
-            float d = distance(centroid, prCentroid);
-            if (d < kICPiStackDistMin || d > kICPiStackEdgeDistMax) continue;
             float3 prNormal = proteinRings[pr].normal;
-            float dotN = abs(dot(norm, prNormal));
-
-            // Face-to-face / parallel displaced
-            if (dotN >= kICPiStackFaceCosMin && d <= kICPiStackFaceDistMax) {
-                float offset = drusinaLateralOffset(centroid, norm, prCentroid);
-                if (offset <= kICPiStackOffsetMax) {
-                    float gate = drusinaAngleGate(dotN, kICPiStackFaceCosMin, 1.0f);
-                    float score = params.wPiPi * gate *
-                        drusinaRamp(d - kICPiStackFaceDistOpt,
-                                    kICPiStackFaceRampInner, kICPiStackFaceRampOuter);
-                    if (dot(prCentroid - centroid, norm) >= 0.0f) bestFaceUp = min(bestFaceUp, score);
-                    else                                          bestFaceDown = min(bestFaceDown, score);
-                }
+            float best = 0.0f;
+            for (uint a = 0; a < nAtoms; a++) {
+                if (int(ligandAtoms[a].formalCharge) <= 0) continue;
+                float d = distance(positions[a], prCentroid);
+                if (d < 1e-4f || d > kICPiCationDistMax) continue;
+                if (drusinaLateralOffset(prCentroid, prNormal, positions[a]) > kICPiCationOffsetMax) continue;
+                float cosA = abs(dot((positions[a] - prCentroid) / d, prNormal));
+                if (cosA < kICPiCationCosMin) continue;
+                best = min(best, params.wPiCation * drusinaAngleGate(cosA, kICPiCationCosMin, 1.0f) *
+                    drusinaRamp(d - kICPiCationDistOpt, kICPiCationRampInner, kICPiCationRampOuter));
             }
-            // Edge-to-face / T-shaped
-            else if (dotN <= kICPiStackEdgeCosMax) {
-                float gate = drusinaAngleGate(dotN, kICPiStackEdgeCosMax, 0.0f);
-                float score = params.wPiPi * kICPiStackEdgeScale * gate *
-                    drusinaRamp(d - kICPiStackEdgeDistOpt,
-                                kICPiStackEdgeRampInner, kICPiStackEdgeRampOuter);
-                bestEdge = min(bestEdge, score);
-            }
+            if (best < 0.0f) { piCationE += best; interactionCount++; }
         }
-        if (bestFaceUp   < 0.0f) { piPiE += bestFaceUp;   interactionCount++; }
-        if (bestFaceDown < 0.0f) { piPiE += bestFaceDown; interactionCount++; }
-        if (bestEdge     < 0.0f) { piPiE += bestEdge;     interactionCount++; }
     }
 
-    // ---- π-cation: ligand ring vs protein cations (best cation per ring face) ----
-    for (uint lr = 0; lr < numValidLigRings; lr++) {
-        float3 centroid = ligRingCentroid[lr];
-        float3 norm = ligRingNormal[lr];
-        float bestUp = 0.0f, bestDown = 0.0f;
+    // ---- Salt bridge: one contribution per protein charged group (formal-charge-only) ----
+    if (params.wSaltBridge != 0.0f) {
+        for (uint g = 0; g < params.numSaltBridgeGroups; g++) {
+            float3 gCentroid = saltBridgeGroups[g].centroid;
+            if (distance_squared(ligCentroid, gCentroid) > cullRadiusSq) continue;
+            int groupSign = saltBridgeGroups[g].chargeSign;
+            float best = 0.0f;
 
-        for (uint pc = 0; pc < params.numProteinCations; pc++) {
-            float3 cPos = proteinCations[pc].xyz;
-            if (distance_squared(ligCentroid, cPos) > cullRadiusSq) continue;
-            float d = distance(centroid, cPos);
-            if (d > kICPiCationDistMax) continue;
-            if (drusinaLateralOffset(centroid, norm, cPos) > kICPiCationOffsetMax) continue;
-            float cosA = abs(dot(normalize(cPos - centroid), norm));
-            if (cosA < kICPiCationCosMin) continue;
-            float score = params.wPiCation * drusinaAngleGate(cosA, kICPiCationCosMin, 1.0f) *
-                drusinaRamp(d - kICPiCationDistOpt, kICPiCationRampInner, kICPiCationRampOuter);
-            if (dot(cPos - centroid, norm) >= 0.0f) bestUp = min(bestUp, score);
-            else                                    bestDown = min(bestDown, score);
-        }
-        if (bestUp   < 0.0f) { piCationE += bestUp;   interactionCount++; }
-        if (bestDown < 0.0f) { piCationE += bestDown; interactionCount++; }
-    }
+            for (uint a = 0; a < nAtoms; a++) {
+                int ligCharge = int(ligandAtoms[a].formalCharge);
+                if (ligCharge == 0) continue;
+                if (ligCharge * groupSign >= 0) continue;  // need opposite signs
 
-    // ---- π-cation: protein rings vs ligand cations (best ligand cation per ring) ----
-    for (uint pr = 0; pr < params.numProteinRings; pr++) {
-        float3 prCentroid = proteinRings[pr].centroid;
-        if (distance_squared(ligCentroid, prCentroid) > cullRadiusSq) continue;
-        float3 prNormal = proteinRings[pr].normal;
-        float best = 0.0f;
-        for (uint a = 0; a < nAtoms; a++) {
-            if (ligandAtoms[a].formalCharge <= 0) continue;
-            float d = distance(positions[a], prCentroid);
-            if (d > kICPiCationDistMax) continue;
-            if (drusinaLateralOffset(prCentroid, prNormal, positions[a]) > kICPiCationOffsetMax) continue;
-            float cosA = abs(dot(normalize(positions[a] - prCentroid), prNormal));
-            if (cosA < kICPiCationCosMin) continue;
-            best = min(best, params.wPiCation * drusinaAngleGate(cosA, kICPiCationCosMin, 1.0f) *
-                drusinaRamp(d - kICPiCationDistOpt, kICPiCationRampInner, kICPiCationRampOuter));
-        }
-        if (best < 0.0f) { piCationE += best; interactionCount++; }
-    }
-
-    // ---- Salt bridge: one contribution per protein charged group ----
-    // Donald 2011 pairs groups, not atoms. A ligand carboxylate has two
-    // oxygens, and both used to score against the same Arg guanidinium.
-    // Burial-weighted: exposed salt bridges contribute little (Bissantz 2010).
-    // Fallback: sign of a large partial charge when the formal charge is 0
-    // (handles neutral SMILES where ionizable groups are not protonated).
-    for (uint g = 0; g < params.numSaltBridgeGroups; g++) {
-        float3 gCentroid = saltBridgeGroups[g].centroid;
-        if (distance_squared(ligCentroid, gCentroid) > cullRadiusSq) continue;
-        int groupSign = saltBridgeGroups[g].chargeSign;
-        float best = 0.0f;
-
-        for (uint a = 0; a < nAtoms; a++) {
-            int ligCharge = ligandAtoms[a].formalCharge;
-            float chargeScale = 1.0f;
-            if (ligCharge == 0) {
-                float q = ligandAtoms[a].charge;
-                if (q > kICSaltBridgeChargeThreshold) ligCharge = 1;
-                else if (q < -kICSaltBridgeChargeThreshold) ligCharge = -1;
-                else continue;
-                chargeScale = kICSaltBridgePartialScale;
+                float d = distance(positions[a], gCentroid);
+                if (d > kICSaltBridgeDistMax) continue;
+                float distScore = drusinaRamp(d - kICSaltBridgeDistOpt,
+                                              kICSaltBridgeRampInner, kICSaltBridgeRampOuter);
+                best = min(best, params.wSaltBridge * distScore *
+                                 saltBridgeGroups[g].burialFactor);
             }
-            if (ligCharge * groupSign >= 0) continue;  // need opposite signs
-
-            float d = distance(positions[a], gCentroid);
-            if (d > kICSaltBridgeDistMax) continue;
-            float distScore = drusinaRamp(d - kICSaltBridgeDistOpt,
-                                          kICSaltBridgeRampInner, kICSaltBridgeRampOuter);
-            best = min(best, params.wSaltBridge * distScore *
-                             saltBridgeGroups[g].burialFactor * chargeScale);
+            if (best < 0.0f) { saltBridgeE += best; interactionCount++; }
         }
-        if (best < 0.0f) { saltBridgeE += best; interactionCount++; }
     }
 
     // ---- Amide-π stacking: protein amide plane ↔ ligand aromatic ring ----
-    // One amide per ring face. A typical protein contributes 100-300 amide
-    // planes, nearly all backbone, so summing over them turned this term into
-    // a burial-depth readout (regression report RC3).
-    for (uint lr = 0; lr < numValidLigRings; lr++) {
-        float3 centroid = ligRingCentroid[lr];
-        float3 norm = ligRingNormal[lr];
-        float bestUp = 0.0f, bestDown = 0.0f;
+    if (params.wAmideStack != 0.0f) {
+        for (uint lr = 0; lr < numValidLigRings; lr++) {
+            float3 centroid = ligRingCentroid[lr];
+            float3 norm = ligRingNormal[lr];
+            float bestUp = 0.0f, bestDown = 0.0f;
 
-        for (uint am = 0; am < params.numProteinAmides; am++) {
-            float3 amCentroid = proteinAmides[am].centroid;
-            if (distance_squared(ligCentroid, amCentroid) > cullRadiusSq) continue;
-            float d = distance(centroid, amCentroid);
-            if (d < kICAmidePiDistMin || d > kICAmidePiDistMax) continue;
-            float dotN = abs(dot(norm, proteinAmides[am].normal));
-            if (dotN < kICAmidePiCosMin) continue;
-            if (drusinaLateralOffset(centroid, norm, amCentroid) > kICAmidePiOffsetMax) continue;
+            for (uint am = 0; am < params.numProteinAmides; am++) {
+                float3 amCentroid = proteinAmides[am].centroid;
+                if (distance_squared(ligCentroid, amCentroid) > cullRadiusSq) continue;
+                float d = distance(centroid, amCentroid);
+                if (d < kICAmidePiDistMin || d > kICAmidePiDistMax) continue;
+                float dotN = abs(dot(norm, proteinAmides[am].normal));
+                if (dotN < kICAmidePiCosMin) continue;
+                if (drusinaLateralOffset(centroid, norm, amCentroid) > kICAmidePiOffsetMax) continue;
 
-            float score = params.wAmideStack * drusinaAngleGate(dotN, kICAmidePiCosMin, 1.0f) *
-                drusinaRamp(d - kICAmidePiDistOpt, kICAmidePiRampInner, kICAmidePiRampOuter);
-            if (dot(amCentroid - centroid, norm) >= 0.0f) bestUp = min(bestUp, score);
-            else                                          bestDown = min(bestDown, score);
+                float score = params.wAmideStack * drusinaAngleGate(dotN, kICAmidePiCosMin, 1.0f) *
+                    drusinaRamp(d - kICAmidePiDistOpt, kICAmidePiRampInner, kICAmidePiRampOuter);
+                if (dot(amCentroid - centroid, norm) >= 0.0f) bestUp = min(bestUp, score);
+                else                                          bestDown = min(bestDown, score);
+            }
+            if (bestUp   < 0.0f) { amidePiE += bestUp;   interactionCount++; }
+            if (bestDown < 0.0f) { amidePiE += bestDown; interactionCount++; }
         }
-        if (bestUp   < 0.0f) { amidePiE += bestUp;   interactionCount++; }
-        if (bestDown < 0.0f) { amidePiE += bestDown; interactionCount++; }
     }
 
     // ---- Halogen bonds: C-X...O/N with σ-hole angle check ----
-    // One acceptor per halogen: a C-X σ-hole is a single lobe along the bond
-    // axis and cannot engage two acceptors at once, but the old loop summed
-    // over every acceptor in range (e.g. both carboxylate oxygens).
-    // Fluorine has no usable σ-hole (Auffinger 2004) and is skipped.
-    for (uint h = 0; h < params.numHalogens; h++) {
-        int hi = halogenInfo[h].halogenAtomIndex;
-        int ci = halogenInfo[h].carbonAtomIndex;
-        int elemType = halogenInfo[h].elementType;
-        if (hi < 0 || ci < 0 || uint(hi) >= nAtoms || uint(ci) >= nAtoms) continue;
-        if (elemType == 0) continue;  // F
+    if (params.wHalogenBond != 0.0f) {
+        for (uint h = 0; h < params.numHalogens; h++) {
+            int hi = halogenInfo[h].halogenAtomIndex;
+            int ci = halogenInfo[h].carbonAtomIndex;
+            int elemType = halogenInfo[h].elementType;
+            if (hi < 0 || ci < 0 || uint(hi) >= nAtoms || uint(ci) >= nAtoms) continue;
+            if (elemType == 0) continue;  // F
 
-        float optDist = kICHalogenDistOptCl;
-        if      (elemType == 2) optDist = kICHalogenDistOptBr;
-        else if (elemType == 3) optDist = kICHalogenDistOptI;
+            float optDist = kICHalogenDistOptCl;
+            if      (elemType == 2) optDist = kICHalogenDistOptBr;
+            else if (elemType == 3) optDist = kICHalogenDistOptI;
 
-        float3 halPos = positions[hi];
-        float3 xToC = normalize(positions[ci] - halPos);
-        float best = 0.0f;
+            float3 halPos = positions[hi];
+            float3 xToCVec = positions[ci] - halPos;
+            float xToCLenSq = length_squared(xToCVec);
+            if (xToCLenSq < 1e-10f) continue;
+            float3 xToC = xToCVec * rsqrt(xToCLenSq);
+            float best = 0.0f;
 
+            for (uint p = 0; p < numProteinAtoms; p++) {
+                float3 pPos = proteinAtoms[p].position;
+                if (distance_squared(ligCentroid, pPos) > cullRadiusSq) continue;
+                if (!xsIsAcceptor(proteinAtoms[p].vinaType)) continue;
+
+                float d = distance(halPos, pPos);
+                if (d < kICHalogenDistMin || d > kICHalogenDistMax) continue;
+
+                float cosTheta = dot(xToC, normalize(pPos - halPos));
+                if (cosTheta > kICHalogenCosMax) continue;
+                float angleFactor = drusinaAngleGate(cosTheta, kICHalogenCosMax, -1.0f);
+                best = min(best, params.wHalogenBond * angleFactor *
+                                 drusinaRamp(d - optDist, kICHalogenRampInner, kICHalogenRampOuter));
+            }
+            if (best < 0.0f) { halogenE += best; interactionCount++; }
+        }
+    }
+
+    // ---- Chalcogen bonds (guarded by wChalcogenBond != 0) ----
+    if (params.wChalcogenBond != 0.0f) {
+        for (uint ch = 0; ch < params.numChalcogens; ch++) {
+            int si = chalcogenInfo[ch].sulfurAtomIndex;
+            int ci = chalcogenInfo[ch].carbonAtomIndex;
+            if (si < 0 || ci < 0 || uint(si) >= nAtoms || uint(ci) >= nAtoms) continue;
+            float3 sPos = positions[si];
+            float3 sToCVec = positions[ci] - sPos;
+            float sToCLenSq = length_squared(sToCVec);
+            if (sToCLenSq < 1e-10f) continue;
+            float3 sToC = sToCVec * rsqrt(sToCLenSq);
+            float best = 0.0f;
+
+            for (uint p = 0; p < numProteinAtoms; p++) {
+                float3 pPos = proteinAtoms[p].position;
+                if (distance_squared(ligCentroid, pPos) > cullRadiusSq) continue;
+                if (!xsIsAcceptor(proteinAtoms[p].vinaType)) continue;
+
+                float d = distance(sPos, pPos);
+                if (d < kICChalcogenDistMin || d > kICChalcogenDistMax) continue;
+
+                float cosTheta = dot(sToC, normalize(pPos - sPos));
+                if (cosTheta > kICChalcogenCosMax) continue;
+                float angleFactor = drusinaAngleGate(cosTheta, kICChalcogenCosMax, -1.0f);
+                best = min(best, params.wChalcogenBond * angleFactor *
+                                 drusinaRamp(d - kICChalcogenDistOpt,
+                                             kICChalcogenRampInner, kICChalcogenRampOuter));
+            }
+            if (best < 0.0f) { chalcogenE += best; interactionCount++; }
+        }
+
+        for (uint pch = 0; pch < params.numProteinChalcogens; pch++) {
+            float3 sPos = proteinChalcogens[pch].position;
+            if (distance_squared(ligCentroid, sPos) > cullRadiusSq) continue;
+            float3 sToC = proteinChalcogens[pch].bondedCDir;
+            float best = 0.0f;
+
+            for (uint a = 0; a < nAtoms; a++) {
+                if (!xsIsAcceptor(ligandAtoms[a].vinaType)) continue;
+
+                float d = distance(positions[a], sPos);
+                if (d < kICChalcogenDistMin || d > kICChalcogenDistMax) continue;
+
+                float cosTheta = dot(sToC, normalize(positions[a] - sPos));
+                if (cosTheta > kICChalcogenCosMax) continue;
+                float angleFactor = drusinaAngleGate(cosTheta, kICChalcogenCosMax, -1.0f);
+                best = min(best, params.wChalcogenBond * angleFactor *
+                                 drusinaRamp(d - kICChalcogenDistOpt,
+                                             kICChalcogenRampInner, kICChalcogenRampOuter));
+            }
+            if (best < 0.0f) { chalcogenE += best; interactionCount++; }
+        }
+    }
+
+    // ---- Metal coordination (best coordinating ligand atom per metal, per-metal optima) ----
+    if (params.wMetalCoord != 0.0f) {
         for (uint p = 0; p < numProteinAtoms; p++) {
-            float3 pPos = proteinAtoms[p].position;
-            if (distance_squared(ligCentroid, pPos) > cullRadiusSq) continue;
-            if (!xsIsAcceptor(proteinAtoms[p].vinaType)) continue;
+            if (proteinAtoms[p].vinaType != VINA_MET_D) continue;
+            float3 mPos = proteinAtoms[p].position;
+            if (distance_squared(ligCentroid, mPos) > cullRadiusSq) continue;
+            uint metalKind = (proteinAtoms[p].flags & GRPROT_METAL_MASK) >> GRPROT_METAL_SHIFT;
+            float metalOpt = kICMetalDistOpt;
+            if      (metalKind == GRPROT_METAL_ZN_FE) metalOpt = kICMetalDistOptZnFe;
+            else if (metalKind == GRPROT_METAL_MG)    metalOpt = kICMetalDistOptMg;
+            else if (metalKind == GRPROT_METAL_MN)    metalOpt = kICMetalDistOptMn;
+            else if (metalKind == GRPROT_METAL_CA)    metalOpt = kICMetalDistOptCa;
 
-            float d = distance(halPos, pPos);
-            if (d < kICHalogenDistMin || d > kICHalogenDistMax) continue;
-
-            float cosTheta = dot(xToC, normalize(pPos - halPos));
-            if (cosTheta > kICHalogenCosMax) continue;
-            float angleFactor = drusinaAngleGate(cosTheta, kICHalogenCosMax, -1.0f);
-            best = min(best, params.wHalogenBond * angleFactor *
-                             drusinaRamp(d - optDist, kICHalogenRampInner, kICHalogenRampOuter));
-        }
-        if (best < 0.0f) { halogenE += best; interactionCount++; }
-    }
-
-    // ---- Chalcogen bonds: ligand C-S...O/N with σ-hole angle check ----
-    // One acceptor per σ-hole. A thioether has two C-S bonds and therefore two
-    // σ-holes, which arrive as two ChalcogenBondInfo records for the same S.
-    for (uint ch = 0; ch < params.numChalcogens; ch++) {
-        int si = chalcogenInfo[ch].sulfurAtomIndex;
-        int ci = chalcogenInfo[ch].carbonAtomIndex;
-        if (si < 0 || ci < 0 || uint(si) >= nAtoms || uint(ci) >= nAtoms) continue;
-        float3 sPos = positions[si];
-        float3 sToC = normalize(positions[ci] - sPos);
-        float best = 0.0f;
-
-        for (uint p = 0; p < numProteinAtoms; p++) {
-            float3 pPos = proteinAtoms[p].position;
-            if (distance_squared(ligCentroid, pPos) > cullRadiusSq) continue;
-            if (!xsIsAcceptor(proteinAtoms[p].vinaType)) continue;
-
-            float d = distance(sPos, pPos);
-            if (d < kICChalcogenDistMin || d > kICChalcogenDistMax) continue;
-
-            float cosTheta = dot(sToC, normalize(pPos - sPos));
-            if (cosTheta > kICChalcogenCosMax) continue;
-            float angleFactor = drusinaAngleGate(cosTheta, kICChalcogenCosMax, -1.0f);
-            best = min(best, params.wChalcogenBond * angleFactor *
-                             drusinaRamp(d - kICChalcogenDistOpt,
-                                         kICChalcogenRampInner, kICChalcogenRampOuter));
-        }
-        if (best < 0.0f) { chalcogenE += best; interactionCount++; }
-    }
-
-    // ---- Protein chalcogen bonds: protein S (Met/Cys) → ligand N/O ----
-    for (uint pch = 0; pch < params.numProteinChalcogens; pch++) {
-        float3 sPos = proteinChalcogens[pch].position;
-        if (distance_squared(ligCentroid, sPos) > cullRadiusSq) continue;
-        float3 sToC = proteinChalcogens[pch].bondedCDir;  // σ-hole lies opposite
-        float best = 0.0f;
-
-        for (uint a = 0; a < nAtoms; a++) {
-            if (!xsIsAcceptor(ligandAtoms[a].vinaType)) continue;
-
-            float d = distance(positions[a], sPos);
-            if (d < kICChalcogenDistMin || d > kICChalcogenDistMax) continue;
-
-            float cosTheta = dot(sToC, normalize(positions[a] - sPos));
-            if (cosTheta > kICChalcogenCosMax) continue;
-            float angleFactor = drusinaAngleGate(cosTheta, kICChalcogenCosMax, -1.0f);
-            best = min(best, params.wChalcogenBond * angleFactor *
-                             drusinaRamp(d - kICChalcogenDistOpt,
-                                         kICChalcogenRampInner, kICChalcogenRampOuter));
-        }
-        if (best < 0.0f) { chalcogenE += best; interactionCount++; }
-    }
-
-    // ---- Metal coordination (best coordinating ligand atom per metal) ----
-    // Verdonk 2003: the scoring funnel reaches further than the coordination
-    // shell so the GA has a gradient to follow into the site.
-    for (uint p = 0; p < numProteinAtoms; p++) {
-        if (proteinAtoms[p].vinaType != VINA_MET_D) continue;
-        float3 mPos = proteinAtoms[p].position;
-        if (distance_squared(ligCentroid, mPos) > cullRadiusSq) continue;
-        float bestMetalScore = 0.0f;
-        for (uint a = 0; a < nAtoms; a++) {
-            int lt = ligandAtoms[a].vinaType;
-            bool isCoord = (lt == VINA_N_A || lt == VINA_N_DA || lt == VINA_N_D ||
-                            lt == VINA_O_A || lt == VINA_O_DA || lt == VINA_S_P);
-            if (!isCoord) continue;
-            float d = distance(positions[a], mPos);
-            if (d > kICMetalScoreCutoff) continue;
-            float score = drusinaRamp(d - kICMetalDistOpt, kICMetalRampInner, kICMetalRampOuter);
-            bestMetalScore = min(bestMetalScore, params.wMetalCoord * score);
-        }
-        if (bestMetalScore < 0.0f) {
-            metalE += bestMetalScore;
-            interactionCount++;
+            float bestMetalScore = 0.0f;
+            for (uint a = 0; a < nAtoms; a++) {
+                int lt = ligandAtoms[a].vinaType;
+                bool isCoord = (lt == VINA_N_A || lt == VINA_N_DA || lt == VINA_N_D ||
+                                lt == VINA_O_A || lt == VINA_O_DA || lt == VINA_S_P);
+                if (!isCoord) continue;
+                float d = distance(positions[a], mPos);
+                if (d > kICMetalScoreCutoff) continue;
+                float score = drusinaRamp(d - metalOpt, kICMetalRampInner, kICMetalRampOuter);
+                bestMetalScore = min(bestMetalScore, params.wMetalCoord * score);
+            }
+            if (bestMetalScore < 0.0f) {
+                metalE += bestMetalScore;
+                interactionCount++;
+            }
         }
     }
 
@@ -673,117 +739,113 @@ inline DrusinaDecomposition computeDrusinaCorrections(
     }
 
     // ---- CH-π interactions: ligand aliphatic C → protein aromatic rings ----
-    // One CH per ring: a ring face accepts a single CH-π contact, but the old
-    // loop let every aliphatic carbon within range of the same Phe score, so a
-    // cyclohexyl ring sitting on a Phe collected six contributions.
-    for (uint pr = 0; pr < params.numProteinRings; pr++) {
-        float3 prCentroid = proteinRings[pr].centroid;
-        if (distance_squared(ligCentroid, prCentroid) > cullRadiusSq) continue;
-        float3 prNormal = proteinRings[pr].normal;
-        float bestUp = 0.0f, bestDown = 0.0f;
+    if (params.wCHPi != 0.0f) {
+        for (uint pr = 0; pr < params.numProteinRings; pr++) {
+            float3 prCentroid = proteinRings[pr].centroid;
+            if (distance_squared(ligCentroid, prCentroid) > cullRadiusSq) continue;
+            float3 prNormal = proteinRings[pr].normal;
+            float bestUp = 0.0f, bestDown = 0.0f;
 
-        for (uint a = 0; a < nAtoms; a++) {
-            if (ligandAtoms[a].vinaType != VINA_C_H) continue;
-            if (ligandAtoms[a].flags & LIGATOM_FLAG_AROMATIC) continue;
-            float3 cPos = positions[a];
-            float d = distance(cPos, prCentroid);
-            if (d < kICCHPiDistMin || d > kICCHPiDistMax) continue;
-            if (drusinaLateralOffset(prCentroid, prNormal, cPos) > kICCHPiOffsetMax) continue;
-            float cosA = abs(dot(normalize(cPos - prCentroid), prNormal));
-            if (cosA < kICCHPiCosMin) continue;
-            float score = params.wCHPi * drusinaAngleGate(cosA, kICCHPiCosMin, 1.0f) *
-                drusinaRamp(d - kICCHPiDistOpt, kICCHPiRampInner, kICCHPiRampOuter);
-            if (dot(cPos - prCentroid, prNormal) >= 0.0f) bestUp = min(bestUp, score);
-            else                                          bestDown = min(bestDown, score);
+            for (uint a = 0; a < nAtoms; a++) {
+                if (ligandAtoms[a].vinaType != VINA_C_H) continue;
+                if (uint(ligandAtoms[a].flags) & LIGATOM_FLAG_AROMATIC) continue;
+                float3 cPos = positions[a];
+                float d = distance(cPos, prCentroid);
+                if (d < kICCHPiDistMin || d > kICCHPiDistMax) continue;
+                if (drusinaLateralOffset(prCentroid, prNormal, cPos) > kICCHPiOffsetMax) continue;
+                float cosA = abs(dot(normalize(cPos - prCentroid), prNormal));
+                if (cosA < kICCHPiCosMin) continue;
+                float score = params.wCHPi * drusinaAngleGate(cosA, kICCHPiCosMin, 1.0f) *
+                    drusinaRamp(d - kICCHPiDistOpt, kICCHPiRampInner, kICCHPiRampOuter);
+                if (dot(cPos - prCentroid, prNormal) >= 0.0f) bestUp = min(bestUp, score);
+                else                                          bestDown = min(bestDown, score);
+            }
+            if (bestUp   < 0.0f) { chPiE += bestUp;   interactionCount++; }
+            if (bestDown < 0.0f) { chPiE += bestDown; interactionCount++; }
         }
-        if (bestUp   < 0.0f) { chPiE += bestUp;   interactionCount++; }
-        if (bestDown < 0.0f) { chPiE += bestDown; interactionCount++; }
     }
 
-    // ---- Torsion strain: amide planarity penalty ----
-    // Amide bonds should be planar (φ ≈ 0 or π). Penalize deviation.
-    float strainE = 0.0f;
-    for (uint t = 0; t < params.numTorsionStrains; t++) {
-        TorsionStrainInfo ts = torsionStrain[t];
-        if (ts.atom0 < 0 || ts.atom1 < 0 || ts.atom2 < 0 || ts.atom3 < 0 ||
-            uint(ts.atom0) >= nAtoms || uint(ts.atom1) >= nAtoms ||
-            uint(ts.atom2) >= nAtoms || uint(ts.atom3) >= nAtoms) continue;
-        float3 b1 = positions[ts.atom1] - positions[ts.atom0];
-        float3 b2 = positions[ts.atom2] - positions[ts.atom1];
-        float3 b3 = positions[ts.atom3] - positions[ts.atom2];
-        float3 n1 = cross(b1, b2);
-        float3 n2 = cross(b2, b3);
-        float ln1 = length(n1), ln2 = length(n2);
-        if (ln1 < 1e-6f || ln2 < 1e-6f) continue;
-        n1 /= ln1; n2 /= ln2;
-        float cosPhi = clamp(dot(n1, n2), -1.0f, 1.0f);
-        float phi = acos(cosPhi);
-        // Amide: should be 0 or π. Minimum deviation from either.
-        float dev = min(phi, M_PI_F - phi);
-        strainE += ts.forceConstant * dev * dev;
+    // ---- Torsion strain: amide planarity penalty (guarded by wTorsionStrain != 0) ----
+    if (params.wTorsionStrain != 0.0f) {
+        float strainE = 0.0f;
+        for (uint t = 0; t < params.numTorsionStrains; t++) {
+            TorsionStrainInfo ts = torsionStrain[t];
+            if (ts.atom0 < 0 || ts.atom1 < 0 || ts.atom2 < 0 || ts.atom3 < 0 ||
+                uint(ts.atom0) >= nAtoms || uint(ts.atom1) >= nAtoms ||
+                uint(ts.atom2) >= nAtoms || uint(ts.atom3) >= nAtoms) continue;
+            float3 b1 = positions[ts.atom1] - positions[ts.atom0];
+            float3 b2 = positions[ts.atom2] - positions[ts.atom1];
+            float3 b3 = positions[ts.atom3] - positions[ts.atom2];
+            float3 n1 = cross(b1, b2);
+            float3 n2 = cross(b2, b3);
+            float ln1 = length(n1), ln2 = length(n2);
+            if (ln1 < 1e-6f || ln2 < 1e-6f) continue;
+            n1 /= ln1; n2 /= ln2;
+            float cosPhi = clamp(dot(n1, n2), -1.0f, 1.0f);
+            float phi = acos(cosPhi);
+            float dev = min(phi, M_PI_F - phi);
+            strainE += ts.forceConstant * dev * dev;
+        }
+        strainTermE = params.wTorsionStrain * strainE;
     }
-    strainTermE = params.wTorsionStrain * strainE;
 
     // ---- H-bond directionality correction ----
-    // Bonus-only: reward well-directed H-bonds that Vina already scores by
-    // distance. One partner per ligand donor/acceptor entry — the old loop
-    // summed over every protein partner in range, so a ligand hydroxyl facing
-    // a Ser (which contributes a donor AND an acceptor entry) plus a backbone
-    // N and O collected four directionality bonuses for one H-bond.
-    // Reference: Korb 2009 (PLANTS), Verdonk 2003 (GoldScore)
-    for (uint lh = 0; lh < params.numLigandHBondAtoms; lh++) {
-        int li = ligandHBondInfo[lh].atomIndex;
-        int lAnt = ligandHBondInfo[lh].antecedentIndex;
-        bool ligIsDonor = ligandHBondInfo[lh].isDonor != 0;
-        if (li < 0 || lAnt < 0 || uint(li) >= nAtoms || uint(lAnt) >= nAtoms) continue;
+    if (params.wHBondDir != 0.0f) {
+        for (uint lh = 0; lh < params.numLigandHBondAtoms; lh++) {
+            int li = ligandHBondInfo[lh].atomIndex;
+            int lAnt = ligandHBondInfo[lh].antecedentIndex;
+            bool ligIsDonor = ligandHBondInfo[lh].isDonor != 0;
+            if (li < 0 || lAnt < 0 || uint(li) >= nAtoms || uint(lAnt) >= nAtoms) continue;
 
-        float3 ligPos = positions[li];
-        float3 ligAntPos = positions[lAnt];
-        float best = 0.0f;
+            float3 ligPos = positions[li];
+            float3 ligAntPos = positions[lAnt];
+            float best = 0.0f;
 
-        for (uint ph = 0; ph < params.numProteinHBondAtoms; ph++) {
-            float3 protPos = proteinHBondInfo[ph].position;
-            if (distance_squared(ligCentroid, protPos) > cullRadiusSq) continue;
+            for (uint ph = 0; ph < params.numProteinHBondAtoms; ph++) {
+                float3 protPos = proteinHBondInfo[ph].position;
+                if (distance_squared(ligCentroid, protPos) > cullRadiusSq) continue;
 
-            bool protIsDonor = proteinHBondInfo[ph].isDonor > 0.5f;
-            if (ligIsDonor == protIsDonor) continue;
+                bool protIsDonor = proteinHBondInfo[ph].isDonor > 0.5f;
+                if (ligIsDonor == protIsDonor) continue;
 
-            float d = distance(ligPos, protPos);
-            if (d < kICHBondDistMin || d > kICHBondDistMax) continue;
+                float d = distance(ligPos, protPos);
+                if (d < kICHBondDistMin || d > kICHBondDistMax) continue;
 
-            float3 protAntPos = proteinHBondInfo[ph].antecedent;
+                float3 protAntPos = proteinHBondInfo[ph].antecedent;
 
-            // Distance factor: strongest at the CSD optimum, fading at DistMax
-            float distFactor = drusinaRamp(d - kICHBondDistOpt,
-                                           kICHBondRampInner, kICHBondRampOuter);
+                float distFactor = drusinaRamp(d - kICHBondDistOpt,
+                                               kICHBondRampInner, kICHBondRampOuter);
 
-            // Donor angle: X-D...A, optimal 180°
-            float3 donorPos, donorAntPos, acceptorPos;
-            if (ligIsDonor) {
-                donorPos = ligPos; donorAntPos = ligAntPos; acceptorPos = protPos;
-            } else {
-                donorPos = protPos; donorAntPos = protAntPos; acceptorPos = ligPos;
+                float3 donorPos, donorAntPos, acceptorPos;
+                if (ligIsDonor) {
+                    donorPos = ligPos; donorAntPos = ligAntPos; acceptorPos = protPos;
+                } else {
+                    donorPos = protPos; donorAntPos = protAntPos; acceptorPos = ligPos;
+                }
+                float3 donorAntVec = donorAntPos - donorPos;
+                float3 donorAccVec = acceptorPos - donorPos;
+                if (length_squared(donorAntVec) < 1e-10f || length_squared(donorAccVec) < 1e-10f) continue;
+                float cosDonor = dot(normalize(donorAntVec), normalize(donorAccVec));
+                float donorAngleScore = drusinaAngleGate(cosDonor, kICHBondCosDonorBad, kICHBondCosDonorGood);
+
+                float3 accPos, accAntPos;
+                if (ligIsDonor) {
+                    accPos = protPos; accAntPos = protAntPos;
+                } else {
+                    accPos = ligPos; accAntPos = ligAntPos;
+                }
+                float3 accDonVec = donorPos - accPos;
+                float3 accAntVec = accAntPos - accPos;
+                if (length_squared(accDonVec) < 1e-10f || length_squared(accAntVec) < 1e-10f) continue;
+                float cosAcc = dot(normalize(accDonVec), normalize(accAntVec));
+                float accAngleScore = drusinaAngleGate(cosAcc, kICHBondCosAccBad, kICHBondCosAccGood);
+
+                float angleFactor = donorAngleScore * accAngleScore;
+                if (angleFactor <= kICHBondAngleFactorMin) continue;
+                best = min(best, params.wHBondDir * angleFactor * distFactor);
             }
-            float cosDonor = dot(normalize(donorAntPos - donorPos),
-                                 normalize(acceptorPos - donorPos));
-            float donorAngleScore = drusinaAngleGate(cosDonor, kICHBondCosDonorBad, kICHBondCosDonorGood);
-
-            // Acceptor angle: D...A-Y, optimal ~100° (sp2 lone pair)
-            float3 accPos, accAntPos;
-            if (ligIsDonor) {
-                accPos = protPos; accAntPos = protAntPos;
-            } else {
-                accPos = ligPos; accAntPos = ligAntPos;
-            }
-            float cosAcc = dot(normalize(donorPos - accPos), normalize(accAntPos - accPos));
-            float accAngleScore = drusinaAngleGate(cosAcc, kICHBondCosAccBad, kICHBondCosAccGood);
-
-            // Pure bonus: only reward good angles (no penalty)
-            float angleFactor = donorAngleScore * accAngleScore;
-            if (angleFactor <= kICHBondAngleFactorMin) continue;
-            best = min(best, params.wHBondDir * angleFactor * distFactor);
+            if (best < 0.0f) { hbondDirE += best; interactionCount++; }
         }
-        if (best < 0.0f) { hbondDirE += best; interactionCount++; }
     }
 
     // ---- Polar desolvation penalty ----

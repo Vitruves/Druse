@@ -1,8 +1,8 @@
 # Lead Optimization
 
-Generating analogs of a docked pose with directed medicinal-chemistry edits, gating them on descriptors and predicted ADMET, mini-docking them in the same pocket and comparing them with the parent.
+Generating analogs of a docked pose with directed medicinal-chemistry edits, gating them on descriptors and predicted ADMET, mini-docking them in the same pocket, picking the hits that beat the parent and comparing them with it.
 
-Contents: [Reference](#reference) · [The edit table](#the-edit-table) · [Keep scaffold](#keep-scaffold) · [Similarity and deduplication](#similarity-and-deduplication) · [Property direction](#property-direction) · [ADMET gating](#admet-gating) · [Ligand Database hand-off](#ligand-database-hand-off) · [Mini-docking](#mini-docking) · [Comparison](#comparison) · [Console commands](#console-commands)
+Contents: [Reference](#reference) · [Edits](#edits) · [Functional groups](#functional-groups) · [Keep scaffold](#keep-scaffold) · [Similarity and deduplication](#similarity-and-deduplication) · [Property direction](#property-direction) · [ADMET gating](#admet-gating) · [Ligand Database hand-off](#ligand-database-hand-off) · [Mini-docking](#mini-docking) · [Hits](#hits) · [Comparison](#comparison) · [Console commands](#console-commands)
 
 Lead optimization is the last step of the pipeline; it starts from a pose produced by [Docking.md](Docking.md) or a hit from [VirtualScreening.md](VirtualScreening.md), and its analogs flow back into the [Ligand Database](Ligands.md).
 
@@ -10,9 +10,9 @@ Lead optimization is the last step of the pipeline; it starts from a pose produc
 
 ## Reference
 
-The reference is one molecule plus, optionally, one docked pose of it. Set it from a pose row's **Optimize** button in Results, from a screening hit's **Optimize** button, or with `leadopt reference`. Without a pose there is no reference score, so analog scores have nothing to compare against — generation still works, comparison does not.
+Choose **Optimize** in Results to use the top-ranked pose of the parent. Use `leadopt reference pose=N` to choose another rank, or **Optimize** on a screening hit to use its Vina pose. You can also generate analogs from an undocked ligand. Score comparisons require a docked reference.
 
-Setting the reference also records the **scoring function** of the docking session. Analogs are later mini-docked with that same function, so their scores sit on the parent's scale (kcal/mol for Vina, Drusina and PIGNet2; pK for DruseAFv4).
+Druse records the scoring function, receptor and pocket with the reference. Changing the docking picker leaves this comparison on its original scale. After replacing the receptor, dock the parent and select the reference again.
 
 The reference SMILES is resolved in three steps, because every edit is expressed on SMILES tokens and a reference that RDKit cannot read blocks the whole step:
 
@@ -22,51 +22,68 @@ The reference SMILES is resolved in three steps, because every edit is expressed
 
 If none of the three produces a valid molecule the reference is refused with an explanation — load the ligand from SMILES, or from an SDF/MOL2 with explicit hydrogens and Kekulé bond orders.
 
-## The edit table
+## Edits
 
-Analogs come from a curated table of **23 medicinal-chemistry edits** in `AppViewModel+LeadOpt.swift`, in six families:
+Analogs come from three kinds of edit, switched on or off in the **Edits** section of the Lead Opt step (`edits=scan,swap,bioisostere`, default all three; at least one must stay on to generate). The engine is `AnalogEditEngine` in `Chemistry/AnalogEditEngine.swift`.
 
-| Family | Count | Edits |
+| Edit | What it does | Draws on |
 |---|---|---|
-| Halogen swaps | 5 | F→Cl, Cl→F, F→Br, Cl→Br, Br→Cl, on terminal halogens |
-| Aromatic C–H scans | 4 | H→F, H→Cl, H→Me, H→OH on an unsubstituted aromatic carbon |
-| Methyl elaboration | 3 | Me→Et, Me→iPr, Me→CF3 on a terminal single-bonded methyl |
-| Acyclic heteroatom swaps | 4 | O→NH, NH→O, O→S, S→O on non-ring heteroatoms |
-| Acyclic functional-group swaps | 3 | CO₂H→CONH₂, CONH₂→CO₂H, C=O→SO₂ |
-| Ring-atom edits | 4 | aza-walk CH→N and de-aza N→CH, cyclopentyl↔cyclohexyl |
+| Substituent scan | Adds one group on each aromatic C–H | the allowed groups |
+| Substituent swap | Replaces each small substituent by an allowed group, or removes it | the allowed groups; hydrogen enables removal |
+| Bioisosteres | Swaps atoms, small groups and ring atoms | a fixed list of 11 edits |
 
-Edits are applied to **atom tokens**, not raw substrings. A minimal SMILES tokenizer (`SMILESAtomGraph`) parses the reference into atom tokens with their text ranges, heavy-atom adjacency with bond symbols, and per-atom ring membership, so a methyl homologation can never land inside a ring (a raw `CC`→`CCC` once turned imatinib's piperazine into a homopiperazine) nor inside a bracket atom such as `[NH+]`. Group replacements are additionally anchored on whole atom tokens, rejected when the match would end inside an atom token or next to a ring-closure digit, and — unless the pattern itself contains a ring closure — rejected when any covered atom is in a ring.
+**Substituent scan** takes every plain aromatic carbon with two heavy-atom neighbours — the only ones that still carry a hydrogen — and attaches each allowed group in turn, so a benzene with six free positions and 40 allowed groups offers 240 candidates before filtering.
 
-Every matching site of every edit is enumerated, and the resulting pool is **interleaved round-robin across edits** (one site per edit per round) so a list truncated at `count` stays chemically diverse instead of filling up with ten positions of the first matching edit. Analogs are named `<reference>_<label>` with the site appended when an edit matched more than once, for example `imatinib_H→F@17`.
+**Substituent swap** looks at every acyclic single bond that cuts off a substituent of at most **8 heavy atoms**, including a substituent written before its attachment atom at the start of the SMILES. Each such substituent is replaced by each allowed group, or deleted when hydrogen is allowed, so methyl→chloro, methyl→methoxy, N-methyl→N-H and the like all come out of one rule. Three guards keep the output sensible:
 
-A second, independent generator exists for scaffold work: `Chemistry/ScaffoldAnalogGenerator.swift` enumerates a **71-group catalogue** (27 small substituents, 16 functional groups, 18 aromatics/heterocycles, 10 saturated rings and linkers) at the attachment points of a scaffold drawn in Ketcher, or applies **26 whole-molecule transforms** (halogen swaps, alkyl length, heteroatom swaps, functional-group swaps, aromatic swaps, ether/thioether swaps, ring expansion and contraction) when no attachment point is marked. That generator is driven from the Ligands step's scaffold sheet, with its own allow/deny lists, Lipinski filter and max-logP filter; it is not what `leadopt generate` uses.
+- a group is never bonded to a heteroatom through another heteroatom — N–Cl, N–OH, N–NH₂, O–F and so on are skipped; a sulfonyl or sulfinyl sulfur bonded to nitrogen is the exception, which keeps sulfonamides;
+- a substituent is never removed from a bracket atom such as `[C@H]` or `[N+]`, because its explicit hydrogen count would be left short;
+- stereo bond marks (`/`, `\`) and ring bonds are never cut.
+
+**Bioisosteres** are the fixed edits that do not depend on the group catalogue: O→NH, NH→O, O→S and S→O on non-ring heteroatoms; CO₂→CONH and CONH→CO₂; C=O→SO₂; and four ring edits — aromatic CH→N, N→CH, cyclopentyl→cyclohexyl and cyclohexyl→cyclopentyl. The four ring edits change the scaffold and only run with **Keep scaffold** off.
+
+Edits are applied to **atom tokens**, not raw substrings. `SMILESAtomGraph` parses the reference into atom tokens with their text ranges, heavy-atom adjacency with bond symbols, parents, depths and per-atom ring membership, so an edit can never land inside a ring it should not touch (a raw `CC`→`CCC` once turned imatinib's piperazine into a homopiperazine) nor inside a bracket atom. When a group that contains rings is spliced into a molecule, its ring-closure labels are renumbered away from the labels the molecule already uses; without that a phenyl spliced into `c1ccc(…)cc1` would close the host's ring on the wrong atom and silently build a different molecule.
+
+The pool of candidates is **interleaved round-robin across the edit kinds**, and within scan and swap in diagonal order across sites and groups — site *s* gets group (*round* + *s*) mod *n* — with the small groups first. A list truncated at `count` therefore spreads over kinds, positions and substituents instead of filling up with ten positions of the first group.
+
+Analogs are named `<reference>_<label>`. The label is `+F` for a scan, `Me→OMe` for a swap (`→H` for a removal) and `O→S` for a bioisostere, with the 1-based heavy-atom position of the first edited atom appended whenever the same label occurs at several sites, for example `imatinib_+Cl@21` or `imatinib_Me→H@18`. A substituent that is not in the catalogue is labelled with its own SMILES.
+
+## Functional groups
+
+The scan and swap edits draw on the **71-group catalogue** of `Chemistry/ScaffoldAnalogGenerator.swift` (27 small substituents, 16 functional groups, 18 aromatics and heterocycles, 10 saturated rings and linkers), the same catalogue the Ligands step's scaffold sheet uses. Two choosers in the Lead Opt step steer it; both open a popover with one section per category, All / None per category and a Presets menu.
+
+- **Groups** (`groups=`) lists the groups the edits may add. The default is every group except iodo, nitro, aldehyde and guanidine, which are rarely wanted in a first pass. Hydrogen is in the list too: allowed means a swap may remove a substituent instead of replacing it. `groups=default` and `groups=all` are the presets; otherwise give catalogue ids, for example `groups=F,Cl,Me,OMe,CF3,H`.
+- **Exclude** (`exclude=`) lists groups no analog may contain. A candidate that matches an excluded group is dropped — unless the reference already contains that group, because a group the reference carries cannot be told apart from one an edit added. `exclude=none` clears the list.
+
+`leadopt groups` prints the catalogue with every id and whether the group is allowed or excluded. The scaffold sheet keeps its own allow and deny lists; it is a separate generator for scaffold work, which decorates the attachment points of a scaffold drawn in Ketcher or applies **26 whole-molecule transforms** when no attachment point is marked, with its own Lipinski and max-logP filters.
 
 ## Keep scaffold
 
-**Keep scaffold** (default **on**, `keep-scaffold=on|off`) restricts generation to R-group edits: the four `altersScaffold` edits — the two aza-walk edits and the two ring-size changes — are removed from the table, and any group replacement whose pattern contains a ring closure is skipped at every site. With it on, ring atoms are never touched, so every analog keeps the parent's ring system. Turning it off is the way to explore aza-scans and ring resizing; when no edit site matches at all with it on, the console says so and suggests turning it off.
+**Keep scaffold** (default **on**, `keep-scaffold=on|off`) restricts generation to R-group edits. A swap never touches a substituent that contains a ring atom, so the parent's ring systems are never removed or replaced, and the four ring-atom bioisosteres are skipped. Scans only ever add to aromatic carbons, so they are unaffected. Turning it off is the way to explore aza-scans, ring resizing and the replacement or removal of whole ring substituents; when no edit site matches at all with it on, the console says so and suggests turning it off.
 
 ## Similarity and deduplication
 
-Each candidate passes three gates before becoming an analog:
+Each candidate passes four gates before becoming an analog, and the counts of what each gate rejects are written to the activity log:
 
-1. **RDKit validation** — descriptors must compute, which rejects any edit that breaks valence or aromaticity.
+1. **RDKit validation** — descriptors and a fingerprint must compute, which rejects any edit that breaks valence or aromaticity.
 2. **Duplicate rejection** — Morgan fingerprints are compared against the reference and every analog kept so far, because symmetry-equivalent sites yield different SMILES strings for the same molecule.
-3. **Tanimoto floor** — `similarity` (default **0.70**; GUI slider 0.30–0.95 in steps of 0.05) is the minimum Tanimoto similarity to the reference. Candidates below it are counted and reported in the activity log.
+3. **Tanimoto floor** — `similarity` (default **0.70**; GUI slider 0.30–0.95 in steps of 0.05) is the minimum Tanimoto similarity to the reference.
+4. **Excluded groups** — a candidate that contains a group of the exclude list is dropped.
 
-Generation stops at `count` analogs: default **50**, GUI picker 10/25/50/100, console range 1–500.
+Generation stops at `count` analogs: default **50**, GUI picker 10/25/50/100, console range 1–500. When nothing survives, the status line says why: no edit site matched, or how many candidates were invalid, too dissimilar or excluded.
 
 ## Property direction
 
-Each edit carries a bias vector over four properties — polarity, rigidity, lipophilicity and size — with components in −1…+1. The four **direction sliders** (`polarity=`, `rigidity=`, `lipophilicity=`, `size=`, each −1…+1, default 0, snapped to steps of 0.1) express what you want:
+The four **direction sliders** (`polarity=`, `rigidity=`, `lipophilicity=`, `size=`, each −1…+1, default 0, snapped to steps of 0.1) say how the analogs should move the reference's properties:
 
-| Slider | −1 | +1 |
-|---|---|---|
-| Polarity | Less polar | More polar |
-| Rigidity | More flexible | More rigid |
-| Lipophilicity | Hydrophilic | Lipophilic |
-| Size | Smaller | Larger |
+| Slider | −1 | +1 | Measured as |
+|---|---|---|---|
+| Polarity | Less polar | More polar | ΔTPSA, scaled by 25 Å² |
+| Rigidity | More flexible | More rigid | −ΔRotB, scaled by 2 bonds |
+| Lipophilicity | Hydrophilic | Lipophilic | ΔlogP, scaled by 1 |
+| Size | Smaller | Larger | ΔMW, scaled by 40 Da |
 
-When the sliders are not all at centre (their absolute values sum to more than 0.01), the edit list is sorted by `alignment = Σ bias·direction` before site enumeration, so the best-aligned edits contribute their sites first and a list truncated at `count` is dominated by them. The sliders bias the *order* of chemistry that is tried; they do not filter analogs, and leaving all four at centre keeps the table's natural order. The GUI labels an off-centre slider as, for example, "+50% more polar".
+Every candidate that survives validation is scored by its **measured** change: `alignment = polarity·Δpolarity + rigidity·Δrigidity + lipophilicity·Δlipophilicity + size·Δsize`, each Δ the descriptor change from the reference divided by the scale above and clamped to −1…+1, so no single property dominates. When the sliders are not all at centre (their absolute values sum to more than 0.01), the engine validates up to `max(4 × count, 120)` candidates, sorts them by alignment (equal scores keep the pool's order) and returns the best `count`. The sliders rank what was tried; they do not filter analogs, and leaving all four at centre keeps the pool's own order. The GUI labels an off-centre slider as, for example, "+50% more polar".
 
 ## ADMET gating
 
@@ -92,15 +109,35 @@ At the end of a successful generation, every analog that passed the filters is *
 
 ## Mini-docking
 
-`leadopt dock` (GUI: **Dock All Analogs**) scores the analogs still in `generated` state in the reference's own pocket, so the numbers compare 1:1 with the parent. It requires a docking engine and a selected pocket from a previous run on the reference — it reuses that receptor and pocket rather than re-preparing anything — and refuses while the engine is busy.
+When analogs are ready, **Lead Opt** collapses **Generation & Filters** and shows the redocking controls above the list. Expand that section to change the settings. **Generate New Set** replaces the current list and its docking results.
 
-Budget: the session docking configuration with `populationSize` clamped to at most 150, `numRuns` forced to 1, `generationsPerRun` clamped to at most 150, and live viewport updates disabled. The engine's pose callbacks belong to the reference run (they draw poses with the reference's atoms and bonds), so they are detached for the duration and restored afterwards.
+- Select a row and click **Dock Selected** or **Redock Selected** at the bottom of the panel to run just that analog.
+- **Dock Remaining** and `leadopt dock` run all newly generated analogs that passed the filters.
+- **Choose in Ligand Database…** opens the **Lead Opt Analogs** collection. Select several rows and click **Redock Selected**. The collection matches the active SMILES for each form and prefers a prepared copy when there are duplicates.
 
-3D preparation per analog: RDKit generates 10 minimised conformers and the first one whose non-bonded heavy atoms are all at least 2.0 Å apart is used. The clash guard matters because MMFF can "converge" a charged molecule into a collapsed geometry that still ranks lowest in energy, and the docking engine takes its intramolecular reference from the input conformer — docking such a conformer would credit the released strain to binding. An analog with no clash-free conformer is marked `failed` and skipped.
+The search reuses the reference receptor and pocket. Mini-docking limits the population to 150 and uses a single run of up to 150 generations for the genetic algorithm. Replica exchange has its own step count. The live pose display pauses while the engine is busy. **Stop** and `leadopt stop` cancel the run. Completed poses remain available.
 
-Each docked analog keeps its best five poses, its best score in the reference's units, and the best pose's heavy-atom coordinates. When the run finishes, the list is re-sorted best score first (better meaning lower energy, or higher pK for an affinity model), with undocked analogs after them, and the selection follows the analog it was on. `leadopt stop` cancels generation or docking.
+A selected prepared entry supplies its own coordinates and bonds. Otherwise RDKit generates ten minimised conformers. Druse accepts the lowest-energy conformer in which all non-bonded heavy atoms are at least 2.0 Å apart. This avoids crediting the release of excessive internal strain to binding.
 
-Selecting a docked analog shows its best pose as a ghost overlay in the viewport, with the reference as the primary ligand.
+Each docked analog keeps up to five poses. When docking finishes, the best scores appear first. Use the eye button to overlay the best pose. **Interaction Diagram…** opens a separate window with its own pose picker. Changing this picker leaves the Results selection and its contacts intact. See [2D interaction diagram](Analysis.md#2d-interaction-diagram).
+
+## Hits
+
+Once at least one analog is docked, the **Hits** card appears below the analog list. A hit is a docked analog that beats the reference by a margin you choose and satisfies the growth limits you enable.
+
+| Setting | Console | Default | Meaning |
+|---|---|---|---|
+| Min gain | `min-gain=` (0–20) | 0.50 | Smallest improvement over the reference score in the scoring method's units. Vina, Drusina, PIGNet2 and DrusML1 use kcal/mol. The slider runs from 0 to 3 in steps of 0.25. At 0, "Any" accepts any improvement. |
+| Limit growth | `limit-growth=on` | off | A hit may not grow past the limits below, so a gain bought with a much larger or greasier molecule does not count. |
+| Max ΔMW | `max-dmw=` (0–500) | 50 Da | Largest molecular-weight increase over the reference of a hit. |
+| Max ΔLogP | `max-dlogp=` (0–10) | 1.0 | Largest logP increase over the reference of a hit. |
+| Hits only | `leadopt list hits=on` | off | Shows only the hits in the Analogs list; the selected analog stays visible. |
+
+For energy scores, a gain means the analog's top-ranked pose has a lower energy than the reference pose. DrusML1 uses its predicted interaction energy in kcal/mol. Its unitless pose score only determines the order of the poses. Comparing interaction energies across different net charges requires particular care because the electrostatic term can dominate.
+
+An analog is a hit when its gain is positive and at least the minimum and, with **Limit growth** on, its ΔMW and ΔLogP are within the limits. Hover over the star to see which criteria it meets. The card counts hits among docked analogs. An undocked reference has no score, so Druse cannot compute hits. Changing the criteria updates the list immediately without repeating docking.
+
+`leadopt list` adds a **Hit** column; `leadopt list hits=on` shows only the hits, and `leadopt show` appends "— hit" to a hit's score line.
 
 ## Comparison
 
@@ -124,12 +161,18 @@ leadopt reference ligand=imatinib
 leadopt config
 ```
 
-Set generation parameters, property directions and filters (they persist for later runs):
+Set generation parameters, edit choices, property directions, hit criteria and filters (they persist for later runs):
 
 ```
 leadopt set count=25 similarity=0.6 keep-scaffold=on
+leadopt set edits=scan,swap,fluorine-scan,escape-flatness,ring-closure groups=F,Cl,Me,OMe,CF3,H exclude=NO2,Guan
 leadopt set polarity=0.5 lipophilicity=-0.3 size=0.2
-leadopt set lipinski=on veber=on herg=on max-logp=5
+leadopt set lipinski=on veber=on pains=on brenk=on min-qed=0.5 max-sa=4.5 min-fsp3=0.2
+leadopt set core-mode=tethered core-k=10 core-radius=0.5 enumerate-states=on
+leadopt vectors view=on
+leadopt set pocket-guided=on min-clearance=2.5 sites=4,12
+leadopt set min-gain=1 limit-growth=on max-dmw=40 max-dlogp=0.5
+leadopt groups
 leadopt defaults
 ```
 
@@ -139,6 +182,7 @@ Generate, review, dock:
 leadopt generate count=30 keep-scaffold=off
 leadopt list
 leadopt list status=docked top=10
+leadopt list hits=on
 leadopt show 1
 leadopt dock
 leadopt stop
@@ -162,10 +206,10 @@ A complete lead-optimization script:
 ```
 dock preset=standard
 leadopt reference pose=1
-leadopt set count=50 similarity=0.65 polarity=0.4 herg=on max-logp=5
+leadopt set count=50 similarity=0.65 polarity=0.4 herg=on max-logp=5 min-gain=0.5
 leadopt generate
 leadopt dock
-leadopt list status=docked top=10
+leadopt list hits=on top=10
 export analogs ~/Desktop/analogs.csv
 ```
 

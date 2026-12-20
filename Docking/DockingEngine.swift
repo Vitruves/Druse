@@ -10,6 +10,7 @@ import simd
 @MainActor
 final class DockingEngine {
     let device: MTLDevice
+    private let library: MTLLibrary
     private(set) var commandQueue: MTLCommandQueue
 
     var receptorGridPipeline: MTLComputePipelineState!
@@ -22,30 +23,48 @@ final class DockingEngine {
     var metropolisAcceptPipeline: MTLComputePipelineState!
     var explicitScorePipeline: MTLComputePipelineState!
     var decomposeVinaEnergyPipeline: MTLComputePipelineState!
+    private(set) lazy var localSearchExplicitSIMDPipeline = optionalPipeline("localSearchExplicitSIMD")
+    private(set) lazy var drusML1 = DrusML1(device: device, library: library)
+    private(set) lazy var vinaRanker = VinaPoseRanker(device: device, library: library)
     /// SIMD local-search kernels by ascending atom capacity. Threadgroup memory drives the
     /// kernel's cost, so a ligand runs on the smallest variant that holds it.
     var localSearchAnalyticalSIMDPipelines: [(atomCapacity: Int, pipeline: MTLComputePipelineState)] = []
     /// Atoms in the ligand currently loaded into `ligandAtomBuffer`.
     var ligandAtomCount = 0
-    var drusinaScorePipeline: MTLComputePipelineState?
-    var drusinaCorrectionPipeline: MTLComputePipelineState?
-    var drusinaDecompositionPipeline: MTLComputePipelineState?
+    private(set) lazy var drusinaScorePipeline = optionalPipeline("scorePosesDrusina")
+    private(set) lazy var drusinaCorrectionPipeline = optionalPipeline("applyDrusinaCorrection")
+    private(set) lazy var drusinaDecompositionPipeline = optionalPipeline("scorePosesDecomposition")
+    private(set) lazy var drusinaV3AffinityGridPipeline = optionalPipeline("computeDrusinaAffinityMaps")
+    private(set) lazy var drusinaV3ScorePipeline = optionalPipeline("scorePosesDrusinaV3SIMD")
+    private(set) lazy var drusinaV3LocalSearchExplicitPipeline = optionalPipeline("localSearchExplicitDrusinaSIMD")
 
     // Parallel Tempering / Replica Exchange pipelines
-    var mcPerturbReplicaPipeline: MTLComputePipelineState?
-    var metropolisAcceptReplicaPipeline: MTLComputePipelineState?
-    var replicaSwapPipeline: MTLComputePipelineState?
+    private(set) lazy var mcPerturbReplicaPipeline = optionalPipeline("mcPerturbReplica")
+    private(set) lazy var metropolisAcceptReplicaPipeline = optionalPipeline("metropolisAcceptReplica")
+    private(set) lazy var replicaSwapPipeline = optionalPipeline("replicaSwap")
+    /// Fused REMC epoch kernels (perturb + L-BFGS + Metropolis in registers) by ascending atom capacity.
+    private lazy var remcEpochSIMDPipelines: [(atomCapacity: Int, pipeline: MTLComputePipelineState)] =
+        [32, 48, 64, 128].compactMap { capacity in
+            optionalPipeline("remcEpochSIMD\(capacity)").map { (capacity, $0) }
+        }
 
     /// Active local search pipeline based on config.useAnalyticalGradients.
     var activeLocalSearchPipeline: MTLComputePipelineState {
-        guard config.useAnalyticalGradients else { return localSearchPipeline }
+        guard localSearchIsSIMD else { return localSearchPipeline }
         let fitting = localSearchAnalyticalSIMDPipelines.first { $0.atomCapacity >= ligandAtomCount }
         return (fitting ?? localSearchAnalyticalSIMDPipelines[localSearchAnalyticalSIMDPipelines.count - 1]).pipeline
     }
 
+    /// Active fused REMC epoch pipeline for the current ligand size class, if available.
+    var activeREMCEpochPipeline: MTLComputePipelineState? {
+        guard localSearchIsSIMD else { return nil }
+        return remcEpochSIMDPipelines.first { $0.atomCapacity >= ligandAtomCount }?.pipeline
+    }
+
     /// Whether active local search uses SIMD-cooperative dispatch (32 threads per threadgroup).
+    /// Requires the rigid-segment kinematics buffers, including at the 32-torsion limit.
     var localSearchIsSIMD: Bool {
-        config.useAnalyticalGradients
+        config.useAnalyticalGradients && kinematicsReady
     }
 
     private(set) var stericGridBuffer: MTLBuffer?
@@ -55,18 +74,38 @@ final class DockingEngine {
     var vinaTypeIndexBuffer: MTLBuffer?
     var vinaAffinityTypeBuffer: MTLBuffer?
     var proteinAtomBuffer: MTLBuffer?
+    var pocketProteinAtomBuffer: MTLBuffer?
+    var pocketGridParamsBuffer: MTLBuffer?
+    var pocketProteinAtomCount: Int = 0
     private(set) var gridParamsBuffer: MTLBuffer?
     var populationBuffer: MTLBuffer?
     var offspringBuffer: MTLBuffer?
     var bestPopulationBuffer: MTLBuffer?
     var ligandAtomBuffer: MTLBuffer?
     var gaParamsBuffer: MTLBuffer?
-    var gaParamsRing: [MTLBuffer] = []
     var torsionEdgeBuffer: MTLBuffer?
     var movingIndicesBuffer: MTLBuffer?
     var intraPairsBuffer: MTLBuffer?
+    var rigidSegmentBuffer: MTLBuffer?
+    var atomSegBuffer: MTLBuffer?
+    var segAtomListBuffer: MTLBuffer?
+    var segChildListBuffer: MTLBuffer?
+    var packedIntraPairsBuffer: MTLBuffer?
+    var kinematicsMetaBuffer: MTLBuffer?
+    var kinematicsMeta = KinematicsMeta()
+    var kinematicsReady = false
 
-    // Drusina extended scoring buffers
+    // Drusina extended scoring buffers (built lazily when Drusina scoring or decomposition is needed)
+    struct DrusinaSetupCache {
+        var ligandAtoms: [Atom]
+        var ligandBonds: [Bond]
+        var gpuLigAtoms: [DockLigandAtom]
+        var centroid: SIMD3<Float>
+        var pocketCenter: SIMD3<Float>
+        var pocketRadius: Float
+    }
+    var drusinaBuffersPrepared: Bool = false
+    var lastDrusinaSetupCache: DrusinaSetupCache?
     var proteinRingBuffer: MTLBuffer?
     var ligandRingBuffer: MTLBuffer?
     var proteinCationBuffer: MTLBuffer?
@@ -80,69 +119,40 @@ final class DockingEngine {
     var torsionStrainBuffer: MTLBuffer?
     var ligandHBondInfoBuffer: MTLBuffer?
     var proteinHBondInfoBuffer: MTLBuffer?
+    var drusinaV3State = DrusinaV3State()
 
     // Pharmacophore constraint buffers
     var pharmaConstraintBuffer: MTLBuffer?
     var pharmaParamsBuffer: MTLBuffer?
-
-    // DruseAF ML scoring (native Metal neural network)
-    // v3 pipelines (kept for druseAFEncode position transform kernel, shared with v4)
-    var druseAFSetupPipeline: MTLComputePipelineState?
-    var druseAFEncodePipeline: MTLComputePipelineState?
-    var druseAFScorePipeline: MTLComputePipelineState?
-    var druseAFWeights: DruseAFWeightLoader.LoadedWeights?
-    var druseAFParamsBuffer: MTLBuffer?
-    var druseAFProtFeatBuffer: MTLBuffer?
-    var druseAFLigFeatBuffer: MTLBuffer?
-    var druseAFProtPosBuffer: MTLBuffer?
-    var druseAFSetupBuffer: MTLBuffer?
-    var druseAFIntermediateBuffer: MTLBuffer?
-    var druseAFIntermediateCapacity: Int = 0
-
-    // DruseAF v4 PGN (pairwise geometric network) — scoring + rescoring
-    var afv4EncodePipeline: MTLComputePipelineState?
-    var afv4MsgTransformPipeline: MTLComputePipelineState?
-    var afv4MsgAggregatePipeline: MTLComputePipelineState?
-    var afv4PairPrepPipeline: MTLComputePipelineState?
-    var afv4ScorePipeline: MTLComputePipelineState?
-    var afv4ScoreWithGradPipeline: MTLComputePipelineState?
-    var afv4RescorePipeline: MTLComputePipelineState?
-    var afv4ProtHiddenBuffer: MTLBuffer?
-    var afv4LigHiddenBuffer: MTLBuffer?
-    var afv4MsgTempBuffer: MTLBuffer?
-    var afv4ProtPairProjBuffer: MTLBuffer?
-    var afv4LigPairProjBuffer: MTLBuffer?
-    var afv4ParamsBuffer: MTLBuffer?
-    var afv4EncodeCompatParamsBuffer: MTLBuffer?  // DruseAFParams shim for druseAFEncode kernel
-    /// True when v4 weights are loaded and all v4 pipelines are available.
-    var useAFv4: Bool { druseAFWeights?.version == 2 && afv4ScorePipeline != nil }
+    /// Active pharmacophore/template constraints retained for geometric Triangle/Constraint seeding.
+    var activeConstraintDefs: [PharmacophoreConstraintDef] = []
+    /// Heavy-atom indices locked inside a hard template core (excluded from torsion tree).
+    var activeTemplateHardCoreAtoms: Set<Int> = []
+    /// Latest alpha-spheres generated for the current pocket.
+    var lastAlphaSpheres: [AlphaSphere] = []
 
     // PIGNet2 physics-informed GNN scoring (native Metal)
-    var pignet2SetupPipeline: MTLComputePipelineState?
-    var pignet2EncodePipeline: MTLComputePipelineState?
-    var pignet2ScorePipeline: MTLComputePipelineState?
-    var pignet2Weights: PIGNet2WeightLoader.LoadedWeights?
+    private(set) lazy var pignet2SetupPipeline = optionalPipeline("pignet2Setup")
+    private(set) lazy var pignet2EncodePipeline = optionalPipeline("pignet2Encode")
+    private(set) lazy var pignet2ProjectPipeline = optionalPipeline("pignet2Project")
+    private(set) lazy var pignet2UpdatePipeline = optionalPipeline("pignet2Update")
+    private(set) lazy var pignet2ScorePipeline = optionalPipeline("pignet2Score")
+    private(set) lazy var pignet2Weights = PIGNet2WeightLoader.loadFromBundle(device: device)
     var pignet2ParamsBuffer: MTLBuffer?
-    var pignet2ProtFeatBuffer: MTLBuffer?
-    var pignet2LigFeatBuffer: MTLBuffer?
     var pignet2ProtPosBuffer: MTLBuffer?
     var pignet2ProtAuxBuffer: MTLBuffer?
     var pignet2LigAuxBuffer: MTLBuffer?
-    var pignet2ProtEdgeBuffer: MTLBuffer?
-    var pignet2LigEdgeBuffer: MTLBuffer?
     var pignet2SetupBuffer: MTLBuffer?
-    var pignet2ScratchBuffer: MTLBuffer?
-    /// Per-pose protein-embedding scratch for the InteractionNet phase of `pignet2Score`.
-    /// Layout: [popSize, 2, numPocketProteinAtoms, PIG_DIM] floats. Living in device memory keeps
-    /// the kernel's per-thread stack frame small enough for MTLCompiler to compile.
     var pignet2ScoreScratchBuffer: MTLBuffer?
-    var pignet2ScoreScratchCapacity: Int = 0
     var pignet2IntermediateBuffer: MTLBuffer?
-    var pignet2IntermediateCapacity: Int = 0
 
     var isRunning = false
     var currentGeneration = 0
     var bestEnergy: Float = .infinity
+    /// When false, the search loops skip live pose extraction, CPU interaction detection,
+    /// and per-update GPU pipeline drains so docking runs at full headless batch speed.
+    /// Can be toggled mid-run; takes effect on the next command-buffer chunk.
+    var liveVisualizationEnabled = true
 
     /// Grid dimensions from last computeGridMaps call (for flex grid proxy)
     private(set) var lastGridTotalPoints: Int = 0
@@ -152,10 +162,7 @@ final class DockingEngine {
     var flexEngine: FlexDockingEngine?
 
     /// Optional fragment-based docking engine (incremental construction with beam search).
-    var fragmentEngine: FragmentDockingEngine?
-
-    /// Optional diffusion-guided docking engine (DruseAF attention-guided reverse diffusion).
-    var diffusionEngine: DiffusionDockingEngine?
+    private(set) lazy var fragmentEngine = FragmentDockingEngine(device: device, commandQueue: commandQueue)
 
     var gridParams = GridParams()
     var config = DockingConfig()
@@ -173,7 +180,7 @@ final class DockingEngine {
     var lastEvaluatedPoseCount: Int = 0
 
     var onPoseUpdate: ((DockingResult, [MolecularInteraction]) -> Void)?
-    var onGenerationComplete: ((Int, Float) -> Void)?
+    var onGenerationComplete: (@Sendable (Int, Float) -> Void)?
     var onDockingComplete: (([DockingResult]) -> Void)?
 
     // Reference to protein atoms for interaction detection
@@ -198,6 +205,7 @@ final class DockingEngine {
             return nil
         }
         self.commandQueue = queue
+        self.library = library
 
         do {
             receptorGridPipeline = try device.makeComputePipelineState(function: library.makeFunction(name: "computeReceptorGrids")!)
@@ -214,75 +222,22 @@ final class DockingEngine {
             metropolisAcceptPipeline = try device.makeComputePipelineState(function: library.makeFunction(name: "metropolisAccept")!)
             explicitScorePipeline = try device.makeComputePipelineState(function: library.makeFunction(name: "scorePosesExplicit")!)
             decomposeVinaEnergyPipeline = try device.makeComputePipelineState(function: library.makeFunction(name: "decomposeVinaEnergy")!)
-            if let drusinaFunc = library.makeFunction(name: "scorePosesDrusina") {
-                drusinaScorePipeline = try device.makeComputePipelineState(function: drusinaFunc)
-            }
-            if let drusinaCorrFunc = library.makeFunction(name: "applyDrusinaCorrection") {
-                drusinaCorrectionPipeline = try device.makeComputePipelineState(function: drusinaCorrFunc)
-            }
-            if let decompFunc = library.makeFunction(name: "scorePosesDecomposition") {
-                drusinaDecompositionPipeline = try device.makeComputePipelineState(function: decompFunc)
-            }
-            // Parallel Tempering / Replica Exchange
-            if let perturbFunc = library.makeFunction(name: "mcPerturbReplica"),
-               let acceptFunc = library.makeFunction(name: "metropolisAcceptReplica"),
-               let swapFunc = library.makeFunction(name: "replicaSwap") {
-                mcPerturbReplicaPipeline = try device.makeComputePipelineState(function: perturbFunc)
-                metropolisAcceptReplicaPipeline = try device.makeComputePipelineState(function: acceptFunc)
-                replicaSwapPipeline = try device.makeComputePipelineState(function: swapFunc)
-            }
-            // DruseAF Metal neural network scoring (optional — don't fail init if pipeline creation throws)
-            do {
-                if let setupFunc = library.makeFunction(name: "druseAFSetup"),
-                   let encodeFunc = library.makeFunction(name: "druseAFEncode"),
-                   let scoreFunc = library.makeFunction(name: "druseAFScore") {
-                    druseAFSetupPipeline = try device.makeComputePipelineState(function: setupFunc)
-                    druseAFEncodePipeline = try device.makeComputePipelineState(function: encodeFunc)
-                    druseAFScorePipeline = try device.makeComputePipelineState(function: scoreFunc)
-                }
-                druseAFWeights = DruseAFWeightLoader.loadFromBundle(device: device)
-                // DruseAF v4 PGN pipelines
-                if let v4Enc = library.makeFunction(name: "druseAFv4Encode"),
-                   let v4MsgT = library.makeFunction(name: "druseAFv4MsgTransform"),
-                   let v4MsgA = library.makeFunction(name: "druseAFv4MsgAggregate"),
-                   let v4Prep = library.makeFunction(name: "druseAFv4PairPrep"),
-                   let v4Score = library.makeFunction(name: "druseAFv4Score"),
-                   let v4Rescore = library.makeFunction(name: "druseAFv4Rescore") {
-                    afv4EncodePipeline = try device.makeComputePipelineState(function: v4Enc)
-                    afv4MsgTransformPipeline = try device.makeComputePipelineState(function: v4MsgT)
-                    afv4MsgAggregatePipeline = try device.makeComputePipelineState(function: v4MsgA)
-                    afv4PairPrepPipeline = try device.makeComputePipelineState(function: v4Prep)
-                    afv4ScorePipeline = try device.makeComputePipelineState(function: v4Score)
-                    afv4RescorePipeline = try device.makeComputePipelineState(function: v4Rescore)
-                }
-                // v4 score-with-gradient kernel for diffusion-guided docking (optional).
-                if let v4ScoreGrad = library.makeFunction(name: "druseAFv4ScoreWithGradient") {
-                    afv4ScoreWithGradPipeline = try device.makeComputePipelineState(function: v4ScoreGrad)
-                }
-            } catch {
-                print("[DockingEngine] DruseAF pipeline creation failed (non-fatal): \(error)")
-            }
-            // PIGNet2 physics-informed GNN scoring (optional)
-            do {
-                if let pig2Setup = library.makeFunction(name: "pignet2Setup"),
-                   let pig2Encode = library.makeFunction(name: "pignet2Encode"),
-                   let pig2Score = library.makeFunction(name: "pignet2Score") {
-                    pignet2SetupPipeline = try device.makeComputePipelineState(function: pig2Setup)
-                    pignet2EncodePipeline = try device.makeComputePipelineState(function: pig2Encode)
-                    pignet2ScorePipeline = try device.makeComputePipelineState(function: pig2Score)
-                    pignet2Weights = PIGNet2WeightLoader.loadFromBundle(device: device)
-                }
-            } catch {
-                print("[DockingEngine] PIGNet2 pipeline creation failed (non-fatal): \(error)")
-            }
         } catch {
             print("Failed to create docking pipelines: \(error)")
             return nil
         }
+    }
 
-        // Optional alternative search engines (non-fatal if pipelines unavailable)
-        fragmentEngine = FragmentDockingEngine(device: device, commandQueue: queue)
-        diffusionEngine = DiffusionDockingEngine(device: device, commandQueue: queue)
+    /// The main-actor engine owns each lazy pipeline for its lifetime. A
+    /// failed optional compilation leaves the other scoring methods usable.
+    private func optionalPipeline(_ name: String) -> MTLComputePipelineState? {
+        guard let function = library.makeFunction(name: name) else { return nil }
+        do {
+            return try device.makeComputePipelineState(function: function)
+        } catch {
+            ActivityLog.shared.warn("[Engine] \(name) unavailable: \(error)", category: .dock)
+            return nil
+        }
     }
 
     // MARK: - Vina Atom Typing
@@ -503,53 +458,96 @@ final class DockingEngine {
 
     // MARK: - Grid Map Computation
 
-    func computeGridMaps(protein: Molecule, pocket: BindingPocket, spacing: Float = 0.375,
-                          ligandExtent: SIMD3<Float>? = nil,
-                          requiredVinaTypes: [Int32] = []) {
-        proteinStructure = protein
-        let heavyAtoms = protein.atoms.filter { $0.element != .H }
-        self.proteinAtoms = heavyAtoms
-        gridParamsBuffer = nil
-        guard !heavyAtoms.isEmpty else {
-            ActivityLog.shared.error("[Engine] Docking maps need at least one receptor heavy atom", category: .dock)
-            return
-        }
+    private struct GridReceptor {
+        let source: ReceptorInput
+        let heavy: [Atom]
+        let packed: [GridProteinAtom]
+        let buffer: MTLBuffer
+    }
 
+    private struct GridRequest: Equatable {
+        let center, size, margin: SIMD3<Float>
+        let spacing: Float
+        let types: [Int32]
+        let legacy, drusina: Bool
+    }
+
+    // Only the most recent complete grid stays resident. Its typed receptor
+    // remains useful when the next ligand needs a different grid extent.
+    private var gridReceptor: GridReceptor?
+    private var currentGrid: GridRequest?
+
+    private func packReceptor(_ protein: Molecule) -> GridReceptor? {
+        let heavyAtoms = protein.atoms.filter { $0.element != .H }
+        guard !heavyAtoms.isEmpty else { return nil }
         let hydrogensPresent = protein.atoms.count != heavyAtoms.count
+        let charges = Self.heavyAtomCharges(atoms: protein.atoms, bonds: protein.bonds)
         let gpuAtoms = protein.atoms.enumerated().compactMap { atomIndex, atom -> GridProteinAtom? in
             guard atom.element != .H else { return nil }
-            let atomName = atom.name.trimmingCharacters(in: .whitespaces)
-            let resName = atom.residueName.trimmingCharacters(in: .whitespaces)
             var atomFlags: UInt32 = 0
-            let posAtoms: Set<String> = ["NZ", "NH1", "NH2", "NE", "CZ"]
-            let posRes: Set<String> = ["LYS", "ARG"]
-            if (posRes.contains(resName) && posAtoms.contains(atomName)) || atom.formalCharge > 0 {
-                atomFlags |= UInt32(GRPROT_FLAG_POS_CHARGED)
+            if atom.formalCharge > 0 { atomFlags |= UInt32(GRPROT_FLAG_POS_CHARGED) }
+            if atom.formalCharge < 0 { atomFlags |= UInt32(GRPROT_FLAG_NEG_CHARGED) }
+            let metalCode: UInt32
+            switch atom.element {
+            case .Zn, .Fe, .Cu, .Co, .Ni: metalCode = UInt32(GRPROT_METAL_ZN_FE)
+            case .Mg:                     metalCode = UInt32(GRPROT_METAL_MG)
+            case .Mn:                     metalCode = UInt32(GRPROT_METAL_MN)
+            case .Ca, .Na:                metalCode = UInt32(GRPROT_METAL_CA)
+            default:                      metalCode = UInt32(GRPROT_METAL_OTHER)
             }
-            if resName == "HIS" && (atomName == "NE2" || atomName == "ND1") && atom.formalCharge > 0 {
-                atomFlags |= UInt32(GRPROT_FLAG_POS_CHARGED)
-            }
-            let negAtoms: Set<String> = ["OD1", "OD2", "OE1", "OE2"]
-            let negRes: Set<String> = ["ASP", "GLU"]
-            if negRes.contains(resName) && negAtoms.contains(atomName) {
-                atomFlags |= UInt32(GRPROT_FLAG_NEG_CHARGED)
-            }
+            atomFlags |= (metalCode << UInt32(GRPROT_METAL_SHIFT))
             return GridProteinAtom(
                 position: atom.position,
                 vdwRadius: atom.element.vdwRadius,
-                charge: electrostaticCharge(for: atom),
+                charge: charges[atomIndex],
                 vinaType: vinaProteinAtomType(for: atomIndex, in: protein, hydrogensPresent: hydrogensPresent),
                 flags: atomFlags, _pad1: 0
             )
         }
 
-        let activeVinaTypes = Array(Set(requiredVinaTypes.filter { $0 >= 0 && $0 <= maxSupportedVinaType })).sorted()
+        guard let buffer = device.makeBuffer(bytes: gpuAtoms, length: gpuAtoms.count * MemoryLayout<GridProteinAtom>.stride,
+                                             options: .storageModeShared) else { return nil }
+        return GridReceptor(source: ReceptorInput(protein), heavy: heavyAtoms, packed: gpuAtoms, buffer: buffer)
+    }
 
-        let gridMapCount = UInt64(4 + max(activeVinaTypes.count, 1))
+    func computeGridMaps(protein: Molecule, pocket: BindingPocket, spacing: Float = 0.375,
+                          ligandExtent: SIMD3<Float>? = nil,
+                          requiredVinaTypes: [Int32] = [],
+                          includeLegacyMaps: Bool = false,
+                          skipVinaAffinityBuild: Bool = false) {
+        proteinStructure = protein
+        let activeVinaTypes = Array(Set(requiredVinaTypes.filter { $0 >= 0 && $0 <= maxSupportedVinaType })).sorted()
+        let buildLegacyMaps = includeLegacyMaps || activeVinaTypes.isEmpty
+        let ligandMargin = ligandExtent ?? SIMD3<Float>(repeating: 4.0)
+        let request = GridRequest(center: pocket.center, size: pocket.size, margin: ligandMargin,
+                                  spacing: spacing, types: activeVinaTypes, legacy: buildLegacyMaps,
+                                  drusina: skipVinaAffinityBuild)
+        let sameReceptor = gridReceptor?.source.matches(protein) == true
+        if !sameReceptor { gridReceptor = packReceptor(protein) }
+        proteinAtoms = gridReceptor?.heavy ?? []
+        proteinAtomBuffer = gridReceptor?.buffer
+
+        if sameReceptor, currentGrid == request, gridParamsBuffer != nil,
+           flexEngine?.isEnabled != true, !skipVinaAffinityBuild || drusinaV3State.canReuseAffinityMaps {
+            return
+        }
+
+        // Vina and Drusina write different maps into the same allocation.
+        // Invalidate both before any operation that could fail or replace it.
+        currentGrid = nil
+        drusinaV3State.affinityMapsValid = false
+        gridParamsBuffer = nil
+        pocketProteinAtomBuffer = nil
+        pocketGridParamsBuffer = nil
+        pocketProteinAtomCount = 0
+        guard let gpuAtoms = gridReceptor?.packed else {
+            ActivityLog.shared.error("[Engine] Could not pack the receptor heavy atoms for docking", category: .dock)
+            return
+        }
+        let gridMapCount = UInt64((buildLegacyMaps ? 4 : 0) + max(activeVinaTypes.count, 1))
 
         let searchPadding: Float = 0.0  // pocket.size already includes 4A padding from BindingSite
         let gridPadding: Float = 3.0
-        let ligandMargin = ligandExtent ?? SIMD3<Float>(repeating: 4.0)
         let searchCenter = pocket.center
         // The centroid search region is the requested box, deliberately not widened by the
         // ligand size. Widening it let a large ligand drift its centroid a full ligand extent
@@ -601,7 +599,7 @@ final class DockingEngine {
             numProteinAtoms: UInt32(gpuAtoms.count),
             numAffinityTypes: UInt32(activeVinaTypes.count), _pad2: 0,
             searchCenter: searchCenter, _pad3: 0,
-            searchHalfExtent: searchHalfExtent, _pad4: 0
+            searchHalfExtent: searchHalfExtent, siteBias: 0
         )
 
         ActivityLog.shared.info(
@@ -626,19 +624,25 @@ final class DockingEngine {
             print("[DockingEngine] WARNING: Estimated VRAM usage \(String(format: "%.0f", vramEstimate.totalMB))MB / \(String(format: "%.0f", vramEstimate.deviceBudgetMB))MB (\(String(format: "%.0f%%", vramEstimate.usageRatio * 100))) — coarsening grid spacing")
         }
 
-        var proteinGPUAtoms = gpuAtoms
-        proteinAtomBuffer = device.makeBuffer(bytes: &proteinGPUAtoms, length: proteinGPUAtoms.count * MemoryLayout<GridProteinAtom>.stride, options: .storageModeShared)
         let paramsBuf = device.makeBuffer(bytes: &gridParams, length: MemoryLayout<GridParams>.stride, options: .storageModeShared)
 
         let gridByteSize = Int(totalPoints) * MemoryLayout<UInt16>.stride
-        stericGridBuffer = device.makeBuffer(length: gridByteSize, options: .storageModeShared)
-        hydrophobicGridBuffer = device.makeBuffer(length: gridByteSize, options: .storageModeShared)
-        hbondGridBuffer = device.makeBuffer(length: gridByteSize, options: .storageModeShared)
-        electrostaticGridBuffer = device.makeBuffer(length: gridByteSize, options: .storageModeShared)
+        if buildLegacyMaps {
+            stericGridBuffer = device.makeBuffer(length: gridByteSize, options: .storageModeShared)
+            hydrophobicGridBuffer = device.makeBuffer(length: gridByteSize, options: .storageModeShared)
+            hbondGridBuffer = device.makeBuffer(length: gridByteSize, options: .storageModeShared)
+            electrostaticGridBuffer = device.makeBuffer(length: gridByteSize, options: .storageModeShared)
 
-        if stericGridBuffer == nil || hydrophobicGridBuffer == nil || hbondGridBuffer == nil {
-            ActivityLog.shared.error("[Engine] Grid buffer allocation failed: \(gridByteSize) bytes per map (\(totalPoints) points)", category: .dock)
-            return
+            if stericGridBuffer == nil || hydrophobicGridBuffer == nil || hbondGridBuffer == nil || electrostaticGridBuffer == nil {
+                ActivityLog.shared.error("[Engine] Grid buffer allocation failed: \(gridByteSize) bytes per map (\(totalPoints) points)", category: .dock)
+                return
+            }
+        } else {
+            stericGridBuffer = nil
+            hydrophobicGridBuffer = nil
+            hbondGridBuffer = nil
+            // Dummy 16-byte buffer for Drusina shader binding (wCoulomb == 0.0).
+            electrostaticGridBuffer = device.makeBuffer(length: 16, options: .storageModeShared)
         }
 
         if activeVinaTypes.isEmpty {
@@ -674,13 +678,7 @@ final class DockingEngine {
             )
         }
 
-        let gridThreads = 128
-        let tgSize = MTLSize(width: gridThreads, height: 1, depth: 1)
-        let tgCount = MTLSize(width: (Int(totalPoints) + gridThreads - 1) / gridThreads, height: 1, depth: 1)
-
-        guard let stericBuf = stericGridBuffer, let hydroBuf = hydrophobicGridBuffer,
-              let hbondBuf = hbondGridBuffer, let electrostaticBuf = electrostaticGridBuffer,
-              let protAtomBuf = proteinAtomBuffer, let paramsBuf,
+        guard let protAtomBuf = proteinAtomBuffer, let paramsBuf,
               let affinityBuf = vinaAffinityGridBuffer, vinaTypeIndexBuffer != nil,
               activeVinaTypes.isEmpty || vinaAffinityTypeBuffer != nil,
               let command = commandQueue.makeCommandBuffer(),
@@ -707,22 +705,41 @@ final class DockingEngine {
             mapAtoms = compact
             mapParams.numProteinAtoms = UInt32(nearby.count)
         }
-        encoder.setComputePipelineState(receptorGridPipeline)
-        encoder.setBuffer(stericBuf, offset: 0, index: 0)
-        encoder.setBuffer(mapAtoms, offset: 0, index: 1)
-        encoder.setBytes(&mapParams, length: MemoryLayout<GridParams>.stride, index: 2)
-        encoder.setBuffer(hydroBuf, offset: 0, index: 3)
-        encoder.setBuffer(hbondBuf, offset: 0, index: 4)
-        encoder.setBuffer(electrostaticBuf, offset: 0, index: 5)
-        encoder.dispatchThreadgroups(tgCount, threadsPerThreadgroup: tgSize)
+        pocketProteinAtomBuffer = mapAtoms
+        pocketProteinAtomCount = Int(mapParams.numProteinAtoms)
+        pocketGridParamsBuffer = device.makeBuffer(bytes: &mapParams, length: MemoryLayout<GridParams>.stride, options: .storageModeShared)
 
-        if let affinityTypes = vinaAffinityTypeBuffer {
-            let entries = Int(totalPoints) * activeVinaTypes.count
-            let groups = MTLSize(width: (entries + gridThreads - 1) / gridThreads, height: 1, depth: 1)
+        // 3D 8×4×4 threadgroups (128 threads = 4 SIMD groups) so each brick culls
+        // protein tiles against its exact AABB before evaluating pairs.
+        let gridTgSize = MTLSize(width: 8, height: 4, depth: 4)
+        let gridTgCount = MTLSize(
+            width: (Int(nx) + 7) / 8,
+            height: (Int(ny) + 3) / 4,
+            depth: (Int(nz) + 3) / 4
+        )
+
+        if buildLegacyMaps,
+           let stericBuf = stericGridBuffer,
+           let hydroBuf = hydrophobicGridBuffer,
+           let hbondBuf = hbondGridBuffer,
+           let electrostaticBuf = electrostaticGridBuffer {
+            encoder.setComputePipelineState(receptorGridPipeline)
+            encoder.setBuffer(stericBuf, offset: 0, index: 0)
+            encoder.setBuffer(mapAtoms, offset: 0, index: 1)
+            encoder.setBytes(&mapParams, length: MemoryLayout<GridParams>.stride, index: 2)
+            encoder.setBuffer(hydroBuf, offset: 0, index: 3)
+            encoder.setBuffer(hbondBuf, offset: 0, index: 4)
+            encoder.setBuffer(electrostaticBuf, offset: 0, index: 5)
+            encoder.dispatchThreadgroups(gridTgCount, threadsPerThreadgroup: gridTgSize)
+        }
+
+        if !skipVinaAffinityBuild, let affinityTypes = vinaAffinityTypeBuffer {
             encoder.setComputePipelineState(vinaAffinityGridPipeline)
             encoder.setBuffer(affinityBuf, offset: 0, index: 0)
+            encoder.setBuffer(mapAtoms, offset: 0, index: 1)
+            encoder.setBytes(&mapParams, length: MemoryLayout<GridParams>.stride, index: 2)
             encoder.setBuffer(affinityTypes, offset: 0, index: 3)
-            encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: tgSize)
+            encoder.dispatchThreadgroups(gridTgCount, threadsPerThreadgroup: gridTgSize)
         }
         encoder.endEncoding()
         command.commit()
@@ -732,13 +749,11 @@ final class DockingEngine {
             return
         }
         gridParamsBuffer = paramsBuf
+        currentGrid = request
     }
 
     func gridSnapshot() -> DockingGridSnapshot? {
-        guard let stericGridBuffer,
-              let hydrophobicGridBuffer,
-              let hbondGridBuffer,
-              let gridParamsBuffer else {
+        guard let gridParamsBuffer else {
             return nil
         }
         return DockingGridSnapshot(
@@ -755,13 +770,16 @@ final class DockingEngine {
     // MARK: - Ligand Preparation
 
     func prepareLigandGeometry(_ ligand: Molecule) -> PreparedDockingLigand {
-        let chargedLigand = ligandWithDockingCharges(ligand)
-        let allVinaTypes = ligandVinaTypes(chargedLigand)
-        let heavyEntries = chargedLigand.atoms.enumerated().filter { $0.element.element != .H }
-        let validHeavy = heavyEntries.filter { e in
-            let p = e.element.position
-            return !p.x.isNaN && !p.y.isNaN && !p.z.isNaN
+        // Never compact around an invalid position. The torsion tree and
+        // pose exports both use the original heavy-atom order.
+        guard ligand.atoms.allSatisfy({ atom in
+            atom.position.x.isFinite && atom.position.y.isFinite && atom.position.z.isFinite
+        }) else {
+            return PreparedDockingLigand(heavyAtoms: [], heavyBonds: [], centroid: .zero, gpuAtoms: [])
         }
+        let chargedLigand = Self.ligandWithDockingCharges(ligand)
+        let allVinaTypes = ligandVinaTypes(chargedLigand)
+        let validHeavy = chargedLigand.atoms.enumerated().filter { $0.element.element != .H }
         let heavyAtoms = validHeavy.map(\.element)
         let centroid = heavyAtoms.reduce(SIMD3<Float>.zero) { $0 + $1.position } / Float(max(heavyAtoms.count, 1))
 
@@ -772,20 +790,21 @@ final class DockingEngine {
 
         let heavyBonds: [Bond] = chargedLigand.bonds.compactMap { bond in
             guard let a = oldToNew[bond.atomIndex1], let b = oldToNew[bond.atomIndex2] else { return nil }
-            return Bond(id: bond.id, atomIndex1: a, atomIndex2: b, order: bond.order)
+            return Bond(id: bond.id, atomIndex1: a, atomIndex2: b, order: bond.order, isRotatable: bond.isRotatable)
         }
 
+        let charges = Self.heavyAtomCharges(atoms: chargedLigand.atoms, bonds: chargedLigand.bonds)
         let gpuAtoms: [DockLigandAtom] = validHeavy.map { entry in
             let atom = entry.element
             return DockLigandAtom(
                 position: atom.position - centroid,
                 vdwRadius: atom.element.vdwRadius,
-                charge: electrostaticCharge(for: atom),
+                charge: charges[entry.offset],
                 vinaType: allVinaTypes.indices.contains(entry.offset)
                     ? allVinaTypes[entry.offset]
                     : fallbackLigandVinaAtomType(for: entry.offset, in: chargedLigand),
-                formalCharge: Int32(atom.formalCharge),
-                _pad1: 0, flags: 0
+                formalCharge: Int16(clamping: atom.formalCharge),
+                flags: 0
             )
         }
 
@@ -799,6 +818,23 @@ final class DockingEngine {
 
     /// - Parameter prepared: geometry already produced by `prepareLigandGeometry(ligand)`,
     ///   passed to avoid recomputing charges/typing when the caller has it.
+    /// Build torsion edges filtered by active template hard-core atoms and prioritized
+    /// to at most 32 highest-leverage torsions while preserving root-to-leaf order.
+    func filteredTorsionTree(for ligand: Molecule, heavyBonds: [Bond]) -> [(atom1: Int, atom2: Int, movingAtoms: [Int])] {
+        var rawTorsions = buildTorsionTree(for: ligand, heavyBonds: heavyBonds)
+        if !activeTemplateHardCoreAtoms.isEmpty {
+            rawTorsions.removeAll {
+                activeTemplateHardCoreAtoms.contains($0.atom1) && activeTemplateHardCoreAtoms.contains($0.atom2)
+            }
+        }
+        if rawTorsions.count > 32 {
+            let indexed = rawTorsions.enumerated().sorted { $0.element.movingAtoms.count > $1.element.movingAtoms.count }
+            let keepIndices = Set(indexed.prefix(32).map(\.offset))
+            rawTorsions = rawTorsions.enumerated().filter { keepIndices.contains($0.offset) }.map(\.element)
+        }
+        return rawTorsions
+    }
+
     func prepareLigandGA(_ ligand: Molecule, prepared: PreparedDockingLigand? = nil) -> LigandGAData? {
         let prepared = prepared ?? prepareLigandGeometry(ligand)
         let gpuAtoms = prepared.gpuAtoms
@@ -806,7 +842,8 @@ final class DockingEngine {
 
         var torsionEdges: [TorsionEdge] = []
         var movingIndices: [Int32] = []
-        for edge in buildTorsionTree(for: ligand, heavyBonds: prepared.heavyBonds) {
+        let rawTorsions = filteredTorsionTree(for: ligand, heavyBonds: prepared.heavyBonds)
+        for edge in rawTorsions {
             torsionEdges.append(TorsionEdge(
                 atom1: Int32(edge.atom1), atom2: Int32(edge.atom2),
                 movingStart: Int32(movingIndices.count), movingCount: Int32(edge.movingAtoms.count)
@@ -831,8 +868,8 @@ final class DockingEngine {
     }
 
     /// Packed (lo | hi << 16) list of ligand atom pairs scored by the intramolecular term.
-    /// A pair is kept only when its distance can actually change: both ends outside each
-    /// other's 1-2 and 1-3 neighbourhood, and the two atoms moved by different subsets of the
+    /// A pair is kept only when its distance can actually change: both ends more than three
+    /// bonds apart (Vina's `bonded_to(i, 3)` drops 1-2, 1-3 and 1-4 pairs), and the two atoms moved by different subsets of the
     /// rotatable bonds. Two atoms of one rigid fragment hold a fixed distance in every pose,
     /// so their pair energy is a constant that cancels against `referenceIntraEnergy`.
     /// Scoring them changed no result and cost the dominant share of every energy evaluation,
@@ -866,11 +903,19 @@ final class DockingEngine {
             adj[b].append(a)
         }
         var excluded = Set<UInt32>()
+        func exclude(_ a: Int, _ b: Int) {
+            guard a != b else { return }
+            excluded.insert(UInt32(min(a, b)) | (UInt32(max(a, b)) << 16))
+        }
         for center in 0..<atomCount {
             for a in adj[center] {
-                excluded.insert(UInt32(min(center, a)) | (UInt32(max(center, a)) << 16))
-                for b in adj[center] where b != a {
-                    excluded.insert(UInt32(min(a, b)) | (UInt32(max(a, b)) << 16))
+                exclude(center, a)
+                for b in adj[center] where b != a { exclude(a, b) }
+                // 1-4: the two ends of a three-bond path across the bond center–a, which is
+                // exactly the pair a rotatable bond moves most. Vina drops it too.
+                guard a > center else { continue }
+                for x in adj[center] where x != a {
+                    for y in adj[a] where y != center { exclude(x, y) }
                 }
             }
         }
@@ -892,7 +937,9 @@ final class DockingEngine {
         ligandAtoms: [Atom],
         ligandBonds: [Bond],
         gpuLigAtoms: inout [DockLigandAtom],
-        centroid: SIMD3<Float>
+        centroid: SIMD3<Float>,
+        pocketCenter: SIMD3<Float>? = nil,
+        pocketRadius: Float = 12.0
     ) {
         // --- Protein aromatic rings ---
         let protRings = InteractionDetector.detectAromaticRings(atoms: proteinAtoms)
@@ -933,11 +980,9 @@ final class DockingEngine {
             options: .storageModeShared)
 
         // --- Protein cations ---
-        let cationNames: Set<String> = ["NZ", "NH1", "NH2"]
         var cations: [SIMD4<Float>] = []
         for atom in proteinAtoms {
-            let name = atom.name.trimmingCharacters(in: .whitespaces)
-            let isCation = cationNames.contains(name) || atom.formalCharge > 0 ||
+            let isCation = atom.formalCharge > 0 ||
                 [Element.Zn, .Fe, .Mg, .Ca, .Mn, .Cu, .Co, .Ni].contains(atom.element)
             if isCation {
                 cations.append(SIMD4(atom.position, Float(atom.formalCharge)))
@@ -1010,7 +1055,7 @@ final class DockingEngine {
         var amides: [ProteinAmideGPU] = []
         var residueAtoms: [String: [Atom]] = [:]
         for atom in proteinAtoms {
-            let key = "\(atom.chainID)_\(atom.residueSeq)"
+            let key = "\(atom.chainID):\(atom.residueSeq):\(atom.insertionCode):\(atom.residueName)"
             residueAtoms[key, default: []].append(atom)
         }
         // Peptide link: C and O of residue i with N of residue i+1. A single residue's
@@ -1026,11 +1071,12 @@ final class DockingEngine {
         }
         for (_, residues) in residuesByChain.sorted(by: { $0.key < $1.key }) {
             for seq in residues.keys.sorted() {
-                // Consecutive numbering only: a gap is a chain break with no peptide bond.
+                // Consecutive numbering + physical peptide bond length (< 1.6 Å) to skip chain breaks.
                 guard let current = residues[seq], let next = residues[seq + 1],
                       let c = backboneAtom(current, "C"),
                       let o = backboneAtom(current, "O"),
-                      let n = backboneAtom(next, "N") else { continue }
+                      let n = backboneAtom(next, "N"),
+                      simd_distance(c.position, n.position) < 1.6 else { continue }
 
                 let centroid = (c.position + o.position + n.position) / 3.0
                 let v1 = o.position - c.position
@@ -1087,14 +1133,9 @@ final class DockingEngine {
 
         // --- Salt bridge groups ---
         var sbGroups: [SaltBridgeGroupGPU] = []
-        var residueAtomsSB: [String: [Atom]] = [:]
-        for atom in proteinAtoms {
-            let key = "\(atom.chainID)_\(atom.residueSeq)"
-            residueAtomsSB[key, default: []].append(atom)
-        }
         let allPositions = proteinAtoms.map { $0.position }
 
-        for (_, atoms) in residueAtomsSB.sorted(by: { $0.key < $1.key }) {
+        for (_, atoms) in residueAtoms.sorted(by: { $0.key < $1.key }) {
             let resName = atoms.first?.residueName.trimmingCharacters(in: .whitespaces) ?? ""
 
             if resName == "ARG" {
@@ -1102,7 +1143,7 @@ final class DockingEngine {
                     let n = $0.name.trimmingCharacters(in: .whitespaces)
                     return n == "NE" || n == "NH1" || n == "NH2" || n == "CZ"
                 }
-                if guanAtoms.count >= 2 {
+                if guanAtoms.count >= 2, guanAtoms.contains(where: { $0.formalCharge > 0 }) {
                     let centroid = guanAtoms.reduce(SIMD3<Float>.zero) { $0 + $1.position } / Float(guanAtoms.count)
                     let burial = Self.computeBurialFactor(centroid: centroid, allPositions: allPositions)
                     sbGroups.append(SaltBridgeGroupGPU(
@@ -1111,17 +1152,17 @@ final class DockingEngine {
                 }
             }
             else if resName == "LYS" {
-                if let nz = atoms.first(where: { $0.name.trimmingCharacters(in: .whitespaces) == "NZ" }) {
+                if let nz = atoms.first(where: { $0.name.trimmingCharacters(in: .whitespaces) == "NZ" && $0.formalCharge > 0 }) {
                     let burial = Self.computeBurialFactor(centroid: nz.position, allPositions: allPositions)
                     sbGroups.append(SaltBridgeGroupGPU(
                         centroid: nz.position, chargeSign: 1,
                         burialFactor: burial, _pad0: 0, _pad1: 0, _pad2: 0))
                 }
             }
-            else if resName == "HIS" {
+            else if resName == "HIS" || resName == "HIP" || resName == "HSP" {
                 let hisN = atoms.filter {
                     let n = $0.name.trimmingCharacters(in: .whitespaces)
-                    return (n == "NE2" || n == "ND1") && $0.formalCharge > 0
+                    return (n == "NE2" || n == "ND1") && ($0.formalCharge > 0 || resName == "HIP" || resName == "HSP")
                 }
                 if !hisN.isEmpty {
                     let centroid = hisN.reduce(SIMD3<Float>.zero) { $0 + $1.position } / Float(hisN.count)
@@ -1136,7 +1177,7 @@ final class DockingEngine {
                     let n = $0.name.trimmingCharacters(in: .whitespaces)
                     return n == "OD1" || n == "OD2"
                 }
-                if carb.count == 2 {
+                if carb.count == 2, carb.contains(where: { $0.formalCharge < 0 }) {
                     let centroid = (carb[0].position + carb[1].position) / 2.0
                     let burial = Self.computeBurialFactor(centroid: centroid, allPositions: allPositions)
                     sbGroups.append(SaltBridgeGroupGPU(
@@ -1149,7 +1190,7 @@ final class DockingEngine {
                     let n = $0.name.trimmingCharacters(in: .whitespaces)
                     return n == "OE1" || n == "OE2"
                 }
-                if carb.count == 2 {
+                if carb.count == 2, carb.contains(where: { $0.formalCharge < 0 }) {
                     let centroid = (carb[0].position + carb[1].position) / 2.0
                     let burial = Self.computeBurialFactor(centroid: centroid, allPositions: allPositions)
                     sbGroups.append(SaltBridgeGroupGPU(
@@ -1173,11 +1214,14 @@ final class DockingEngine {
             let name = atom.name.trimmingCharacters(in: .whitespaces)
             let resName = atom.residueName.trimmingCharacters(in: .whitespaces)
             guard (resName == "MET" && name == "SD") || (resName == "CYS" && name == "SG") else { continue }
-            let sameRes = proteinAtoms.filter { $0.chainID == atom.chainID && $0.residueSeq == atom.residueSeq }
+            let resKey = "\(atom.chainID)_\(atom.residueSeq)_\(atom.insertionCode)"
+            let sameRes = residueAtoms[resKey] ?? []
             let bondedCNames: [String] = (resName == "MET") ? ["CG", "CE"] : ["CB"]
             for cName in bondedCNames {
                 if let cAtom = sameRes.first(where: { $0.name.trimmingCharacters(in: .whitespaces) == cName }) {
-                    let dir = simd_normalize(cAtom.position - atom.position)
+                    let delta = cAtom.position - atom.position
+                    guard simd_length_squared(delta) > 1e-10 else { continue }
+                    let dir = simd_normalize(delta)
                     protChalcogens.append(ProteinChalcogenGPU(
                         position: atom.position, _pad0: 0,
                         bondedCDir: dir, _pad1: 0))
@@ -1209,7 +1253,7 @@ final class DockingEngine {
             }
         })
         for i in aromaticIndices where i < gpuLigAtoms.count {
-            gpuLigAtoms[i].flags = LIGATOM_FLAG_AROMATIC
+            gpuLigAtoms[i].flags = UInt16(LIGATOM_FLAG_AROMATIC)
         }
 
         // --- Torsion strain detection (amide planarity) ---
@@ -1325,19 +1369,21 @@ final class DockingEngine {
         // --- Protein H-bond donors/acceptors with antecedent atoms ---
         // Use residue-based rules to identify donors (backbone N, sidechain NH) and
         // acceptors (backbone O, sidechain C=O/OH) with their antecedent heavy atoms.
-        // Only include residues within 12Å of the ligand centroid (pocket atoms).
-        let hbondPocketRadius: Float = 12.0
+        // Filter residues against the binding pocket center + full reach radius
+        // (max(pocket.size) + ligandRadius + 6 Å) rather than the input ligand centroid.
+        let hbondCenter = pocketCenter ?? centroid
+        let hbondPocketRadius: Float = pocketCenter != nil ? max(pocketRadius, 12.0) : 12.0
         let hbondPocketRadiusSq = hbondPocketRadius * hbondPocketRadius
         var protHBondInfo: [ProteinHBondInfoGPU] = []
         var residueAtomsHB: [String: [Atom]] = [:]
         for atom in proteinAtoms {
-            let key = "\(atom.chainID)_\(atom.residueSeq)"
+            let key = "\(atom.chainID)_\(atom.residueSeq)_\(atom.insertionCode)"
             residueAtomsHB[key, default: []].append(atom)
         }
         for (_, atoms) in residueAtomsHB.sorted(by: { $0.key < $1.key }) {
             // Skip residues far from the pocket
             let resCentroid = atoms.reduce(SIMD3<Float>.zero) { $0 + $1.position } / Float(atoms.count)
-            guard simd_distance_squared(resCentroid, centroid) < hbondPocketRadiusSq else { continue }
+            guard simd_distance_squared(resCentroid, hbondCenter) < hbondPocketRadiusSq else { continue }
             func findAtom(_ name: String) -> Atom? {
                 atoms.first { $0.name.trimmingCharacters(in: .whitespaces) == name }
             }
@@ -1399,7 +1445,7 @@ final class DockingEngine {
                 if let oe2 = findAtom("OE2"), let cd = findAtom("CD") {
                     protHBondInfo.append(ProteinHBondInfoGPU(position: oe2.position, isDonor: 0.0, antecedent: cd.position, _pad0: 0))
                 }
-            case "HIS":
+            case "HIS", "HID", "HIE", "HIP", "HSD", "HSE", "HSP":
                 if let nd1 = findAtom("ND1"), let cg = findAtom("CG") {
                     protHBondInfo.append(ProteinHBondInfoGPU(position: nd1.position, isDonor: 1.0, antecedent: cg.position, _pad0: 0))
                     protHBondInfo.append(ProteinHBondInfoGPU(position: nd1.position, isDonor: 0.0, antecedent: cg.position, _pad0: 0))
@@ -1484,24 +1530,20 @@ final class DockingEngine {
             bytes: &params,
             length: MemoryLayout<DrusinaParams>.stride,
             options: .storageModeShared)
+        drusinaBuffersPrepared = true
     }
 
     static func computeBurialFactor(centroid: SIMD3<Float>, allPositions: [SIMD3<Float>]) -> Float {
-        var count: Float = 0
-        for pos in allPositions {
-            let d = simd_distance(centroid, pos)
-            if d > 0.5 && d < 8.0 { count += 1 }
+        guard !allPositions.isEmpty else { return 0.15 }
+        return allPositions.withUnsafeBytes { raw in
+            guard let ptr = raw.bindMemory(to: Float.self).baseAddress else { return 0.15 }
+            return druse_neon_burial_factor(centroid.x, centroid.y, centroid.z, ptr, 4, allPositions.count)
         }
-        return max(0.15, min(1.0, count / 25.0))
     }
 
     // MARK: - ML Scorer Pocket Selection
 
-    /// Heavy-atom pocket for the DruseAF and PIGNet2 scorers, selected the way both
-    /// models were trained: hydrogens removed (trainDruseAFv4.py `parse_pdb_atoms`
-    /// skips H; PIGNet2 featurises `Chem.RemoveAllHs` molecules), atoms strictly
-    /// within `radius` of the pocket centre, and — when more than `maxAtoms`
-    /// remain — the `maxAtoms` closest (trainDruseAFv4.py `preprocess_complex`).
+    /// PIGNet2 uses the closest heavy atoms within the pocket radius.
     private func mlPocketAtoms(center: SIMD3<Float>, radius: Float = 10.0, maxAtoms: Int) -> [Atom] {
         let inPocket = proteinAtoms.filter { atom in
             atom.element != .H && simd_distance(atom.position, center) < radius
@@ -1510,265 +1552,6 @@ final class DockingEngine {
         return Array(inPocket
             .sorted { simd_distance_squared($0.position, center) < simd_distance_squared($1.position, center) }
             .prefix(maxAtoms))
-    }
-
-    // MARK: - DruseAF ML Scoring Buffers
-
-    /// Builds the DruseAF (v3 or v4) feature/position buffers and runs the protein
-    /// setup pass. Returns `false` when setup could not be completed (missing
-    /// weights/pipelines, empty heavy-atom pocket, or a GPU command-buffer error);
-    /// in that case the setup outputs are cleared so the run must not score with
-    /// DruseAF and should fall back to the base Vina score.
-    func prepareDruseAFBuffers(
-        ligandAtoms: [Atom],
-        ligandBonds: [Bond],
-        gpuLigAtoms: [DockLigandAtom],
-        pocket: BindingPocket,
-        popSize: Int
-    ) -> Bool {
-        guard let afWeights = druseAFWeights else { return false }
-        guard useAFv4 || druseAFSetupPipeline != nil else { return false }
-
-        let pocketAtoms = mlPocketAtoms(center: pocket.center, maxAtoms: 256)
-        let P = pocketAtoms.count
-        let L = min(ligandAtoms.count, 64)
-        guard P > 0, L > 0 else {
-            ActivityLog.shared.error(
-                "[DruseAF] Setup skipped: \(P) heavy protein atoms within 10 Å of the pocket centre, \(L) ligand atoms — DruseAF scoring unavailable for this run",
-                category: .dock)
-            clearDruseAFSetupOutputs()
-            return false
-        }
-
-        let protHybrid = DruseScoreFeatureExtractor.buildHybridizationMap(
-            atoms: pocketAtoms, bonds: proteinStructure?.bonds ?? [])
-        let ligHybrid = DruseScoreFeatureExtractor.buildLigandChemInfo(
-            atoms: ligandAtoms, bonds: ligandBonds)
-
-        var protFeats = [Float](repeating: 0, count: 256 * 20)
-        for i in 0..<P {
-            let f = DruseScoreFeatureExtractor.atomFeatures(
-                pocketAtoms[i], isProtein: true,
-                chemInfo: protHybrid[pocketAtoms[i].id])
-            for j in 0..<20 { protFeats[i * 20 + j] = f[j] }
-        }
-        druseAFProtFeatBuffer = device.makeBuffer(
-            bytes: &protFeats, length: protFeats.count * 4, options: .storageModeShared)
-
-        var ligFeats = [Float](repeating: 0, count: 64 * 20)
-        for i in 0..<L {
-            let f = DruseScoreFeatureExtractor.atomFeatures(
-                ligandAtoms[i], isProtein: false,
-                chemInfo: ligHybrid[ligandAtoms[i].id])
-            for j in 0..<20 { ligFeats[i * 20 + j] = f[j] }
-        }
-        druseAFLigFeatBuffer = device.makeBuffer(
-            bytes: &ligFeats, length: ligFeats.count * 4, options: .storageModeShared)
-
-        if useAFv4 {
-            // v4: packed float3 positions (3 floats per atom, no SIMD padding)
-            var protPosFlat = [Float](repeating: 0, count: 256 * 3)
-            for i in 0..<P {
-                let p = pocketAtoms[i].position
-                protPosFlat[i * 3 + 0] = p.x; protPosFlat[i * 3 + 1] = p.y; protPosFlat[i * 3 + 2] = p.z
-            }
-            druseAFProtPosBuffer = device.makeBuffer(
-                bytes: &protPosFlat, length: protPosFlat.count * 4, options: .storageModeShared)
-        } else {
-            // v3: SIMD3<Float> (16-byte stride with padding)
-            var protPos = [SIMD3<Float>](repeating: .zero, count: 256)
-            for i in 0..<P { protPos[i] = pocketAtoms[i].position }
-            druseAFProtPosBuffer = device.makeBuffer(
-                bytes: &protPos, length: protPos.count * MemoryLayout<SIMD3<Float>>.stride,
-                options: .storageModeShared)
-        }
-
-        // Intermediate buffer for transformed ligand positions (shared v3/v4)
-        let posFloatsPerPose = 64 * 3
-        let requiredBytes = popSize * posFloatsPerPose * 4
-        if requiredBytes > druseAFIntermediateCapacity {
-            druseAFIntermediateBuffer = device.makeBuffer(
-                length: requiredBytes, options: .storageModeShared)
-            druseAFIntermediateCapacity = requiredBytes
-        }
-
-        if useAFv4 {
-            // === DruseAF v4 PGN setup ===
-            var v4Params = DruseAFv4Params(
-                numProteinAtoms: UInt32(P),
-                numLigandAtoms: UInt32(L),
-                numWeightTensors: UInt32(afWeights.numTensors),
-                numPoses: UInt32(popSize)
-            )
-            afv4ParamsBuffer = device.makeBuffer(
-                bytes: &v4Params, length: MemoryLayout<DruseAFv4Params>.stride,
-                options: .storageModeShared)
-
-            // Compat DruseAFParams for the shared druseAFEncode kernel (position transform)
-            var compatParams = DruseAFParams(
-                numProteinAtoms: UInt32(P), numLigandAtoms: UInt32(L),
-                hiddenDim: 128, numHeads: 4, headDim: 32, rbfBins: 24,
-                rbfGamma: 2.0, rbfSpacing: 8.0 / 23.0, numCrossAttnLayers: 3,
-                numWeightTensors: UInt32(afWeights.numTensors), _pad0: 0, _pad1: 0)
-            afv4EncodeCompatParamsBuffer = device.makeBuffer(
-                bytes: &compatParams, length: MemoryLayout<DruseAFParams>.stride,
-                options: .storageModeShared)
-
-            // v4 buffers: hidden states, message passing temp, pair projections
-            let H = 128
-            let PD = 64
-            afv4ProtHiddenBuffer = device.makeBuffer(length: 256 * H * 4, options: .storageModeShared)
-            afv4LigHiddenBuffer = device.makeBuffer(length: 64 * H * 4, options: .storageModeShared)
-            afv4MsgTempBuffer = device.makeBuffer(length: 256 * H * 4, options: .storageModeShared)
-            afv4ProtPairProjBuffer = device.makeBuffer(length: 256 * PD * 4, options: .storageModeShared)
-            afv4LigPairProjBuffer = device.makeBuffer(length: 64 * PD * 4, options: .storageModeShared)
-
-            guard let v4ParamsBuf = afv4ParamsBuffer,
-                  let protFeat = druseAFProtFeatBuffer,
-                  let ligFeat = druseAFLigFeatBuffer,
-                  let protHidden = afv4ProtHiddenBuffer,
-                  let ligHidden = afv4LigHiddenBuffer,
-                  let msgTemp = afv4MsgTempBuffer,
-                  let protPP = afv4ProtPairProjBuffer,
-                  let ligPP = afv4LigPairProjBuffer,
-                  let protPos = druseAFProtPosBuffer,
-                  let v4Enc = afv4EncodePipeline,
-                  let v4MsgT = afv4MsgTransformPipeline,
-                  let v4MsgA = afv4MsgAggregatePipeline,
-                  let v4Prep = afv4PairPrepPipeline else { clearDruseAFSetupOutputs(); return false }
-
-            guard let cb = commandQueue.makeCommandBuffer(),
-                  let enc = cb.makeComputeCommandEncoder() else { clearDruseAFSetupOutputs(); return false }
-
-            let totalAtoms = P + L
-            let tgSize1 = MTLSize(width: min(totalAtoms, 256), height: 1, depth: 1)
-            let tgCount1 = MTLSize(width: (totalAtoms + 255) / 256, height: 1, depth: 1)
-            let tgSizeP = MTLSize(width: min(P, 256), height: 1, depth: 1)
-            let tgCountP = MTLSize(width: (P + 255) / 256, height: 1, depth: 1)
-
-            // Step 1: Encode protein + ligand atoms
-            enc.setComputePipelineState(v4Enc)
-            enc.setBuffer(protFeat, offset: 0, index: 0)
-            enc.setBuffer(ligFeat, offset: 0, index: 1)
-            enc.setBuffer(protHidden, offset: 0, index: 2)
-            enc.setBuffer(ligHidden, offset: 0, index: 3)
-            enc.setBuffer(afWeights.weightBuffer, offset: 0, index: 4)
-            enc.setBuffer(afWeights.entryBuffer, offset: 0, index: 5)
-            enc.setBuffer(v4ParamsBuf, offset: 0, index: 6)
-            enc.dispatchThreadgroups(tgCount1, threadsPerThreadgroup: tgSize1)
-
-            // Step 2: 3 rounds of message passing
-            for layer in 0 ..< 3 {
-                var layerIdx = UInt32(layer)
-                let layerBuf = device.makeBuffer(bytes: &layerIdx, length: 4, options: .storageModeShared)!
-
-                enc.setComputePipelineState(v4MsgT)
-                enc.setBuffer(protHidden, offset: 0, index: 0)
-                enc.setBuffer(msgTemp, offset: 0, index: 1)
-                enc.setBuffer(afWeights.weightBuffer, offset: 0, index: 2)
-                enc.setBuffer(afWeights.entryBuffer, offset: 0, index: 3)
-                enc.setBuffer(v4ParamsBuf, offset: 0, index: 4)
-                enc.setBuffer(layerBuf, offset: 0, index: 5)
-                enc.dispatchThreadgroups(tgCountP, threadsPerThreadgroup: tgSizeP)
-
-                enc.setComputePipelineState(v4MsgA)
-                enc.setBuffer(protHidden, offset: 0, index: 0)
-                enc.setBuffer(msgTemp, offset: 0, index: 1)
-                enc.setBuffer(protPos, offset: 0, index: 2)
-                enc.setBuffer(afWeights.weightBuffer, offset: 0, index: 3)
-                enc.setBuffer(afWeights.entryBuffer, offset: 0, index: 4)
-                enc.setBuffer(v4ParamsBuf, offset: 0, index: 5)
-                enc.setBuffer(layerBuf, offset: 0, index: 6)
-                enc.dispatchThreadgroups(tgCountP, threadsPerThreadgroup: tgSizeP)
-            }
-
-            // Step 3: Pair projections
-            enc.setComputePipelineState(v4Prep)
-            enc.setBuffer(protHidden, offset: 0, index: 0)
-            enc.setBuffer(ligHidden, offset: 0, index: 1)
-            enc.setBuffer(protPP, offset: 0, index: 2)
-            enc.setBuffer(ligPP, offset: 0, index: 3)
-            enc.setBuffer(afWeights.weightBuffer, offset: 0, index: 4)
-            enc.setBuffer(afWeights.entryBuffer, offset: 0, index: 5)
-            enc.setBuffer(v4ParamsBuf, offset: 0, index: 6)
-            enc.dispatchThreadgroups(tgCount1, threadsPerThreadgroup: tgSize1)
-
-            enc.endEncoding()
-            cb.commit()
-            cb.waitUntilCompleted()
-            if cb.status == .error {
-                ActivityLog.shared.error(
-                    "[DruseAF v4] Setup command buffer failed: \(cb.error?.localizedDescription ?? "unknown error") — DruseAF scoring unavailable for this run",
-                    category: .dock)
-                clearDruseAFSetupOutputs()
-                return false
-            }
-
-            ActivityLog.shared.info(
-                "[DruseAF v4] Setup complete: \(P) prot, \(L) lig atoms, 3 msg-pass layers",
-                category: .dock)
-        } else {
-            // === DruseAF v3 cross-attention setup (legacy) ===
-            guard let setupPipeV3 = druseAFSetupPipeline else { clearDruseAFSetupOutputs(); return false }
-
-            var params = DruseAFParams(
-                numProteinAtoms: UInt32(P), numLigandAtoms: UInt32(L),
-                hiddenDim: 256, numHeads: 4, headDim: 64, rbfBins: 50,
-                rbfGamma: 10.0, rbfSpacing: 10.0 / 49.0, numCrossAttnLayers: 3,
-                numWeightTensors: UInt32(afWeights.numTensors), _pad0: 0, _pad1: 0)
-            druseAFParamsBuffer = device.makeBuffer(
-                bytes: &params, length: MemoryLayout<DruseAFParams>.stride,
-                options: .storageModeShared)
-
-            let setupFloats = 7 * 256 * 256 + 64 * 256
-            druseAFSetupBuffer = device.makeBuffer(
-                length: setupFloats * 4, options: .storageModeShared)
-
-            guard let afParamsBuf = druseAFParamsBuffer,
-                  let afProtFeat = druseAFProtFeatBuffer,
-                  let afLigFeat = druseAFLigFeatBuffer,
-                  let afSetupBuf = druseAFSetupBuffer else { clearDruseAFSetupOutputs(); return false }
-
-            let totalAtoms = P + L
-            let setupTgSize = MTLSize(width: min(totalAtoms, 256), height: 1, depth: 1)
-            let setupTgCount = MTLSize(width: (totalAtoms + 255) / 256, height: 1, depth: 1)
-
-            guard let cb = commandQueue.makeCommandBuffer(),
-                  let enc = cb.makeComputeCommandEncoder() else { clearDruseAFSetupOutputs(); return false }
-            enc.setComputePipelineState(setupPipeV3)
-            enc.setBuffer(afProtFeat, offset: 0, index: 0)
-            enc.setBuffer(afLigFeat, offset: 0, index: 1)
-            enc.setBuffer(afWeights.weightBuffer, offset: 0, index: 2)
-            enc.setBuffer(afWeights.entryBuffer, offset: 0, index: 3)
-            enc.setBuffer(afParamsBuf, offset: 0, index: 4)
-            enc.setBuffer(afSetupBuf, offset: 0, index: 5)
-            enc.dispatchThreadgroups(setupTgCount, threadsPerThreadgroup: setupTgSize)
-            enc.endEncoding()
-            cb.commit()
-            cb.waitUntilCompleted()
-            if cb.status == .error {
-                ActivityLog.shared.error(
-                    "[DruseAF v3] Setup command buffer failed: \(cb.error?.localizedDescription ?? "unknown error") — DruseAF scoring unavailable for this run",
-                    category: .dock)
-                clearDruseAFSetupOutputs()
-                return false
-            }
-
-            ActivityLog.shared.info(
-                "[DruseAF v3] Setup complete: \(P) protein atoms, \(L) ligand atoms",
-                category: .dock)
-        }
-        return true
-    }
-
-    /// Drops the DruseAF setup outputs so no scorer can run on a failed or stale setup.
-    private func clearDruseAFSetupOutputs() {
-        druseAFSetupBuffer = nil
-        afv4ProtHiddenBuffer = nil
-        afv4LigHiddenBuffer = nil
-        afv4MsgTempBuffer = nil
-        afv4ProtPairProjBuffer = nil
-        afv4LigPairProjBuffer = nil
     }
 
     // MARK: - PIGNet2 Physics-Informed GNN Buffers
@@ -1907,9 +1690,8 @@ final class DockingEngine {
     func preparePIGNet2Buffers(
         ligandAtoms: [Atom],
         ligandBonds: [Bond],
-        gpuLigAtoms: [DockLigandAtom],
         pocket: BindingPocket,
-        popSize: Int
+        numRotatableBonds: Int? = nil
     ) -> Bool {
         pignet2SetupBuffer = nil
         guard let pig2Weights = pignet2Weights,
@@ -1918,8 +1700,8 @@ final class DockingEngine {
         // Heavy-atom pocket, selected as in training (see `mlPocketAtoms`).
         let pocketAtoms = mlPocketAtoms(center: pocket.center, maxAtoms: Int(PIG_MAX_PROT))
         let P = pocketAtoms.count
-        let L = min(ligandAtoms.count, Int(PIG_MAX_LIG))
-        guard P > 0, L > 0 else {
+        let L = ligandAtoms.count
+        guard P > 0, (1...Int(PIG_MAX_LIG)).contains(L) else {
             ActivityLog.shared.error(
                 "[PIGNet2] Setup skipped: \(P) heavy protein atoms within 10 Å of the pocket centre, \(L) ligand atoms — keeping Vina scores for this run",
                 category: .dock)
@@ -1929,22 +1711,48 @@ final class DockingEngine {
         // Heavy-atom neighbor maps for degree/hydrophobic computation. PIGNet2
         // featurises hydrogen-free molecules (Chem.RemoveAllHs), so explicit H
         // neighbours must not count toward degree or break the hydrophobic test.
+        // IMPORTANT: `proteinStructure.bonds` indexes `proteinStructure.atoms` (which may
+        // contain explicit hydrogens), NOT the heavy-only `proteinAtoms` array!
+        let allProtAtoms = proteinStructure?.atoms ?? proteinAtoms
         let allProtBonds = proteinStructure?.bonds ?? []
         var protNeighborMap = [Int: [Atom]]()
+        var protMaxBondOrder = [Int: Int]()
         for bond in allProtBonds {
             let a1 = bond.atomIndex1, a2 = bond.atomIndex2
-            guard a1 < proteinAtoms.count, a2 < proteinAtoms.count else { continue }
-            let atom1 = proteinAtoms[a1], atom2 = proteinAtoms[a2]
+            guard allProtAtoms.indices.contains(a1), allProtAtoms.indices.contains(a2) else { continue }
+            let atom1 = allProtAtoms[a1], atom2 = allProtAtoms[a2]
             guard atom1.element != .H, atom2.element != .H else { continue }
             protNeighborMap[atom1.id, default: []].append(atom2)
             protNeighborMap[atom2.id, default: []].append(atom1)
+            let ord = bond.order.rawValue
+            protMaxBondOrder[atom1.id] = max(protMaxBondOrder[atom1.id] ?? 1, ord)
+            protMaxBondOrder[atom2.id] = max(protMaxBondOrder[atom2.id] ?? 1, ord)
         }
         var ligNeighborMap = [Int: [Atom]]()
+        var ligMaxBondOrder = [Int: Int]()
+        var ligHasAromaticBond = [Bool](repeating: false, count: L)
         for bond in ligandBonds {
             let a1 = bond.atomIndex1, a2 = bond.atomIndex2
-            if a1 < ligandAtoms.count && a2 < ligandAtoms.count {
+            if ligandAtoms.indices.contains(a1) && ligandAtoms.indices.contains(a2) {
                 ligNeighborMap[ligandAtoms[a1].id, default: []].append(ligandAtoms[a2])
                 ligNeighborMap[ligandAtoms[a2].id, default: []].append(ligandAtoms[a1])
+                let ord = bond.order.rawValue
+                if a1 < L {
+                    ligMaxBondOrder[a1] = max(ligMaxBondOrder[a1] ?? 1, ord)
+                    if bond.order == .aromatic { ligHasAromaticBond[a1] = true }
+                }
+                if a2 < L {
+                    ligMaxBondOrder[a2] = max(ligMaxBondOrder[a2] ?? 1, ord)
+                    if bond.order == .aromatic { ligHasAromaticBond[a2] = true }
+                }
+            }
+        }
+        // Ring-based aromatic perception catches benzene CH carbons & heteroaromatics
+        // even when Kekulized (single/double alternating bonds instead of .aromatic).
+        var ligAromaticAtoms = Set<Int>()
+        for ring in InteractionDetector.detectAromaticRings(atoms: ligandAtoms, bonds: ligandBonds) {
+            for idx in ring.atomIndices where idx >= 0 && idx < L {
+                ligAromaticAtoms.insert(idx)
             }
         }
 
@@ -1960,6 +1768,14 @@ final class DockingEngine {
             "TRP": ["CG", "CD1", "CD2", "NE1", "CE2", "CE3", "CZ2", "CZ3", "CH2"],
             "HIS": ["CG", "ND1", "CD2", "CE1", "NE2"],
         ]
+        // Non-aromatic sp2 atoms in standard residues (carbonyls, carboxylates, amides, guanidinium)
+        let sp2SidechainAtoms: [String: Set<String>] = [
+            "ASP": ["CG", "OD1", "OD2"],
+            "GLU": ["CD", "OE1", "OE2"],
+            "ASN": ["CG", "OD1", "ND2"],
+            "GLN": ["CD", "OE1", "NE2"],
+            "ARG": ["NE", "CZ", "NH1", "NH2"],
+        ]
 
         // Pocket atom donor/acceptor flags via residue+atom-name lookup —
         // matches the chemistry-aware behaviour of the original PIGNet2 SMARTS.
@@ -1970,8 +1786,25 @@ final class DockingEngine {
             let atom = pocketAtoms[i]
             let neighbors = protNeighborMap[atom.id] ?? []
             let degree = neighbors.count
-            let isAromatic = aromaticResAtoms[atom.residueName]?.contains(atom.name) ?? false
-            let hyb = isAromatic ? 2 : 3
+            let rawRes = atom.residueName.trimmingCharacters(in: .whitespaces).uppercased()
+            let normRes: String
+            switch rawRes {
+            case "HID", "HIE", "HIP", "HSD", "HSE", "HSP": normRes = "HIS"
+            default: normRes = rawRes
+            }
+            let atomName = atom.name.trimmingCharacters(in: .whitespaces).uppercased()
+            let isAromatic = aromaticResAtoms[normRes]?.contains(atomName) ?? false
+            let maxOrd = protMaxBondOrder[atom.id] ?? 1
+            let isBackboneSP2 = (atomName == "C" || atomName == "O" || atomName == "N" || atomName == "OXT") && !atom.isHetAtom
+            let isSidechainSP2 = sp2SidechainAtoms[normRes]?.contains(atomName) ?? false
+            let hyb: Int
+            if maxOrd == 3 {
+                hyb = 1 // SP
+            } else if isAromatic || isBackboneSP2 || isSidechainSP2 || maxOrd == 2 || maxOrd == 4 {
+                hyb = 2 // SP2
+            } else {
+                hyb = 3 // SP3
+            }
             let f = pignet2AtomFeatures(atom, degree: degree, isAromatic: isAromatic, hybridization: hyb)
             for j in 0..<47 { protFeats[i * 47 + j] = f[j] }
             protAuxArray[i] = pignet2AtomAux(
@@ -1979,7 +1812,7 @@ final class DockingEngine {
                 isHBondDonor: pocketDonorFlags[i],
                 isHBondAcceptor: pocketAcceptorFlags[i])
         }
-        pignet2ProtFeatBuffer = device.makeBuffer(bytes: &protFeats, length: protFeats.count * 4, options: .storageModeShared)
+        let pignet2ProtFeatBuffer = device.makeBuffer(bytes: &protFeats, length: protFeats.count * 4, options: .storageModeShared)
         pignet2ProtAuxBuffer = device.makeBuffer(bytes: &protAuxArray, length: protAuxArray.count * MemoryLayout<PIGNet2AtomAux>.stride, options: .storageModeShared)
 
         // Build ligand features
@@ -1993,12 +1826,16 @@ final class DockingEngine {
             let atom = ligandAtoms[i]
             let neighbors = ligNeighborMap[atom.id] ?? []
             let degree = neighbors.count
-            // Ligand aromaticity: approximate from C with 3 bonds (sp2), or het-atom isAromatic
-            // For a proper implementation, ring perception from RDKit should be used.
-            // As a heuristic: C atoms with exactly 3 bonds that are all to C/N are likely aromatic.
-            let isAromatic = (atom.element == .C && degree == 3 &&
-                neighbors.allSatisfy { $0.element == .C || $0.element == .N })
-            let hyb = isAromatic ? 2 : 3
+            let isAromatic = ligHasAromaticBond[i] || ligAromaticAtoms.contains(i)
+            let maxOrd = ligMaxBondOrder[i] ?? 1
+            let hyb: Int
+            if maxOrd == 3 {
+                hyb = 1 // SP
+            } else if isAromatic || maxOrd == 2 || maxOrd == 4 {
+                hyb = 2 // SP2
+            } else {
+                hyb = 3 // SP3
+            }
             let f = pignet2AtomFeatures(atom, degree: degree, isAromatic: isAromatic, hybridization: hyb)
             for j in 0..<47 { ligFeats[i * 47 + j] = f[j] }
             ligAuxArray[i] = pignet2AtomAux(
@@ -2006,7 +1843,7 @@ final class DockingEngine {
                 isHBondDonor: i < ligDonorFlags.count && ligDonorFlags[i],
                 isHBondAcceptor: i < ligAcceptorFlags.count && ligAcceptorFlags[i])
         }
-        pignet2LigFeatBuffer = device.makeBuffer(bytes: &ligFeats, length: ligFeats.count * 4, options: .storageModeShared)
+        let pignet2LigFeatBuffer = device.makeBuffer(bytes: &ligFeats, length: ligFeats.count * 4, options: .storageModeShared)
         pignet2LigAuxBuffer = device.makeBuffer(bytes: &ligAuxArray, length: ligAuxArray.count * MemoryLayout<PIGNet2AtomAux>.stride, options: .storageModeShared)
 
         // Protein positions (flat float3)
@@ -2018,85 +1855,73 @@ final class DockingEngine {
         }
         pignet2ProtPosBuffer = device.makeBuffer(bytes: &protPos, length: protPos.count * 4, options: .storageModeShared)
 
-        // Build protein intramolecular edges (bidirectional, from bond adjacency)
+        // Build protein intramolecular edges (bidirectional, from full-atom bond adjacency)
         var protEdges = [PIGNet2Edge]()
         for bond in allProtBonds {
             let a1 = bond.atomIndex1, a2 = bond.atomIndex2
-            guard a1 < proteinAtoms.count, a2 < proteinAtoms.count else { continue }
-            let id1 = proteinAtoms[a1].id, id2 = proteinAtoms[a2].id
-            guard let idx1 = pocketIndexMap[id1], let idx2 = pocketIndexMap[id2] else { continue }
+            guard allProtAtoms.indices.contains(a1), allProtAtoms.indices.contains(a2) else { continue }
+            let atom1 = allProtAtoms[a1], atom2 = allProtAtoms[a2]
+            guard atom1.element != .H, atom2.element != .H else { continue }
+            guard let idx1 = pocketIndexMap[atom1.id], let idx2 = pocketIndexMap[atom2.id] else { continue }
             protEdges.append(PIGNet2Edge(src: UInt16(idx1), dst: UInt16(idx2)))
             protEdges.append(PIGNet2Edge(src: UInt16(idx2), dst: UInt16(idx1)))
         }
+        let realProtEdgeCount = protEdges.count
         if protEdges.isEmpty {
-            protEdges.append(PIGNet2Edge(src: 0, dst: 0)) // dummy
+            protEdges.append(PIGNet2Edge(src: 0, dst: 0)) // dummy allocation padding only
         }
-        pignet2ProtEdgeBuffer = device.makeBuffer(bytes: &protEdges, length: protEdges.count * MemoryLayout<PIGNet2Edge>.stride, options: .storageModeShared)
+        let pignet2ProtEdgeBuffer = device.makeBuffer(bytes: &protEdges, length: protEdges.count * MemoryLayout<PIGNet2Edge>.stride, options: .storageModeShared)
 
         // Build ligand intramolecular edges (bidirectional)
         var ligEdges = [PIGNet2Edge]()
         for bond in ligandBonds {
             let a1 = bond.atomIndex1, a2 = bond.atomIndex2
-            guard a1 < L, a2 < L else { continue }
+            guard ligandAtoms.indices.contains(a1), ligandAtoms.indices.contains(a2) else { continue }
             ligEdges.append(PIGNet2Edge(src: UInt16(a1), dst: UInt16(a2)))
             ligEdges.append(PIGNet2Edge(src: UInt16(a2), dst: UInt16(a1)))
         }
+        let realLigEdgeCount = ligEdges.count
         if ligEdges.isEmpty {
             ligEdges.append(PIGNet2Edge(src: 0, dst: 0))
         }
-        pignet2LigEdgeBuffer = device.makeBuffer(bytes: &ligEdges, length: ligEdges.count * MemoryLayout<PIGNet2Edge>.stride, options: .storageModeShared)
+        let pignet2LigEdgeBuffer = device.makeBuffer(bytes: &ligEdges, length: ligEdges.count * MemoryLayout<PIGNet2Edge>.stride, options: .storageModeShared)
 
-        // Compute rotatable bond count
-        let numRotBonds = ligandBonds.filter { $0.isRotatable }.count
+        // Compute rotatable bond count (prefer torsion tree count from caller when available)
+        let numRotBonds = numRotatableBonds ?? ligandBonds.filter { $0.isRotatable }.count
 
         // PIGNet2 params
         var pigParams = PIGNet2Params(
             numProteinAtoms: UInt32(P),
             numLigandAtoms: UInt32(L),
-            numProtIntraEdges: UInt32(protEdges.count),
-            numLigIntraEdges: UInt32(ligEdges.count),
+            numProtIntraEdges: UInt32(realProtEdgeCount),
+            numLigIntraEdges: UInt32(realLigEdgeCount),
             numRotatableBonds: UInt32(numRotBonds),
             numWeightTensors: UInt32(pig2Weights.numTensors),
             _pad0: 0, _pad1: 0
         )
         pignet2ParamsBuffer = device.makeBuffer(bytes: &pigParams, length: MemoryLayout<PIGNet2Params>.stride, options: .storageModeShared)
 
-        // Setup buffer: final protein embeddings after 3x intra-GatedGAT.
-        let setupFloats = P * Int(PIG_DIM)
+        // Setup buffer: final protein AND ligand embeddings after 3x intra-GatedGAT: (P + L) × 128 floats.
+        let setupFloats = (P + L) * Int(PIG_DIM)
         pignet2SetupBuffer = device.makeBuffer(length: max(setupFloats * 4, 16), options: .storageModeShared)
 
-        // Scratch buffer for GatedGAT ping-pong: P × 128 floats
-        let scratchFloats = P * Int(PIG_DIM)
-        pignet2ScratchBuffer = device.makeBuffer(length: max(scratchFloats * 4, 16), options: .storageModeShared)
+        // Scratch buffer for GatedGAT ping-pong: max(P, L) × 128 floats
+        let scratchFloats = max(P, L) * Int(PIG_DIM)
+        let pignet2ScratchBuffer = device.makeBuffer(length: max(scratchFloats * 4, 16), options: .storageModeShared)
 
-        // Per-pose intermediate buffer
-        let posFloatsPerPose = Int(PIG_MAX_LIG) * 3
-        let requiredBytes = popSize * posFloatsPerPose * 4
-        if requiredBytes > pignet2IntermediateCapacity {
-            pignet2IntermediateBuffer = device.makeBuffer(length: requiredBytes, options: .storageModeShared)
-            pignet2IntermediateCapacity = requiredBytes
-        }
-
-        // Per-pose protein-embedding scratch for InteractionNet (prot_h + prot_new sections).
-        // Size: popSize × 2 × P × PIG_DIM × sizeof(float).
-        // This replaces a large per-thread stack frame that was crashing MTLCompiler
-        // with XPC errors while avoiding the full 256-protein-atom reserve for small pockets.
-        let scoreScratchBytes = popSize * 2 * max(P, 1) * Int(PIG_DIM) * 4
-        if scoreScratchBytes > pignet2ScoreScratchCapacity {
-            pignet2ScoreScratchBuffer = device.makeBuffer(length: scoreScratchBytes, options: .storageModePrivate)
-            pignet2ScoreScratchCapacity = scoreScratchBytes
-        }
-
-        // Dispatch setup kernel
-        guard let pigParamsBuf = pignet2ParamsBuffer,
+        // Dispatch setup kernel (computes both protein and ligand intra-GatedGAT embeddings)
+        guard pignet2ProtPosBuffer != nil, pignet2ProtAuxBuffer != nil, pignet2LigAuxBuffer != nil,
+              let pigParamsBuf = pignet2ParamsBuffer,
               let pigProtFeat = pignet2ProtFeatBuffer,
+              let pigLigFeat = pignet2LigFeatBuffer,
               let pigSetupBuf = pignet2SetupBuffer,
               let pigScratch = pignet2ScratchBuffer,
-              let pigProtEdgeBuf = pignet2ProtEdgeBuffer else { pignet2SetupBuffer = nil; return false }
+              let pigProtEdgeBuf = pignet2ProtEdgeBuffer,
+              let pigLigEdgeBuf = pignet2LigEdgeBuffer else { pignet2SetupBuffer = nil; return false }
 
         // pignet2Setup synchronises its GatedGAT phases with threadgroup barriers and
         // strides over atoms, so it must run as exactly ONE threadgroup.
-        let tgSize = MTLSize(width: min(P, setupPipe.maxTotalThreadsPerThreadgroup), height: 1, depth: 1)
+        let tgSize = MTLSize(width: min(max(P, L), setupPipe.maxTotalThreadsPerThreadgroup), height: 1, depth: 1)
         let tgCount = MTLSize(width: 1, height: 1, depth: 1)
 
         guard let cb = commandQueue.makeCommandBuffer(),
@@ -2109,11 +1934,13 @@ final class DockingEngine {
         enc.setBuffer(pigSetupBuf, offset: 0, index: 4)
         enc.setBuffer(pigProtEdgeBuf, offset: 0, index: 5)
         enc.setBuffer(pigScratch, offset: 0, index: 6)
+        enc.setBuffer(pigLigFeat, offset: 0, index: 7)
+        enc.setBuffer(pigLigEdgeBuf, offset: 0, index: 8)
         enc.dispatchThreadgroups(tgCount, threadsPerThreadgroup: tgSize)
         enc.endEncoding()
         cb.commit()
         cb.waitUntilCompleted()
-        if cb.status == .error {
+        if cb.status != .completed {
             ActivityLog.shared.error(
                 "[PIGNet2] Setup command buffer failed: \(cb.error?.localizedDescription ?? "unknown error") — keeping Vina scores for this run",
                 category: .dock)
@@ -2134,6 +1961,7 @@ final class DockingEngine {
 
     func prepareConstraintBuffers(_ constraints: [PharmacophoreConstraintDef],
                                    atoms: [Atom], residues: [Residue]) {
+        activeConstraintDefs = constraints.filter(\.isEnabled)
         let (gpuConstraints, params) = PharmacophoreConstraintDef.toGPUBuffers(
             constraints: constraints, atoms: atoms, residues: residues
         )
@@ -2209,24 +2037,20 @@ final class DockingEngine {
                              ("HBond", hbondGridBuffer)] {
             guard let buf else { lines.append("  \(name): nil"); continue }
             let count = buf.length / MemoryLayout<Float16>.stride
-            let ptr = buf.contents().bindMemory(to: Float16.self, capacity: count)
-            var minV: Float = .infinity, maxV: Float = -.infinity, nonZero = 0
-            var sum: Float = 0
-            for i in 0..<count {
-                let v = Float(ptr[i])
-                if v < minV { minV = v }
-                if v > maxV { maxV = v }
-                if abs(v) > 1e-6 { nonZero += 1 }
-                sum += v
-            }
-            lines.append("  \(name): \(count) pts, min=\(String(format: "%.3f", minV)) max=\(String(format: "%.3f", maxV)) nonzero=\(nonZero) mean=\(String(format: "%.4f", sum/Float(count)))")
+            let ptr = buf.contents().bindMemory(to: UInt16.self, capacity: count)
+            var minV: Float = .infinity, maxV: Float = -.infinity
+            var sum: Double = 0
+            var nonZero: Int = 0
+            druse_neon_grid_stats_f16(ptr, count, &minV, &maxV, &sum, &nonZero)
+            let mean = count > 0 ? Float(sum / Double(count)) : 0
+            lines.append("  \(name): \(count) pts, min=\(String(format: "%.3f", minV)) max=\(String(format: "%.3f", maxV)) nonzero=\(nonZero) mean=\(String(format: "%.4f", mean))")
         }
         return lines.joined(separator: "\n")
     }
 
     // MARK: - Ligand Charges & Torsion Tree
 
-    func ligandWithDockingCharges(_ ligand: Molecule) -> Molecule {
+    static func ligandWithDockingCharges(_ ligand: Molecule) -> Molecule {
         let heavyAtoms = ligand.atoms.filter { $0.element != .H }
         guard !heavyAtoms.isEmpty else { return ligand }
 
@@ -2266,8 +2090,18 @@ final class DockingEngine {
         )
     }
 
-    func electrostaticCharge(for atom: Atom) -> Float {
-        abs(atom.charge) > 1e-4 ? atom.charge : Float(atom.formalCharge)
+    /// Charge in input atom order for the heavy-atom scoring representation.
+    /// RDKit keeps explicit hydrogen charges separate from their parent atom.
+    static func heavyAtomCharges(atoms: [Atom], bonds: [Bond]) -> [Float] {
+        let partialsPresent = atoms.contains { $0.charge.isFinite && $0.charge != 0 }
+        var charges = atoms.map { partialsPresent && $0.charge.isFinite ? $0.charge : Float($0.formalCharge) }
+        for bond in bonds {
+            let a = bond.atomIndex1, b = bond.atomIndex2
+            guard atoms.indices.contains(a), atoms.indices.contains(b) else { continue }
+            if atoms[a].element == .H && atoms[b].element != .H { charges[b] += charges[a] }
+            if atoms[b].element == .H && atoms[a].element != .H { charges[a] += charges[b] }
+        }
+        return charges
     }
 
     func buildTorsionTree(for ligand: Molecule, heavyBonds: [Bond]) -> [(atom1: Int, atom2: Int, movingAtoms: [Int])] {
@@ -2363,7 +2197,7 @@ final class DockingEngine {
             bondOrderMap[bond.atomIndex2, default: [:]][bond.atomIndex1] = bond.order
         }
 
-        func isAmideBond(_ a: Int, _ b: Int) -> Bool {
+        func isAmideOrPlanarCNBond(_ a: Int, _ b: Int) -> Bool {
             guard a < atoms.count, b < atoms.count else { return false }
             let elemA = atoms[a].element
             let elemB = atoms[b].element
@@ -2376,14 +2210,33 @@ final class DockingEngine {
                 return false
             }
             guard let neighbors = bondOrderMap[carbonIdx] else { return false }
-            for (neighborIdx, order) in neighbors {
-                guard order == .double, neighborIdx < atoms.count else { continue }
+            // Aromatic ring carbons (e.g., 2-aminopyrimidine) are not amides/guanidiniums.
+            if neighbors.values.contains(.aromatic) { return false }
+            var acyclicNitrogenCount = 0
+            var hasAcyclicDoubleBond = false
+            for (neighborIdx, order) in neighbors where neighborIdx < atoms.count {
                 let neighborElem = atoms[neighborIdx].element
-                if neighborElem == .O || neighborElem == .S {
-                    return true
+                let isRingBond = hasAlternatePath(from: carbonIdx, to: neighborIdx, excluding: (carbonIdx, neighborIdx))
+                if neighborElem == .N && !isRingBond { acyclicNitrogenCount += 1 }
+                if order == .double && !isRingBond {
+                    hasAcyclicDoubleBond = true
+                    if neighborElem == .O || neighborElem == .S || neighborElem == .N {
+                        return true
+                    }
                 }
             }
-            return false
+            // Planar acyclic amidine / guanidinium C-N where sp2 carbon is bonded to >= 2 acyclic nitrogens.
+            return hasAcyclicDoubleBond && acyclicNitrogenCount >= 2
+        }
+
+        func isLinearSPAtom(_ idx: Int) -> Bool {
+            guard let neighbors = bondOrderMap[idx] else { return false }
+            var doubleCount = 0
+            for (_, order) in neighbors {
+                if order == .triple { return true }
+                if order == .double { doubleCount += 1 }
+            }
+            return doubleCount >= 2
         }
 
         var torsions: [(atom1: Int, atom2: Int, movingAtoms: [Int])] = []
@@ -2393,7 +2246,8 @@ final class DockingEngine {
             guard adjacency[a].count > 1, adjacency[b].count > 1 else { continue }
             guard !hasAlternatePath(from: a, to: b, excluding: (a, b)) else { continue }
 
-            if isAmideBond(a, b) { continue }
+            if isLinearSPAtom(a) || isLinearSPAtom(b) { continue }
+            if isAmideOrPlanarCNBond(a, b) { continue }
 
             let forward = bfsSide(start: b, excluding: a)
             let backward = bfsSide(start: a, excluding: b)
@@ -2410,8 +2264,11 @@ final class DockingEngine {
         }
 
         torsions.sort {
-            let lhsKey = (bfsOrder[$0.atom1], bfsOrder[$0.atom2], $0.movingAtoms.count)
-            let rhsKey = (bfsOrder[$1.atom1], bfsOrder[$1.atom2], $1.movingAtoms.count)
+            if $0.movingAtoms.count != $1.movingAtoms.count {
+                return $0.movingAtoms.count > $1.movingAtoms.count
+            }
+            let lhsKey = (bfsOrder[$0.atom1], bfsOrder[$0.atom2])
+            let rhsKey = (bfsOrder[$1.atom1], bfsOrder[$1.atom2])
             return lhsKey < rhsKey
         }
         return torsions

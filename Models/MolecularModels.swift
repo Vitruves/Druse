@@ -207,6 +207,21 @@ struct Atom: Identifiable, Sendable {
     var altLoc: String
     var insertionCode: String
 
+    /// Residue identity in the receptor frame, including PDB insertions.
+    struct ResidueKey: Hashable, Sendable {
+        let chain, insertion, name: String
+        let sequence: Int
+        let hetero: Bool
+
+        init(_ atom: Atom) {
+            chain = atom.chainID
+            insertion = atom.insertionCode
+            name = atom.residueName
+            sequence = atom.residueSeq
+            hetero = atom.isHetAtom
+        }
+    }
+
     init(
         id: Int,
         element: Element,
@@ -270,6 +285,13 @@ struct Residue: Identifiable, Sendable {
     var isStandard: Bool        // standard amino acid
     var isWater: Bool
 
+    static func isWaterName(_ name: String) -> Bool {
+        switch name.uppercased() {
+        case "HOH", "WAT", "DOD", "H2O": true
+        default: false
+        }
+    }
+
     init(
         id: Int,
         name: String,
@@ -325,10 +347,7 @@ struct ResidueSubset: Identifiable, Sendable {
     /// All atom indices belonging to this subset's residues.
     @MainActor
     func atomIndices(in molecule: Molecule) -> [Int] {
-        residueIndices.flatMap { idx -> [Int] in
-            guard idx < molecule.residues.count else { return [] }
-            return molecule.residues[idx].atomIndices
-        }
+        residueIndices.flatMap { molecule.atomIndices(forResidueIndex: $0) }
     }
 }
 
@@ -338,7 +357,7 @@ struct ResidueSubset: Identifiable, Sendable {
 enum ScoringMethod: String, CaseIterable, Sendable {
     case vina = "Vina"
     case drusina = "Drusina"
-    case druseAffinity = "Druse Affinity"
+    case drusML1 = "DrusML1"
     case pignet2 = "PIGNet2"
 
     /// Short label for compact UI (picker buttons).
@@ -346,7 +365,7 @@ enum ScoringMethod: String, CaseIterable, Sendable {
         switch self {
         case .vina:          "Vina"
         case .drusina:       "Drusina"
-        case .druseAffinity: "Druse AF"
+        case .drusML1:       "DrusML1"
         case .pignet2:       "Vina + PIGNet2"
         }
     }
@@ -355,7 +374,7 @@ enum ScoringMethod: String, CaseIterable, Sendable {
         switch self {
         case .vina:          "function"
         case .drusina:       "sparkles"
-        case .druseAffinity: "brain"
+        case .drusML1:      "brain"
         case .pignet2:       "atom"
         }
     }
@@ -364,21 +383,12 @@ enum ScoringMethod: String, CaseIterable, Sendable {
         switch self {
         case .vina:          "Empirical energy scoring (kcal/mol)"
         case .drusina:       "Extended Vina + π-π, π-cation, halogen bond, metal coord (kcal/mol)"
-        case .druseAffinity: "Neural network affinity prediction (pKi)"
+        case .drusML1:       "Experimental Vina pose ranking on Metal. Predicts interaction energy after receptor relaxation (kcal/mol)."
         case .pignet2:       "Vina-guided docking with PIGNet2 GNN reranking/rescoring (kcal/mol)"
         }
     }
 
-    /// Unit label for display ("kcal/mol" or "pKi").
-    var unitLabel: String {
-        switch self {
-        case .druseAffinity: "pKi"
-        default:             "kcal/mol"
-        }
-    }
-
-    /// Whether the score is an affinity (positive = better) vs energy (negative = better).
-    var isAffinityScore: Bool { self == .druseAffinity }
+    var unitLabel: String { "kcal/mol" }
 }
 
 // MARK: - Search Method
@@ -387,7 +397,6 @@ enum ScoringMethod: String, CaseIterable, Sendable {
 enum SearchMethod: String, CaseIterable, Sendable {
     case genetic          = "GA"
     case fragmentBased    = "Fragment"
-    case diffusionGuided  = "Diffusion"
     case parallelTempering = "Replica Exchange"
     case auto             = "Auto"
 
@@ -395,7 +404,6 @@ enum SearchMethod: String, CaseIterable, Sendable {
         switch self {
         case .genetic:          "GA"
         case .fragmentBased:    "Fragment"
-        case .diffusionGuided:  "Diffusion"
         case .parallelTempering: "REMC"
         case .auto:             "Auto"
         }
@@ -405,7 +413,6 @@ enum SearchMethod: String, CaseIterable, Sendable {
         switch self {
         case .genetic:          "arrow.triangle.branch"
         case .fragmentBased:    "puzzlepiece.extension"
-        case .diffusionGuided:  "waveform.path"
         case .parallelTempering: "thermometer.variable"
         case .auto:             "gearshape.2"
         }
@@ -415,61 +422,9 @@ enum SearchMethod: String, CaseIterable, Sendable {
         switch self {
         case .genetic:          "Genetic algorithm + Metropolis ILS (default)"
         case .fragmentBased:    "Incremental fragment construction with beam search"
-        case .diffusionGuided:  "Experimental: DruseAF attention-grad reverse diffusion. The DruseAF model was trained for affinity prediction, not denoising — gradients are heuristic and pose quality is currently poor. Use GA or Fragment for production work."
         case .parallelTempering: "Replica exchange Monte Carlo (multiple temperatures)"
         case .auto:             "Automatically select based on ligand flexibility"
         }
-    }
-
-    /// True for methods that are not production-ready and should be visually flagged.
-    var isExperimental: Bool {
-        self == .diffusionGuided
-    }
-}
-
-// MARK: - Affinity Display Unit
-
-/// How to display binding affinity from the Druse ML scorer.
-enum AffinityDisplayUnit: String, CaseIterable, Sendable {
-    case pKi = "pKi"
-    case ki  = "Ki"
-
-    /// Format a pKd value for display in the selected unit.
-    func format(_ pKd: Float) -> String {
-        switch self {
-        case .pKi:
-            return String(format: "%.2f", pKd)
-        case .ki:
-            return Self.formatKi(pKd: pKd)
-        }
-    }
-
-    /// Unit label for display.
-    var unitLabel: String {
-        switch self {
-        case .pKi: "pKi"
-        case .ki:  "nM"
-        }
-    }
-
-    /// Convert pKd to Ki in nanomolar and format with appropriate unit prefix.
-    static func formatKi(pKd: Float) -> String {
-        let ki_M = pow(10, -Double(pKd))  // Ki in molar
-        let ki_nM = ki_M * 1e9
-        if ki_nM >= 1_000_000 {
-            return String(format: "%.1f mM", ki_nM / 1_000_000)
-        } else if ki_nM >= 1_000 {
-            return String(format: "%.1f \u{00B5}M", ki_nM / 1_000)
-        } else if ki_nM >= 1 {
-            return String(format: "%.1f nM", ki_nM)
-        } else {
-            return String(format: "%.2f pM", ki_nM * 1_000)
-        }
-    }
-
-    /// Convert pKd to Ki in molar.
-    static func pKdToKi(pKd: Float) -> Double {
-        pow(10, -Double(pKd))
     }
 }
 

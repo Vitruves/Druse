@@ -166,18 +166,16 @@ extension DockingEngine {
     /// `DockingConfig.explicitRerankTopClusters` clusters always has candidates to reorder.
     nonisolated static let outputMaxClusters = 20
 
-    /// `outputEnergyRangeKcal` in the units of `DockingResult.energy` for `scoringMethod`:
-    /// kcal/mol for Vina, Drusina and PIGNet2; −pKd for DruseAF, where ΔG = −RT·ln10·pKd.
-    static func outputEnergyWindow(for scoringMethod: ScoringMethod) -> Float {
-        let rtLn10Kcal: Float = 0.0019872 * 298.15 * Float(M_LN10)
-        return scoringMethod.isAffinityScore ? outputEnergyRangeKcal / rtLn10Kcal : outputEnergyRangeKcal
-    }
+    /// A larger, more diverse intermediate set lets the known-site
+    /// consensus see alternative solutions before the final deduplication.
+    struct PoseSelection: Sendable {
+        let window: Float
+        let duplicateRMSD: Float
+        let maxClusters: Int
 
-    /// Poses whose score lies within the output energy window of the best one.
-    static func withinOutputEnergyWindow(_ results: [DockingResult], scoringMethod: ScoringMethod) -> [DockingResult] {
-        guard let best = results.lazy.map(\.energy).min() else { return [] }
-        let cutoff = best + outputEnergyWindow(for: scoringMethod)
-        return results.filter { $0.energy <= cutoff }
+        static let standard = PoseSelection(window: outputEnergyRangeKcal, duplicateRMSD: outputDuplicateRMSD,
+                                            maxClusters: outputMaxClusters)
+        static let siteCandidates = PoseSelection(window: 8, duplicateRMSD: 0.45, maxClusters: 128)
     }
 
     /// Vina's conformation-independent rotor weight (`wRotEntropy` in DockingCommon.h).
@@ -246,31 +244,313 @@ extension DockingEngine {
         }
     }
 
-    /// Greedy leader clustering in energy order (Vina-style): the lowest-energy unassigned
-    /// pose becomes a cluster leader and absorbs every unassigned pose within
-    /// `clusterRMSD`. Absorbed poses closer than `outputDuplicateRMSD` to a better pose of
-    /// the same cluster are dropped as duplicates (many walkers converge to the same minimum),
-    /// and clustering stops after `outputMaxClusters` modes.
-    /// Only leader-vs-unassigned RMSDs are evaluated (with early exit once the bound is
-    /// exceeded), instead of materialising the full n(n-1)/2 matrix.
-    /// The RMSD work runs off the main actor; the result is identical to running it inline.
-    func clusterPoses(_ results: [DockingResult]) async -> [DockingResult] {
+    /// Greedy leader clustering in rank order. The first unassigned pose
+    /// becomes a leader and absorbs every unassigned pose within `clusterRMSD`.
+    /// Drop near-duplicates and stop after the requested number of modes.
+    /// When `automorphisms` is non-empty, symmetry-aware minimum RMSD across heavy-atom
+    /// graph automorphisms is used so symmetric flips (phenyl, carboxylate, tert-butyl, etc.)
+    /// cluster into the same binding mode.
+    func clusterPoses(_ results: [DockingResult], automorphisms: [[Int]] = [],
+                      scoringMethod: ScoringMethod? = nil, selection: PoseSelection = .standard) async -> [DockingResult] {
         guard !results.isEmpty else { return [] }
+        // Only filter by energy when collecting candidates. A site-ranked
+        // winner may be outside the classic reporting window.
+        let window = scoringMethod.map { ($0 == .vina || $0 == .drusina) ? selection.window : Self.outputEnergyRangeKcal }
         return await Task.detached(priority: .userInitiated) {
-            DockingEngine.leaderClusters(results)
+            let poses: [DockingResult]
+            if let window, let best = results.lazy.map(\.energy).min() {
+                poses = results.filter { $0.energy <= best + window }
+            } else {
+                poses = results
+            }
+            return DockingEngine.leaderClusters(poses, automorphisms: automorphisms, selection: selection)
         }.value
     }
 
-    nonisolated static func leaderClusters(_ results: [DockingResult]) -> [DockingResult] {
-        let sorted = results.sorted { $0.energy < $1.energy }
+    /// Compute heavy-atom graph automorphisms (capped at `maxCount`) using 1-WL color
+    /// refinement + bounded backtracking. For asymmetric ligands this exits in O(N) time
+    /// returning `[identity]`; for symmetric groups (phenyl, carboxylate, CF3, symmetric rings)
+    /// it enumerates exact permutations for symmetry-aware RMSD clustering.
+    nonisolated static func heavyAtomAutomorphisms(
+        atoms: [Atom],
+        bonds: [Bond],
+        maxCount: Int = 64
+    ) -> [[Int]] {
+        let n = atoms.count
+        guard n > 1, n <= 128, !bonds.isEmpty else {
+            return n > 0 ? [Array(0..<n)] : []
+        }
+
+        var adj = [[(Int, Int)]](repeating: [], count: n)
+        for b in bonds {
+            let u = b.atomIndex1, v = b.atomIndex2
+            guard u >= 0, u < n, v >= 0, v < n, u != v else { continue }
+            let ord = b.order.rawValue
+            adj[u].append((v, ord))
+            adj[v].append((u, ord))
+        }
+
+        // Initial color from element, formal charge, degree, and sorted incident bond orders.
+        var colors = [Int](repeating: 0, count: n)
+        do {
+            var sigToColor = [[Int]: Int]()
+            for i in 0..<n {
+                var sig = [atoms[i].element.rawValue, atoms[i].formalCharge, adj[i].count]
+                sig.append(contentsOf: adj[i].map(\.1).sorted())
+                if let c = sigToColor[sig] {
+                    colors[i] = c
+                } else {
+                    let c = sigToColor.count
+                    sigToColor[sig] = c
+                    colors[i] = c
+                }
+            }
+        }
+
+        // 4 rounds of 1-WL color refinement
+        for _ in 0..<4 {
+            var nextColors = [Int](repeating: 0, count: n)
+            var sigToColor = [[Int]: Int]()
+            for i in 0..<n {
+                let nbrPairs = adj[i].map { ($0.1 << 16) | colors[$0.0] }.sorted()
+                var sig = [colors[i]]
+                sig.append(contentsOf: nbrPairs)
+                if let c = sigToColor[sig] {
+                    nextColors[i] = c
+                } else {
+                    let c = sigToColor.count
+                    sigToColor[sig] = c
+                    nextColors[i] = c
+                }
+            }
+            if sigToColor.count == n {
+                // All atoms uniquely colored → only identity automorphism exists
+                return [Array(0..<n)]
+            }
+            if nextColors == colors { break }
+            colors = nextColors
+        }
+
+        // Group vertices by color
+        var buckets = [Int: [Int]]()
+        for i in 0..<n { buckets[colors[i], default: []].append(i) }
+
+        // Build fast lookup adjacency matrix for bond orders (0 = no bond)
+        var bondMat = [UInt8](repeating: 0, count: n * n)
+        for u in 0..<n {
+            for (v, ord) in adj[u] {
+                bondMat[u * n + v] = UInt8(clamping: ord)
+            }
+        }
+
+        var mapping = [Int](repeating: -1, count: n)
+        var used = [Bool](repeating: false, count: n)
+        var freeOrder: [Int] = []
+        for (_, verts) in buckets.sorted(by: { $0.value.count < $1.value.count }) {
+            if verts.count == 1 {
+                let v = verts[0]
+                mapping[v] = v
+                used[v] = true
+            } else {
+                freeOrder.append(contentsOf: verts)
+            }
+        }
+
+        if freeOrder.isEmpty { return [Array(0..<n)] }
+
+        var results: [[Int]] = []
+        results.reserveCapacity(min(maxCount, 16))
+        var visits = 0
+        let maxVisits = 4096
+
+        func backtrack(_ pos: Int) {
+            if results.count >= maxCount || visits >= maxVisits { return }
+            visits += 1
+            if pos == freeOrder.count {
+                results.append(mapping)
+                return
+            }
+            let u = freeOrder[pos]
+            guard let candidates = buckets[colors[u]] else { return }
+            for cand in candidates where !used[cand] {
+                // Verify consistency with all already-mapped neighbors of u
+                var ok = true
+                for (nbr, ord) in adj[u] {
+                    let mappedNbr = mapping[nbr]
+                    if mappedNbr >= 0 {
+                        if bondMat[cand * n + mappedNbr] != UInt8(clamping: ord) {
+                            ok = false
+                            break
+                        }
+                    }
+                }
+                if !ok { continue }
+                mapping[u] = cand
+                used[cand] = true
+                backtrack(pos + 1)
+                used[cand] = false
+                mapping[u] = -1
+                if results.count >= maxCount || visits >= maxVisits { return }
+            }
+        }
+
+        backtrack(0)
+        if results.isEmpty {
+            return [Array(0..<n)]
+        }
+        return results
+    }
+
+    nonisolated static func leaderClusters(
+        _ results: [DockingResult],
+        automorphisms: [[Int]] = [],
+        selection: PoseSelection = .standard
+    ) -> [DockingResult] {
+        let site = results.allSatisfy { $0.siteRankDelta?.isFinite == true }
+        func precedes(_ a: DockingResult, _ b: DockingResult) -> Bool {
+            if site, let x = a.siteRankDelta, let y = b.siteRankDelta, x != y { return x < y }
+            return a.energy < b.energy
+        }
+        let sorted = results.sorted(by: precedes)
         let positions = sorted.map(\.transformedAtomPositions)
+
+        // Check if all non-empty poses share a uniform atom count so we can use contiguous SoA NEON.
+        let nPoses = sorted.count
+        let uniformAtoms = positions.first?.count ?? 0
+        let canUseNeon = nPoses > 0 && uniformAtoms > 0 && positions.allSatisfy { $0.count == uniformAtoms }
+
+        if canUseNeon {
+            let strideAtoms = (uniformAtoms + 3) & ~3
+            var soaX = [Float](repeating: 0, count: nPoses * strideAtoms)
+            var soaY = [Float](repeating: 0, count: nPoses * strideAtoms)
+            var soaZ = [Float](repeating: 0, count: nPoses * strideAtoms)
+            for p in 0..<nPoses {
+                let pts = positions[p]
+                let base = p * strideAtoms
+                for i in 0..<uniformAtoms {
+                    soaX[base + i] = pts[i].x
+                    soaY[base + i] = pts[i].y
+                    soaZ[base + i] = pts[i].z
+                }
+            }
+
+            let validAut = automorphisms.count > 1 && automorphisms[0].count == uniformAtoms
+            let nAut = validAut ? automorphisms.count : 0
+            var flatAut: [Int32] = []
+            if validAut {
+                flatAut.reserveCapacity(nAut * uniformAtoms)
+                for perm in automorphisms {
+                    for v in perm { flatAut.append(Int32(v)) }
+                }
+            }
+
+            var out: [DockingResult] = []
+            out.reserveCapacity(nPoses)
+            var unassigned = (0..<nPoses).map { Int32($0) }
+            var clusterID = 0
+            let clusterLimit = clusterRMSD * clusterRMSD * Float(uniformAtoms)
+            let duplicateLimit = selection.duplicateRMSD * selection.duplicateRMSD * Float(uniformAtoms)
+            var distances = [Float](repeating: .infinity, count: nPoses)
+
+            while clusterID < selection.maxClusters, let leader = unassigned.first {
+                var leaderResult = sorted[Int(leader)]
+                leaderResult.clusterID = clusterID
+                leaderResult.clusterRank = 0
+                out.append(leaderResult)
+
+                let nCands = unassigned.count - 1
+                if nCands == 0 { break }
+                let candidates = Array(unassigned.dropFirst())
+
+                soaX.withUnsafeBufferPointer { xPtr in
+                    soaY.withUnsafeBufferPointer { yPtr in
+                        soaZ.withUnsafeBufferPointer { zPtr in
+                            candidates.withUnsafeBufferPointer { cPtr in
+                                distances.withUnsafeMutableBufferPointer { dPtr in
+                                    if validAut {
+                                        flatAut.withUnsafeBufferPointer { aPtr in
+                                            druse_neon_leader_sqdist_batch(
+                                                xPtr.baseAddress, yPtr.baseAddress, zPtr.baseAddress,
+                                                strideAtoms, uniformAtoms,
+                                                leader, cPtr.baseAddress, nCands,
+                                                aPtr.baseAddress, nAut,
+                                                clusterLimit, dPtr.baseAddress
+                                            )
+                                        }
+                                    } else {
+                                        druse_neon_leader_sqdist_batch(
+                                            xPtr.baseAddress, yPtr.baseAddress, zPtr.baseAddress,
+                                            strideAtoms, uniformAtoms,
+                                            leader, cPtr.baseAddress, nCands,
+                                            nil, 0,
+                                            clusterLimit, dPtr.baseAddress
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                var kept: [Int32] = [leader]
+                var remaining: [Int32] = []
+                remaining.reserveCapacity(nCands)
+
+                soaX.withUnsafeBufferPointer { xPtr in
+                    soaY.withUnsafeBufferPointer { yPtr in
+                        soaZ.withUnsafeBufferPointer { zPtr in
+                            for c in 0..<nCands {
+                                let j = candidates[c]
+                                guard distances[c] < clusterLimit else {
+                                    remaining.append(j)
+                                    continue
+                                }
+                                var isDup = distances[c] < duplicateLimit
+                                if !isDup && kept.count > 1 {
+                                    let jOff = Int(j) * strideAtoms
+                                    for kIdx in 1..<kept.count {
+                                        let kOff = Int(kept[kIdx]) * strideAtoms
+                                        let d2: Float
+                                        if validAut {
+                                            d2 = flatAut.withUnsafeBufferPointer { aPtr in
+                                                druse_neon_pair_sqdist_sym(
+                                                    xPtr.baseAddress! + kOff, yPtr.baseAddress! + kOff, zPtr.baseAddress! + kOff,
+                                                    xPtr.baseAddress! + jOff, yPtr.baseAddress! + jOff, zPtr.baseAddress! + jOff,
+                                                    uniformAtoms, aPtr.baseAddress, nAut, duplicateLimit
+                                                )
+                                            }
+                                        } else {
+                                            d2 = druse_neon_pair_sqdist_sym(
+                                                xPtr.baseAddress! + kOff, yPtr.baseAddress! + kOff, zPtr.baseAddress! + kOff,
+                                                xPtr.baseAddress! + jOff, yPtr.baseAddress! + jOff, zPtr.baseAddress! + jOff,
+                                                uniformAtoms, nil, 0, duplicateLimit
+                                            )
+                                        }
+                                        if d2 < duplicateLimit { isDup = true; break }
+                                    }
+                                }
+                                if isDup { continue }
+                                var member = sorted[Int(j)]
+                                member.clusterID = clusterID
+                                member.clusterRank = kept.count
+                                out.append(member)
+                                kept.append(j)
+                            }
+                        }
+                    }
+                }
+                unassigned = remaining
+                clusterID += 1
+            }
+            return out.sorted(by: precedes)
+        }
 
         var out: [DockingResult] = []
         out.reserveCapacity(sorted.count)
         var unassigned = Array(0..<sorted.count)
         var clusterID = 0
 
-        while clusterID < outputMaxClusters, let leader = unassigned.first {
+        while clusterID < selection.maxClusters, let leader = unassigned.first {
             var leaderResult = sorted[leader]
             leaderResult.clusterID = clusterID
             leaderResult.clusterRank = 0
@@ -278,10 +558,11 @@ extension DockingEngine {
 
             let candidates = Array(unassigned.dropFirst())
             let clusterLimit = clusterRMSD * clusterRMSD * Float(positions[leader].count)
-            let duplicateLimit = outputDuplicateRMSD * outputDuplicateRMSD * Float(positions[leader].count)
+            let duplicateLimit = selection.duplicateRMSD * selection.duplicateRMSD * Float(positions[leader].count)
             let distances = leaderSquaredDistances(
                 leader: positions[leader], candidates: candidates,
-                positions: positions, limit: clusterLimit
+                positions: positions, limit: clusterLimit,
+                automorphisms: automorphisms
             )
 
             var kept = [leader]
@@ -293,7 +574,7 @@ extension DockingEngine {
                     continue
                 }
                 if distances[c] < duplicateLimit || kept.dropFirst().contains(where: {
-                    squaredDistanceSum(positions[$0], positions[j], limit: duplicateLimit) < duplicateLimit
+                    squaredDistanceSum(positions[$0], positions[j], limit: duplicateLimit, automorphisms: automorphisms) < duplicateLimit
                 }) {
                     continue
                 }
@@ -306,7 +587,7 @@ extension DockingEngine {
             unassigned = remaining
             clusterID += 1
         }
-        return out.sorted { $0.energy < $1.energy }
+        return out.sorted(by: precedes)
     }
 
     /// Per-candidate squared-distance sums, exact below the cluster limit.
@@ -315,36 +596,50 @@ extension DockingEngine {
         leader: [SIMD3<Float>],
         candidates: [Int],
         positions: [[SIMD3<Float>]],
-        limit: Float
+        limit: Float,
+        automorphisms: [[Int]] = []
     ) -> [Float] {
         var distances = [Float](repeating: .infinity, count: candidates.count)
         if candidates.count >= 2048 {
             distances.withUnsafeMutableBufferPointer { buf in
                 nonisolated(unsafe) let out = buf
                 CPUBudget.concurrentPerform(iterations: candidates.count) { c in
-                    out[c] = squaredDistanceSum(leader, positions[candidates[c]], limit: limit)
+                    out[c] = squaredDistanceSum(leader, positions[candidates[c]], limit: limit, automorphisms: automorphisms)
                 }
             }
         } else {
             for c in candidates.indices {
-                distances[c] = squaredDistanceSum(leader, positions[candidates[c]], limit: limit)
+                distances[c] = squaredDistanceSum(leader, positions[candidates[c]], limit: limit, automorphisms: automorphisms)
             }
         }
         return distances
     }
 
-    /// Accumulates Σ|a_i - b_i|² until the limit is reached.
+    /// Accumulates min_perm Σ|a_i - b_{perm[i]}|² across symmetry automorphisms until the limit is reached.
     /// Poses with mismatched or empty atom lists never cluster together.
     private nonisolated static func squaredDistanceSum(
-        _ a: [SIMD3<Float>], _ b: [SIMD3<Float>], limit: Float
+        _ a: [SIMD3<Float>], _ b: [SIMD3<Float>], limit: Float,
+        automorphisms: [[Int]] = []
     ) -> Float {
         guard a.count == b.count, !a.isEmpty else { return .infinity }
-        var sum: Float = 0
-        for i in 0..<a.count {
-            sum += simd_distance_squared(a[i], b[i])
-            if sum >= limit { break }
+        if automorphisms.count <= 1 || automorphisms[0].count != a.count {
+            var sum: Float = 0
+            for i in 0..<a.count {
+                sum += simd_distance_squared(a[i], b[i])
+                if sum >= limit { break }
+            }
+            return sum
         }
-        return sum
+        var best = limit
+        for perm in automorphisms {
+            var sum: Float = 0
+            for i in 0..<a.count {
+                sum += simd_distance_squared(a[i], b[perm[i]])
+                if sum >= best { break }
+            }
+            if sum < best { best = sum }
+        }
+        return best
     }
 
     // MARK: - Docking Diagnostics
@@ -548,13 +843,19 @@ enum InteractionDetector {
 
         var residueAtoms: [String: [(Int, Atom)]] = [:]
         for (i, atom) in atoms.enumerated() {
-            let key = "\(atom.chainID)_\(atom.residueSeq)_\(atom.residueName)"
+            let key = "\(atom.chainID)_\(atom.residueSeq)_\(atom.insertionCode)_\(atom.residueName)"
             residueAtoms[key, default: []].append((i, atom))
         }
 
         for (_, atomList) in residueAtoms {
-            guard let resName = atomList.first?.1.residueName,
-                  let targetNames = aromaticResidueAtoms[resName] else { continue }
+            guard let rawRes = atomList.first?.1.residueName else { continue }
+            let trimmed = rawRes.trimmingCharacters(in: .whitespaces).uppercased()
+            let resName: String
+            switch trimmed {
+            case "HID", "HIE", "HIP", "HSD", "HSE", "HSP": resName = "HIS"
+            default: resName = trimmed
+            }
+            guard let targetNames = aromaticResidueAtoms[resName] else { continue }
 
             let ringAtoms = atomList.filter { targetNames.contains($0.1.name.trimmingCharacters(in: .whitespaces)) }
             guard ringAtoms.count >= 5 else { continue }
@@ -618,13 +919,20 @@ enum InteractionDetector {
             let ringPos = ringIndices.map { positions?[$0] ?? atoms[$0].position }
 
             guard ringPos.count >= 5 else { continue }
-            let v1 = ringPos[1] - ringPos[0]
-            let v2 = ringPos[2] - ringPos[0]
-            let normal = simd_cross(v1, v2)
-            let normalLen = simd_length(normal)
-            guard normalLen > 1e-6 else { continue }
-            let n = normal / normalLen
             let centroid = ringPos.reduce(.zero, +) / Float(ringPos.count)
+
+            // Newell's method over the ordered ring cycle gives the least-squares best-fit
+            // plane normal, robust against slight out-of-plane puckering or near-collinear triples.
+            var newell = SIMD3<Float>.zero
+            let count = ringPos.count
+            for k in 0..<count {
+                let p1 = ringPos[k] - centroid
+                let p2 = ringPos[(k + 1) % count] - centroid
+                newell += simd_cross(p1, p2)
+            }
+            let normalLen = simd_length(newell)
+            guard normalLen > 1e-6 else { continue }
+            let n = newell / normalLen
 
             var planar = true
             for p in ringPos {
@@ -652,10 +960,13 @@ enum InteractionDetector {
 
             for neighbor in adj[node] {
                 if neighbor == start && (path.count == 5 || path.count == 6) {
-                    let ring = path.sorted()
-                    if ring[0] == start {
-                        found.insert(ring)
+                    // Preserve cyclic traversal order (canonicalized by direction) so Newell's
+                    // normal sums edges around the true ring perimeter instead of sorted indices.
+                    var ordered = path
+                    if ordered.count >= 3 && ordered[ordered.count - 1] < ordered[1] {
+                        ordered = [ordered[0]] + ordered[1...].reversed()
                     }
+                    found.insert(ordered)
                 } else if neighbor > start && !path.contains(neighbor) && path.count < maxLen {
                     stack.append((neighbor, path + [neighbor]))
                 }
@@ -732,13 +1043,14 @@ enum InteractionDetector {
 
     /// Amide planes of the protein: one per peptide link plus Asn/Gln sidechains.
     static func detectAmidePlanes(atoms: [Atom]) -> [AmidePlane] {
-        struct Residue { var seq: Int; var name: String; var atoms: [(Int, Atom)] }
+        struct Residue { var seq: Int; var insCode: String; var name: String; var atoms: [(Int, Atom)] }
         var byResidue: [String: Residue] = [:]
         for (i, atom) in atoms.enumerated() where !atom.isHetAtom {
-            let key = "\(atom.chainID)_\(atom.residueSeq)"
+            let key = "\(atom.chainID)_\(atom.residueSeq)_\(atom.insertionCode)"
             if byResidue[key] == nil {
                 byResidue[key] = Residue(
                     seq: atom.residueSeq,
+                    insCode: atom.insertionCode,
                     name: atom.residueName.trimmingCharacters(in: .whitespaces),
                     atoms: [])
             }
@@ -764,7 +1076,8 @@ enum InteractionDetector {
                 guard ordered[i + 1].seq == ordered[i].seq + 1,
                       let c = named(ordered[i], "C"),
                       let o = named(ordered[i], "O"),
-                      let n = named(ordered[i + 1], "N") else { continue }
+                      let n = named(ordered[i + 1], "N"),
+                      simd_distance(c.1.position, n.1.position) < 1.6 else { continue }
                 if let p = amidePlane(c: c.1.position, o: o.1.position,
                                       n: n.1.position, atomIndex: c.0) {
                     planes.append(p)
@@ -794,7 +1107,7 @@ enum InteractionDetector {
     static func detectSulfurSigmaHoles(atoms: [Atom]) -> [SulfurSigmaHole] {
         var byResidue: [String: [Atom]] = [:]
         for atom in atoms {
-            byResidue["\(atom.chainID)_\(atom.residueSeq)", default: []].append(atom)
+            byResidue["\(atom.chainID)_\(atom.residueSeq)_\(atom.insertionCode)", default: []].append(atom)
         }
         var holes: [SulfurSigmaHole] = []
         for (i, atom) in atoms.enumerated() {
@@ -804,7 +1117,7 @@ enum InteractionDetector {
             if resName == "MET" && name == "SD" { carbonNames = ["CG", "CE"] }
             else if resName == "CYS" && name == "SG" { carbonNames = ["CB"] }
             else { continue }
-            let sameRes = byResidue["\(atom.chainID)_\(atom.residueSeq)"] ?? []
+            let sameRes = byResidue["\(atom.chainID)_\(atom.residueSeq)_\(atom.insertionCode)"] ?? []
             for cName in carbonNames {
                 guard let c = sameRes.first(where: {
                     $0.name.trimmingCharacters(in: .whitespaces) == cName
@@ -817,6 +1130,58 @@ enum InteractionDetector {
             }
         }
         return holes
+    }
+
+    private struct ProteinGeometryCache {
+        let key: Int
+        let rings: [AromaticRing]
+        let amides: [AmidePlane]
+        let sulfurHoles: [SulfurSigmaHole]
+    }
+    private static let proteinCacheLock = NSLock()
+    private nonisolated(unsafe) static var proteinCache: ProteinGeometryCache?
+
+    private static func proteinGeometryFingerprint(_ atoms: [Atom]) -> Int {
+        var h = Hasher()
+        h.combine(atoms.count)
+        let strideStep = max(1, atoms.count / 16)
+        var i = 0
+        while i < atoms.count {
+            let a = atoms[i]
+            h.combine(a.id)
+            h.combine(a.position.x.bitPattern)
+            h.combine(a.position.y.bitPattern)
+            h.combine(a.position.z.bitPattern)
+            i += strideStep
+        }
+        if let last = atoms.last {
+            h.combine(last.id)
+            h.combine(last.position.x.bitPattern)
+            h.combine(last.position.y.bitPattern)
+            h.combine(last.position.z.bitPattern)
+        }
+        return h.finalize()
+    }
+
+    private static func cachedProteinGeometry(for atoms: [Atom]) -> ProteinGeometryCache {
+        let key = proteinGeometryFingerprint(atoms)
+        proteinCacheLock.lock()
+        if let cached = proteinCache, cached.key == key {
+            proteinCacheLock.unlock()
+            return cached
+        }
+        proteinCacheLock.unlock()
+
+        let computed = ProteinGeometryCache(
+            key: key,
+            rings: detectAromaticRings(atoms: atoms),
+            amides: detectAmidePlanes(atoms: atoms),
+            sulfurHoles: detectSulfurSigmaHoles(atoms: atoms)
+        )
+        proteinCacheLock.lock()
+        proteinCache = computed
+        proteinCacheLock.unlock()
+        return computed
     }
 
     /// Cation sites, matching `DockingEngine.prepareDrusinaBuffers`: Lys NZ,
@@ -998,38 +1363,12 @@ enum InteractionDetector {
             hydrophobicCarbon[index] || halogenElementType(atoms[index].element) != nil
         }
 
-        if let gpu = InteractionDetectorGPU.shared,
-           let gpuResults = gpu.detect(
-                ligandAtoms: ligandAtoms,
-                ligandPositions: ligandPositions,
-                proteinAtoms: proteinAtoms,
-                ligandHasH: ligandHasH,
-                proteinHasH: proteinHasH,
-                ligandHydrophobic: ligandAtoms.indices.map {
-                    isVinaHydrophobic($0, hydrophobicCarbon: ligandHydrophobicC, atoms: ligandAtoms)
-                },
-                proteinHydrophobic: proteinAtoms.indices.map {
-                    isVinaHydrophobic($0, hydrophobicCarbon: proteinHydrophobicC, atoms: proteinAtoms)
-                },
-                positiveResAtoms: positiveResAtoms,
-                negativeResAtoms: negativeResAtoms,
-                metals: metals
-           ) {
-            for gi in gpuResults {
-                result.append(MolecularInteraction(
-                    id: idCounter,
-                    ligandAtomIndex: Int(gi.ligandAtomIndex),
-                    proteinAtomIndex: Int(gi.proteinAtomIndex),
-                    type: MolecularInteraction.InteractionType(rawValue: Int(gi.type)) ?? .hbond,
-                    distance: gi.distance,
-                    ligandPosition: gi.ligandPosition,
-                    proteinPosition: gi.proteinPosition
-                ))
-                idCounter += 1
-            }
-        } else {
-            // CPU fallback (also used when the GPU path fails). Same criteria
-            // and same precedence as Metal/InteractionCompute.metal.
+        // Single-pose detection already has `grid` (NeighborGrid) built above: querying the
+        // spatial grid on CPU takes ~10-30 µs, whereas InteractionDetectorGPU copies every
+        // protein atom into 6 fresh MTLBuffers and dispatches a single ~30-thread group with
+        // a synchronous waitUntilCompleted() (~500-2000 µs).
+        do {
+            // Same criteria and same precedence as Metal/InteractionCompute.metal.
             var hydroCount = [Int](repeating: 0, count: ligandAtoms.count)
 
             for (li, ligAtom) in ligandAtoms.enumerated() {
@@ -1100,7 +1439,8 @@ enum InteractionDetector {
         // one lobe, a ring face takes one stacking partner — only the best
         // partner is emitted, matching the scoring kernel's per-site cap.
         // ------------------------------------------------------------------
-        let proteinRings = detectAromaticRings(atoms: proteinAtoms)
+        let protGeo = cachedProteinGeometry(for: proteinAtoms)
+        let proteinRings = protGeo.rings
         let ligandRings = detectAromaticRings(
             atoms: ligandAtoms, positions: ligandPositions,
             bonds: ligandBonds.isEmpty ? nil : ligandBonds
@@ -1172,18 +1512,18 @@ enum InteractionDetector {
             }
         }
 
-        // ---- π-π stacking: best face-to-face per ring face + best T-shaped ----
+        // ---- π-π stacking: best face-to-face per ring face (T-shaped removed per §9) ----
         // Bissantz 2010, McGaughey 1998; offset cap from Salentin 2015.
         for ligRing in ligandRings {
-            var faceUp = BestPartner(), faceDown = BestPartner(), edge = BestPartner()
+            var faceUp = BestPartner(), faceDown = BestPartner()
             let ligAtom = ligRing.atomIndices.first ?? 0
             for protRing in proteinRings {
                 let d = simd_distance(ligRing.centroid, protRing.centroid)
-                guard d >= kICPiStackDistMin, d <= kICPiStackEdgeDistMax else { continue }
+                guard d >= kICPiStackDistMin, d <= kICPiStackFaceDistMax else { continue }
                 let dotN = abs(simd_dot(ligRing.normal, protRing.normal))
                 let protAtom = protRing.atomIndices.first ?? 0
 
-                if dotN >= kICPiStackFaceCosMin, d <= kICPiStackFaceDistMax,
+                if dotN >= kICPiStackFaceCosMin,
                    lateralOffset(ligRing.centroid, ligRing.normal, protRing.centroid)
                         <= kICPiStackOffsetMax {
                     let score = angleGate(dotN, kICPiStackFaceCosMin, 1)
@@ -1199,16 +1539,9 @@ enum InteractionDetector {
                                        ligandPosition: ligRing.centroid,
                                        proteinPosition: protRing.centroid, distance: d)
                     }
-                } else if dotN <= kICPiStackEdgeCosMax {
-                    let score = angleGate(dotN, kICPiStackEdgeCosMax, 0)
-                        * ramp(d - kICPiStackEdgeDistOpt,
-                               kICPiStackEdgeRampInner, kICPiStackEdgeRampOuter)
-                    edge.offer(score, ligandAtomIndex: ligAtom, proteinAtomIndex: protAtom,
-                               ligandPosition: ligRing.centroid,
-                               proteinPosition: protRing.centroid, distance: d)
                 }
             }
-            emitBest(.piStack, [faceUp, faceDown, edge])
+            emitBest(.piStack, [faceUp, faceDown])
         }
 
         // ---- π-cation: ligand ring ↔ protein cation (best per ring face) ----
@@ -1294,7 +1627,7 @@ enum InteractionDetector {
         // Harder 2013, Bissantz 2010. Parallel stacking only; one amide per
         // ring face, as in the kernel.
         if !ligandRings.isEmpty {
-            let amides = detectAmidePlanes(atoms: proteinAtoms)
+            let amides = protGeo.amides
             for ligRing in ligandRings {
                 var up = BestPartner(), down = BestPartner()
                 let ligAtom = ligRing.atomIndices.first ?? 0
@@ -1374,7 +1707,7 @@ enum InteractionDetector {
         }
 
         // ---- Chalcogen bonds: protein Met/Cys S ... ligand O/N σ-hole ----
-        for hole in detectSulfurSigmaHoles(atoms: proteinAtoms) {
+        for hole in protGeo.sulfurHoles {
             var best = BestPartner()
             for li in ligandAtoms.indices where ligandIsAcceptor[li] {
                 let lp = ligPositions[li]

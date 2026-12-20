@@ -38,6 +38,10 @@ final class FlexDockingEngine {
     private(set) var numFlexAtoms: Int = 0
     private(set) var numFlexTorsions: Int = 0
     private(set) var numChiSlots: Int = 0 // total chi angle slots used
+    private(set) var rigidProteinAtoms: [Atom] = []
+    private(set) var rigidProteinBonds: [Bond] = []
+    private(set) var flexAtomsHost: [FlexSidechainAtom] = []
+    private(set) var excludedFromGrid: Bool = true
 
     var isEnabled: Bool { numFlexAtoms > 0 && numFlexTorsions > 0 }
 
@@ -317,12 +321,21 @@ final class FlexDockingEngine {
 
     // MARK: - Create GPU Buffers
 
-    func prepareFlexBuffers(exclusion: FlexExclusion, flexWeight: Float = 1.0, chiStep: Float = FlexibleResidueConfig.fullChiStep) {
+    func prepareFlexBuffers(
+        exclusion: FlexExclusion,
+        flexWeight: Float = 1.0,
+        chiStep: Float = FlexibleResidueConfig.fullChiStep,
+        excludedFromGrid: Bool = true
+    ) {
         numFlexAtoms = exclusion.flexAtoms.count
         numFlexTorsions = exclusion.flexTorsionEdges.count
         numChiSlots = exclusion.chiSlotCount
+        rigidProteinAtoms = exclusion.rigidAtoms
+        rigidProteinBonds = exclusion.rigidBonds
+        flexAtomsHost = exclusion.flexAtoms
+        self.excludedFromGrid = excludedFromGrid
 
-        Task { @MainActor in ActivityLog.shared.info("Flex buffers: \(exclusion.flexAtoms.count) atoms, \(exclusion.flexTorsionEdges.count) torsions, \(exclusion.chiSlotCount) chi slots, weight=\(String(format: "%.2f", flexWeight)), chiStep=\(String(format: "%.2f", chiStep))", category: .dock) }
+        Task { @MainActor in ActivityLog.shared.info("Flex buffers: \(exclusion.flexAtoms.count) atoms, \(exclusion.flexTorsionEdges.count) torsions, \(exclusion.chiSlotCount) chi slots, weight=\(String(format: "%.2f", flexWeight)), chiStep=\(String(format: "%.2f", chiStep)), excludedFromGrid=\(excludedFromGrid)", category: .dock) }
 
         guard numFlexAtoms > 0 else {
             flexAtomBuffer = nil
@@ -360,6 +373,7 @@ final class FlexDockingEngine {
         params.numFlexResidues = UInt32(exclusion.flexResidueCount)
         params.flexWeight = flexWeight
         params.chiStep = chiStep
+        params.excludedFromGrid = excludedFromGrid ? 1 : 0
         flexParamsBuffer = device.makeBuffer(
             bytes: &params,
             length: MemoryLayout<FlexParams>.stride,
@@ -367,15 +381,19 @@ final class FlexDockingEngine {
         )
     }
 
-    // MARK: - Dispatch Flex Scoring
+    // MARK: - Single-Encoder Helpers (for consolidated GA command buffer)
 
-    /// Dispatch the flex sidechain scoring kernel. Call this after the main scoring pass.
-    func dispatchFlexScoring(
+    /// Encode flex sidechain scoring onto an existing compute encoder (zero extra command buffers).
+    func encodeFlexScoring(
+        encoder enc: MTLComputeCommandEncoder,
         populationBuffer: MTLBuffer,
         ligandAtomBuffer: MTLBuffer,
-        gaParamsBuffer: MTLBuffer,
+        gaParams: inout GAParams,
         torsionEdgeBuffer: MTLBuffer,
         movingIndicesBuffer: MTLBuffer,
+        affinityGridBuffer: MTLBuffer,
+        typeIndexBuffer: MTLBuffer,
+        gridParamsBuffer: MTLBuffer,
         populationSize: Int
     ) {
         guard isEnabled,
@@ -386,12 +404,6 @@ final class FlexDockingEngine {
               let fpb = flexParamsBuffer
         else { return }
 
-        let flexAtomCount = self.numFlexAtoms
-        Task { @MainActor in ActivityLog.shared.debug("Dispatching flex scoring: popSize=\(populationSize), flexAtoms=\(flexAtomCount)", category: .dock) }
-
-        guard let cmdBuf = commandQueue.makeCommandBuffer(),
-              let enc = cmdBuf.makeComputeCommandEncoder() else { return }
-
         enc.setComputePipelineState(pipeline)
         enc.setBuffer(populationBuffer, offset: 0, index: 0)
         enc.setBuffer(ligandAtomBuffer, offset: 0, index: 1)
@@ -399,22 +411,25 @@ final class FlexDockingEngine {
         enc.setBuffer(feb, offset: 0, index: 3)
         enc.setBuffer(fmb, offset: 0, index: 4)
         enc.setBuffer(fpb, offset: 0, index: 5)
-        enc.setBuffer(gaParamsBuffer, offset: 0, index: 6)
+        enc.setBytes(&gaParams, length: MemoryLayout<GAParams>.stride, index: 6)
         enc.setBuffer(torsionEdgeBuffer, offset: 0, index: 7)
         enc.setBuffer(movingIndicesBuffer, offset: 0, index: 8)
+        enc.setBuffer(affinityGridBuffer, offset: 0, index: 9)
+        enc.setBuffer(typeIndexBuffer, offset: 0, index: 10)
+        enc.setBuffer(gridParamsBuffer, offset: 0, index: 11)
 
-        let tgs = MTLSize(width: min(populationSize, 256), height: 1, depth: 1)
-        let tgc = MTLSize(width: (populationSize + tgs.width - 1) / tgs.width, height: 1, depth: 1)
+        // SIMD-cooperative: 32 threads (1 SIMD group) per pose.
+        let tgs = MTLSize(width: 32, height: 1, depth: 1)
+        let tgc = MTLSize(width: max(populationSize, 1), height: 1, depth: 1)
         enc.dispatchThreadgroups(tgc, threadsPerThreadgroup: tgs)
-        enc.endEncoding()
-        cmdBuf.commit()
     }
 
-    /// Dispatch chi angle evolution. Call after main gaEvolve/mcPerturb.
-    func dispatchChiEvolution(
+    /// Encode chi angle evolution onto an existing compute encoder.
+    func encodeChiEvolution(
+        encoder enc: MTLComputeCommandEncoder,
         offspringBuffer: MTLBuffer,
         populationBuffer: MTLBuffer,
-        gaParamsBuffer: MTLBuffer,
+        gaParams: inout GAParams,
         populationSize: Int
     ) {
         guard isEnabled,
@@ -422,30 +437,24 @@ final class FlexDockingEngine {
               let fpb = flexParamsBuffer
         else { return }
 
-        let chiSlotCount = self.numChiSlots
-        Task { @MainActor in ActivityLog.shared.debug("Dispatching chi evolution: popSize=\(populationSize), chiSlots=\(chiSlotCount)", category: .dock) }
-
-        guard let cmdBuf = commandQueue.makeCommandBuffer(),
-              let enc = cmdBuf.makeComputeCommandEncoder() else { return }
-
         enc.setComputePipelineState(pipeline)
         enc.setBuffer(offspringBuffer, offset: 0, index: 0)
         enc.setBuffer(populationBuffer, offset: 0, index: 1)
-        enc.setBuffer(gaParamsBuffer, offset: 0, index: 2)
+        enc.setBytes(&gaParams, length: MemoryLayout<GAParams>.stride, index: 2)
         enc.setBuffer(fpb, offset: 0, index: 3)
 
-        let tgs = MTLSize(width: min(populationSize, 256), height: 1, depth: 1)
-        let tgc = MTLSize(width: (populationSize + tgs.width - 1) / tgs.width, height: 1, depth: 1)
+        let roundedWidth = min(max(((populationSize + 31) / 32) * 32, 32), 256)
+        let tgs = MTLSize(width: roundedWidth, height: 1, depth: 1)
+        let tgc = MTLSize(width: (max(populationSize, 1) + tgs.width - 1) / tgs.width, height: 1, depth: 1)
         enc.dispatchThreadgroups(tgc, threadsPerThreadgroup: tgs)
-        enc.endEncoding()
-        cmdBuf.commit()
     }
 
-    /// Dispatch flex local search. Call after main local search.
-    func dispatchFlexLocalSearch(
+    /// Encode flex local search onto an existing compute encoder.
+    func encodeFlexLocalSearch(
+        encoder enc: MTLComputeCommandEncoder,
         populationBuffer: MTLBuffer,
         ligandAtomBuffer: MTLBuffer,
-        gaParamsBuffer: MTLBuffer,
+        gaParams: inout GAParams,
         torsionEdgeBuffer: MTLBuffer,
         movingIndicesBuffer: MTLBuffer,
         affinityGridBuffer: MTLBuffer,
@@ -462,12 +471,6 @@ final class FlexDockingEngine {
               let fpb = flexParamsBuffer
         else { return }
 
-        let flexTorsionCount = self.numFlexTorsions
-        Task { @MainActor in ActivityLog.shared.debug("Dispatching flex local search: popSize=\(populationSize), torsions=\(flexTorsionCount)", category: .dock) }
-
-        guard let cmdBuf = commandQueue.makeCommandBuffer(),
-              let enc = cmdBuf.makeComputeCommandEncoder() else { return }
-
         enc.setComputePipelineState(pipeline)
         enc.setBuffer(populationBuffer, offset: 0, index: 0)
         enc.setBuffer(ligandAtomBuffer, offset: 0, index: 1)
@@ -475,7 +478,7 @@ final class FlexDockingEngine {
         enc.setBuffer(feb, offset: 0, index: 3)
         enc.setBuffer(fmb, offset: 0, index: 4)
         enc.setBuffer(fpb, offset: 0, index: 5)
-        enc.setBuffer(gaParamsBuffer, offset: 0, index: 6)
+        enc.setBytes(&gaParams, length: MemoryLayout<GAParams>.stride, index: 6)
         enc.setBuffer(torsionEdgeBuffer, offset: 0, index: 7)
         enc.setBuffer(movingIndicesBuffer, offset: 0, index: 8)
         enc.setBuffer(affinityGridBuffer, offset: 0, index: 9)
@@ -483,10 +486,9 @@ final class FlexDockingEngine {
         enc.setBuffer(gridParamsBuffer, offset: 0, index: 11)
         enc.setBuffer(intraPairsBuffer, offset: 0, index: 12)
 
-        let tgs = MTLSize(width: min(populationSize, 256), height: 1, depth: 1)
-        let tgc = MTLSize(width: (populationSize + tgs.width - 1) / tgs.width, height: 1, depth: 1)
+        // SIMD-cooperative: 32 threads (1 SIMD group) per pose.
+        let tgs = MTLSize(width: 32, height: 1, depth: 1)
+        let tgc = MTLSize(width: max(populationSize, 1), height: 1, depth: 1)
         enc.dispatchThreadgroups(tgc, threadsPerThreadgroup: tgs)
-        enc.endEncoding()
-        cmdBuf.commit()
     }
 }

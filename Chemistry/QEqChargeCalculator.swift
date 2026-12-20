@@ -18,6 +18,7 @@ import simd
 final class QEqChargeCalculator: ChargeCalculator, @unchecked Sendable {
 
     private let device: MTLDevice?
+    private let queue: MTLCommandQueue?
     private let pipeline: MTLComputePipelineState?
 
     // MARK: - Rappe-Goddard Parameters (eV)
@@ -44,15 +45,41 @@ final class QEqChargeCalculator: ChargeCalculator, @unchecked Sendable {
     /// Coulomb constant in eV*Angstrom (e^2 / 4*pi*eps0 in eV*A).
     static let coulombConstant: Float = 14.3996
 
+    // MARK: - Cached GPU State
+
+    private struct GPUContext {
+        let queue: MTLCommandQueue
+        let pipeline: MTLComputePipelineState
+    }
+
+    private static let gpuCacheLock = NSLock()
+    private nonisolated(unsafe) static var gpuContextCache: [UInt64: GPUContext] = [:]
+
+    private static func cachedGPUContext(for device: MTLDevice) -> GPUContext? {
+        let key = device.registryID
+        gpuCacheLock.lock()
+        defer { gpuCacheLock.unlock() }
+        if let cached = gpuContextCache[key] { return cached }
+        guard let q = device.makeCommandQueue(),
+              let lib = device.makeDefaultLibrary(),
+              let fn = lib.makeFunction(name: "computeQEqMatrix"),
+              let pso = try? device.makeComputePipelineState(function: fn) else {
+            return nil
+        }
+        let ctx = GPUContext(queue: q, pipeline: pso)
+        gpuContextCache[key] = ctx
+        return ctx
+    }
+
     // MARK: - Init
 
     init(device: MTLDevice? = nil) {
         self.device = device
-        if let dev = device,
-           let lib = dev.makeDefaultLibrary(),
-           let fn = lib.makeFunction(name: "computeQEqMatrix") {
-            self.pipeline = try? dev.makeComputePipelineState(function: fn)
+        if let dev = device, let ctx = Self.cachedGPUContext(for: dev) {
+            self.queue = ctx.queue
+            self.pipeline = ctx.pipeline
         } else {
+            self.queue = nil
             self.pipeline = nil
         }
     }
@@ -85,52 +112,43 @@ final class QEqChargeCalculator: ChargeCalculator, @unchecked Sendable {
         let n = atoms.count
         let dim = n + 1
 
-        // Build (N+1)x(N+1) matrix with shielded Coulomb off-diagonals
+        // Build (N+1)x(N+1) matrix with shielded Coulomb off-diagonals using 4-wide ARM64 NEON
         var A = [Float](repeating: 0.0, count: dim * dim)
         var b = [Float](repeating: 0.0, count: dim)
+        var px = [Float](repeating: 0, count: n), py = [Float](repeating: 0, count: n), pz = [Float](repeating: 0, count: n)
+        for i in 0..<n { let p = atoms[i].position; px[i] = p.x; py[i] = p.y; pz[i] = p.z }
+        druse_neon_qeq_matrix(px, py, pz, J0, chi, n, Self.coulombConstant, Float(totalCharge), &A, &b)
 
-        for i in 0..<n {
-            // Diagonal: self-Coulomb (idempotential J_ii)
-            A[i * dim + i] = J0[i]
-            // RHS: -electronegativity. Stationarity of E = Σ(χ_i q_i + ½J_i q_i²) + Σ J_ij q_i q_j
-            // gives J_i q_i + Σ_j J_ij q_j - μ = -χ_i (same as the GPU computeQEqMatrix kernel).
-            b[i] = -chi[i]
+        // Solve symmetric indefinite Ax = b using LAPACK ssysv (Bunch-Kaufman, ~2x faster than sgesv).
+        try Self.solveSymmetricIndefinite(matrix: &A, rhs: &b, dim: dim)
 
-            // Off-diagonal: shielded Coulomb interaction
-            for j in (i + 1)..<n {
-                let r2 = simd_distance_squared(atoms[i].position, atoms[j].position)
-                // Klopman–Ohno shielding length a_ij = k * (1/(2J_i) + 1/(2J_j)) in Å
-                // (k/J converts the eV^-1 hardness inverse into a length; see class doc).
-                let a = Self.coulombConstant * (0.5 / J0[i] + 0.5 / J0[j])
-                let jij = Self.coulombConstant / sqrt(r2 + a * a)
-                A[i * dim + j] = jij
-                A[j * dim + i] = jij
-            }
+        // b[0..<n] = charges, b[n] = equalized electrochemical potential
+        return Array(b[0..<n])
+    }
 
-            // Lagrange multiplier row/column for charge conservation
-            A[i * dim + n] = -1.0
-            A[n * dim + i] = -1.0
-        }
-        A[n * dim + n] = 0.0
-        // Constraint row is -Σq = -Q
-        b[n] = -Float(totalCharge)
-
-        // Solve Ax = b using LAPACK sgesv
-        var n_lapack = Int32(dim)
+    private static func solveSymmetricIndefinite(
+        matrix: UnsafeMutablePointer<Float>,
+        rhs: UnsafeMutablePointer<Float>,
+        dim: Int
+    ) throws {
+        var uplo: Int8 = Int8(UInt8(ascii: "L"))
+        var nLapack = Int32(dim)
         var nrhs = Int32(1)
         var lda = Int32(dim)
         var ipiv = [Int32](repeating: 0, count: dim)
         var ldb = Int32(dim)
+        var workQuery: Float = 0
+        var lwork = Int32(-1)
         var info = Int32(0)
 
-        sgesv_(&n_lapack, &nrhs, &A, &lda, &ipiv, &b, &ldb, &info)
+        ssysv_(&uplo, &nLapack, &nrhs, matrix, &lda, &ipiv, rhs, &ldb, &workQuery, &lwork, &info)
+        lwork = max(Int32(workQuery), Int32(dim))
+        var work = [Float](repeating: 0, count: Int(lwork))
+        ssysv_(&uplo, &nLapack, &nrhs, matrix, &lda, &ipiv, rhs, &ldb, &work, &lwork, &info)
 
         guard info == 0 else {
             throw ChargeCalculationError.singularMatrix
         }
-
-        // b[0..<n] = charges, b[n] = equalized electrochemical potential
-        return Array(b[0..<n])
     }
 
     // MARK: - GPU Solve
@@ -156,7 +174,7 @@ final class QEqChargeCalculator: ChargeCalculator, @unchecked Sendable {
         var atomCount = UInt32(n)
         var totalChargeF = Float(totalCharge)
 
-        guard let queue = device.makeCommandQueue(),
+        guard let queue = self.queue,
               let cmdBuffer = queue.makeCommandBuffer(),
               let encoder = cmdBuffer.makeComputeCommandEncoder()
         else {
@@ -182,27 +200,17 @@ final class QEqChargeCalculator: ChargeCalculator, @unchecked Sendable {
         encoder.endEncoding()
         cmdBuffer.commit()
         await cmdBuffer.completed()
-
-        // Read back and solve with LAPACK
-        var A = [Float](repeating: 0.0, count: dim * dim)
-        var b = [Float](repeating: 0.0, count: dim)
-        memcpy(&A, matBuffer.contents(), dim * dim * MemoryLayout<Float>.stride)
-        memcpy(&b, rhsBuffer.contents(), dim * MemoryLayout<Float>.stride)
-
-        var n_lapack = Int32(dim)
-        var nrhs = Int32(1)
-        var lda = Int32(dim)
-        var ipiv = [Int32](repeating: 0, count: dim)
-        var ldb = Int32(dim)
-        var info = Int32(0)
-
-        sgesv_(&n_lapack, &nrhs, &A, &lda, &ipiv, &b, &ldb, &info)
-
-        guard info == 0 else {
-            throw ChargeCalculationError.singularMatrix
+        guard cmdBuffer.status == .completed else {
+            return try solveCPU(atoms: atoms, chi: chi, J0: J0, totalCharge: totalCharge)
         }
 
-        return Array(b[0..<n])
+        // Solve symmetric indefinite Ax = b in place on shared unified-memory buffers.
+        let matPtr = matBuffer.contents().bindMemory(to: Float.self, capacity: dim * dim)
+        let rhsPtr = rhsBuffer.contents().bindMemory(to: Float.self, capacity: dim)
+
+        try Self.solveSymmetricIndefinite(matrix: matPtr, rhs: rhsPtr, dim: dim)
+
+        return Array(UnsafeBufferPointer(start: rhsPtr, count: n))
     }
 
     // MARK: - Parameter Lookup

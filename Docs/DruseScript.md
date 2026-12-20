@@ -885,8 +885,8 @@ Build, import, prepare (protomers × tautomers × conformers), inspect and expor
 | `ph=` | Target pH for protonation states and form populations | number 0–14, default 7.4 |
 | `pka=` | pKa source: gnn (Metal GNN, MAE ~1.0) or rules (SMARTS table, ~230 groups) | one of gnn\|rules, default gnn |
 | `pka-threshold=` | Sites with \|pKa − pH\| below this get both protonation states | number 0–10, default 2 |
-| `max-tautomers=` | Maximum tautomers per protomer (mode=enumerate) | integer 1–100, default 10 |
-| `max-protomers=` | Maximum protonation states of the parent (mode=enumerate) | integer 1–64, default 8 |
+| `max-tautomers=` | Maximum tautomers per protomer | integer 1–100, default 10 |
+| `max-protomers=` | Maximum protonation states of the parent | integer 1–64, default 8 |
 | `energy-window=` | Discard forms more than this many kcal/mol (MMFF94) above the best one | number 0–100, default 10 |
 | `conformers=` | 3D conformers per chemical form (enumerate/dominant) | integer 1–500, default 10 |
 | `min-population=` | Drop enumerated forms below this population in % (dominant form always kept; 0 enumerates every site) | number 0–100, default 1 |
@@ -914,8 +914,8 @@ Build, import, prepare (protomers × tautomers × conformers), inspect and expor
 | `ph=` | Target pH for protonation states and form populations | number 0–14, default 7.4 |
 | `pka=` | pKa source: gnn (Metal GNN, MAE ~1.0) or rules (SMARTS table, ~230 groups) | one of gnn\|rules, default gnn |
 | `pka-threshold=` | Sites with \|pKa − pH\| below this get both protonation states | number 0–10, default 2 |
-| `max-tautomers=` | Maximum tautomers per protomer (mode=enumerate) | integer 1–100, default 10 |
-| `max-protomers=` | Maximum protonation states of the parent (mode=enumerate) | integer 1–64, default 8 |
+| `max-tautomers=` | Maximum tautomers per protomer | integer 1–100, default 10 |
+| `max-protomers=` | Maximum protonation states of the parent | integer 1–64, default 8 |
 | `energy-window=` | Discard forms more than this many kcal/mol (MMFF94) above the best one | number 0–100, default 10 |
 | `conformers=` | 3D conformers per chemical form (enumerate/dominant) | integer 1–500, default 10 |
 | `min-population=` | Drop enumerated forms below this population in % (dominant form always kept; 0 enumerates every site) | number 0–100, default 1 |
@@ -997,8 +997,8 @@ Build, import, prepare (protomers × tautomers × conformers), inspect and expor
 | `ph=` | Target pH for protonation states and form populations | number 0–14, default 7.4 |
 | `pka=` | pKa source: gnn (Metal GNN, MAE ~1.0) or rules (SMARTS table, ~230 groups) | one of gnn\|rules, default gnn |
 | `pka-threshold=` | Sites with \|pKa − pH\| below this get both protonation states | number 0–10, default 2 |
-| `max-tautomers=` | Maximum tautomers per protomer (mode=enumerate) | integer 1–100, default 10 |
-| `max-protomers=` | Maximum protonation states of the parent (mode=enumerate) | integer 1–64, default 8 |
+| `max-tautomers=` | Maximum tautomers per protomer | integer 1–100, default 10 |
+| `max-protomers=` | Maximum protonation states of the parent | integer 1–64, default 8 |
 | `energy-window=` | Discard forms more than this many kcal/mol (MMFF94) above the best one | number 0–100, default 10 |
 | `conformers=` | 3D conformers per chemical form (enumerate/dominant) | integer 1–500, default 10 |
 | `min-population=` | Drop enumerated forms below this population in % (dominant form always kept; 0 enumerates every site) | number 0–100, default 1 |
@@ -1017,8 +1017,8 @@ Build, import, prepare (protomers × tautomers × conformers), inspect and expor
 | `ph=` | Target pH for protonation states and form populations | number 0–14, default 7.4 |
 | `pka=` | pKa source: gnn (Metal GNN, MAE ~1.0) or rules (SMARTS table, ~230 groups) | one of gnn\|rules, default gnn |
 | `pka-threshold=` | Sites with \|pKa − pH\| below this get both protonation states | number 0–10, default 2 |
-| `max-tautomers=` | Maximum tautomers per protomer (mode=enumerate) | integer 1–100, default 10 |
-| `max-protomers=` | Maximum protonation states of the parent (mode=enumerate) | integer 1–64, default 8 |
+| `max-tautomers=` | Maximum tautomers per protomer | integer 1–100, default 10 |
+| `max-protomers=` | Maximum protonation states of the parent | integer 1–64, default 8 |
 | `energy-window=` | Discard forms more than this many kcal/mol (MMFF94) above the best one | number 0–100, default 10 |
 | `conformers=` | 3D conformers per chemical form (enumerate/dominant) | integer 1–500, default 10 |
 | `min-population=` | Drop enumerated forms below this population in % (dominant form always kept; 0 enumerates every site) | number 0–100, default 1 |
@@ -1070,8 +1070,8 @@ Build, import, prepare (protomers × tautomers × conformers), inspect and expor
 | `ph=` | Target pH for protonation states and form populations | number 0–14, default 7.4 |
 | `pka=` | pKa source: gnn (Metal GNN, MAE ~1.0) or rules (SMARTS table, ~230 groups) | one of gnn\|rules, default gnn |
 | `pka-threshold=` | Sites with \|pKa − pH\| below this get both protonation states | number 0–10, default 2 |
-| `max-tautomers=` | Maximum tautomers per protomer (mode=enumerate) | integer 1–100, default 10 |
-| `max-protomers=` | Maximum protonation states of the parent (mode=enumerate) | integer 1–64, default 8 |
+| `max-tautomers=` | Maximum tautomers per protomer | integer 1–100, default 10 |
+| `max-protomers=` | Maximum protonation states of the parent | integer 1–64, default 8 |
 | `energy-window=` | Discard forms more than this many kcal/mol (MMFF94) above the best one | number 0–100, default 10 |
 | `conformers=` | 3D conformers per chemical form (enumerate/dominant) | integer 1–500, default 10 |
 | `min-population=` | Drop enumerated forms below this population in % (dominant form always kept; 0 enumerates every site) | number 0–100, default 1 |
@@ -1185,7 +1185,7 @@ Dock the active ligand or Ligand Database entries; view and change every docking
 |---|---|---|
 | `preset=` | Budget preset: auto = Adapts parameters to protein/ligand complexity at launch; fast = Quick exploration: 50 × 30 × 3; standard = Balanced: 150 × 80 × 5; thorough = Deep search: 300 × 200 × 10 | one of auto\|fast\|standard\|thorough |
 | `search=` | Search algorithm | one of ga\|fragment\|remc\|diffusion\|auto |
-| `scoring=` | Scoring function used during search and for ranking | one of vina\|drusina\|druseaf\|pignet2 |
+| `scoring=` | Scoring method for the next run | one of vina\|drusina\|drusml1\|pignet2 |
 | `charges=` | Partial-charge model for the receptor and ligand | one of gasteiger\|eem\|qeq\|xtb |
 | `population=` | Poses per population (8–4096) | integer |
 | `generations=` | Generations (Monte Carlo steps) per run (1–10000) | integer |
@@ -1198,7 +1198,7 @@ Dock the active ligand or Ligand Database entries; view and change every docking
 | `ligands=` | all (default: entries with 3D coordinates), prepared, or comma-separated names | text |
 | `preset=` | Budget preset: auto = Adapts parameters to protein/ligand complexity at launch; fast = Quick exploration: 50 × 30 × 3; standard = Balanced: 150 × 80 × 5; thorough = Deep search: 300 × 200 × 10 | one of auto\|fast\|standard\|thorough |
 | `search=` | Search algorithm | one of ga\|fragment\|remc\|diffusion\|auto |
-| `scoring=` | Scoring function used during search and for ranking | one of vina\|drusina\|druseaf\|pignet2 |
+| `scoring=` | Scoring method for the next run | one of vina\|drusina\|drusml1\|pignet2 |
 | `charges=` | Partial-charge model for the receptor and ligand | one of gasteiger\|eem\|qeq\|xtb |
 | `population=` | Poses per population (8–4096) | integer |
 | `generations=` | Generations (Monte Carlo steps) per run (1–10000) | integer |
@@ -1210,7 +1210,7 @@ Dock the active ligand or Ligand Database entries; view and change every docking
 |---|---|---|
 | `preset=` | Budget preset: auto = Adapts parameters to protein/ligand complexity at launch; fast = Quick exploration: 50 × 30 × 3; standard = Balanced: 150 × 80 × 5; thorough = Deep search: 300 × 200 × 10 | one of auto\|fast\|standard\|thorough |
 | `search=` | Search algorithm | one of ga\|fragment\|remc\|diffusion\|auto |
-| `scoring=` | Scoring function used during search and for ranking | one of vina\|drusina\|druseaf\|pignet2 |
+| `scoring=` | Scoring method for the next run | one of vina\|drusina\|drusml1\|pignet2 |
 | `charges=` | Partial-charge model for the receptor and ligand | one of gasteiger\|eem\|qeq\|xtb |
 | `auto-tune=` | Adapt population, generations, runs, grid and local search to the system at launch | on\|off |
 | `population=` | Poses per population (8–4096) | integer |
@@ -1239,10 +1239,12 @@ Dock the active ligand or Ligand Database entries; view and change every docking
 | `torsion-width=` | Amplitude of local torsion perturbations (0–3.1416 rad) | number |
 | `torsion-reset=` | Probability of resetting a torsion to a random angle (0–1) | number |
 | `torsion-scale=` | Scale applied to torsion mutation steps (0–3) | number |
+| `vina-ranking=` | Order Vina poses by energy or by contacts and consensus in a known rigid site | energy\|site (default energy) |
 | `rerank-clusters=` | Top cluster representatives rescored against explicit receptor atoms (0 = off) (0–100) | integer |
 | `rerank-variants=` | Seeded variants refined around each reranked representative (1–32) | integer |
 | `rerank-steps=` | Local-search steps of the rerank refinement (0–200) | integer |
-| `strain=` | Add an MMFF94 strain penalty after docking (not applied with scoring=vina) | on\|off |
+| `pocket-refine=` | Relax the receptor for the top three poses without changing the order. Metal retries failed poses with OpenMM. | metal\|openmm\|off (default metal) |
+| `strain=` | Add an MMFF94 strain penalty after docking (skipped for Vina and DrusML1) | on\|off |
 | `strain-threshold=` | Strain tolerated before penalizing (docked − relaxed MMFF94 energy) (0–100 kcal/mol) | number |
 | `strain-weight=` | Penalty = weight × (strain − threshold) (0–10) | number |
 | `fragment-beam=` | Partial poses kept at each fragment growth step (1–1024) | integer |
@@ -1315,7 +1317,7 @@ Ranked docking poses, per-pose score breakdown, clusters and batch ranking.
 | `sort=` | score (default), cluster = best pose of each cluster, rmsd = closest to the input pose | one of score\|cluster\|rmsd |
 | `cluster=` | Only the poses of this cluster | integer |
 
-**`results show <n>`** — Everything known about one pose: score terms, strain, OpenMM, GFN2-xTB, validity
+**`results show <n>`** — Everything known about one pose: score terms, strain, pocket interaction, GFN2-xTB, validity
 
 | Argument / option | Description | Type, range, default |
 |---|---|---|
@@ -1484,16 +1486,16 @@ refine gfn2 blend=0 update=off
 
 Rescore the current poses with a neural model without moving them.
 
-**`rescore <model>`** — Score every pose with DruseAF (pKd) or PIGNet2 (kcal/mol); that model becomes the active scoring
+**`rescore <model>`** — Recalculate the current pose scores in kcal/mol with DrusML1 or PIGNet2
 
 | Argument / option | Description | Type, range, default |
 |---|---|---|
-| `<model>` | druseaf = DruseAF v4 affinity, pignet2 = physics-informed GNN | one of druseaf\|pignet2 |
+| `<model>` | DrusML1 predicts the relaxed interaction energy. PIGNet2 uses a physics-informed GNN. | one of drusml1\|pignet2 |
 
 Examples:
 
 ```
-rescore druseaf
+rescore drusml1
 rescore pignet2
 ```
 
@@ -1536,7 +1538,8 @@ Virtual screening of a SMILES or SDF library against the selected pocket.
 | `population=` | GA population per ligand (default 50, min 20) | integer |
 | `generations=` | GA generations per ligand (default 30, min 10) | integer |
 | `strain=` | MMFF94 strain penalty on hits (default off) | on\|off |
-| `openmm-top=` | OpenMM-refine the top N hits, 0 = off (default 25) | integer |
+| `pocket-refine=` | Relax the pocket for the leading hits. Metal retries failed poses with OpenMM when available. | metal\|openmm\|off (default metal) |
+| `openmm-top=` | Relax the top N hits with the selected backend, 0 = off (default 25) | integer |
 | `gfn2-top=` | GFN2-xTB single-point energy of the top N hits, 0 = off (default 0) | integer |
 | `admet=` | Predict ADMET properties of the top hits when the models are installed (default on) | on\|off |
 | `top=` | Hits to print (default 20) | integer |
@@ -1573,6 +1576,15 @@ Protein–ligand interactions of a pose: type, residue, atoms and distance.
 | `type=` | Only this interaction type | one of hbond\|hydrophobic\|salt-bridge\|pi-stack\|pi-cation\|halogen\|metal\|ch-pi\|amide-pi\|chalcogen |
 | `all=` | Report every interaction type, not only those the active scoring function accounts for (default off) | on\|off |
 
+**`interactions diagram <file> [pose=N] [ligand=on|off] [all=on|off]`** — Write the 2D interaction diagram of a pose (or the loaded ligand) as PNG, PDF or SVG
+
+| Argument / option | Description | Type, range, default |
+|---|---|---|
+| `<file>` | Output file (.png, .pdf or .svg) | path |
+| `pose=` | Docked pose to analyse, 1-based rank from 'results' (default 1) | integer |
+| `ligand=` | Analyse the loaded ligand where it stands (e.g. the crystal ligand) instead of a docked pose | on\|off |
+| `all=` | Report every interaction type, not only those the active scoring function accounts for (default off) | on\|off |
+
 Examples:
 
 ```
@@ -1580,6 +1592,8 @@ interactions
 interactions pose=3
 interactions type=hbond
 interactions ligand=on all=on
+interactions diagram out/pose1.png
+interactions diagram out/crystal.svg ligand=on all=on
 ```
 
 #### `contacts`
@@ -1685,6 +1699,15 @@ Write poses, results, structures, interactions, analogs and logs to files.
 | `top=` | Write only the N best poses (after cluster filtering) | integer |
 | `cluster-representatives=` | Write only the best pose of each cluster (default off) | on\|off |
 | `protein=` | PDB only: write the protein once, poses as residues of chain X (default off) | on\|off |
+
+**`export drusml1 <file> [top=N] [cluster-representatives=on|off] [reference=off|metal|openmm]`** — Write the Metal input tensors from a rigid docking run. The optional reference calculation relaxes the receptor separately for each pose and records the solver used.
+
+| Argument / option | Description | Type, range, default |
+|---|---|---|
+| `<file>` | Output file (.json) | path |
+| `top=` | Limit the number of poses after cluster filtering | integer |
+| `cluster-representatives=` | Keep only the best pose of each cluster | on\|off (default off) |
+| `reference=` | Include minimized interaction energies in kcal/mol | off\|metal\|openmm (default off) |
 
 **`export results <file> [top=N] [cluster-representatives=on|off]`** — Results table as CSV: score, every term incl. intra-and-other, cluster, validity, refinement
 
@@ -1793,13 +1816,46 @@ Lead optimization: pick a reference, set generation and ADMET options, generate,
 | `pose=` | 1-based pose rank from 'results' (default 1) | integer |
 | `ligand=` | Active ligand or Ligand Database entry name, used without a pose score | text |
 
-**`leadopt set [option=value…]`** — Change generation parameters, property directions and ADMET filters (kept for later runs)
+**`leadopt set [option=value…]`** — Change generation parameters, property directions, hit criteria and ADMET filters (kept for later runs)
 
 | Argument / option | Description | Type, range, default |
 |---|---|---|
 | `count=` | Maximum number of analogs to generate (1–500, default 50) | integer |
 | `similarity=` | Minimum Tanimoto similarity to the reference (0–1, default 0.7) | number |
 | `keep-scaffold=` | Edit R-groups only, never ring atoms (default on) | on\|off |
+| `edits=` | Types of edit, comma-separated: scan (group on aromatic C–H), swap (replace or remove substituents), bioisostere; or all (default all) | text |
+| `groups=` | Groups scan and swap may add: comma-separated ids from 'leadopt groups', or default / all (hydrogen allows removing substituents) | text |
+| `exclude=` | Groups no analog may contain unless the reference does: comma-separated ids from 'leadopt groups', or none (default none) | text |
+| `polarity=` | Polarity direction: -1 less polar … +1 more polar (default 0) | number |
+| `rigidity=` | Rigidity direction: -1 more flexible … +1 more rigid (default 0) | number |
+| `lipophilicity=` | Lipophilicity direction: -1 hydrophilic … +1 lipophilic (default 0) | number |
+| `size=` | Size direction: -1 smaller … +1 larger (default 0) | number |
+| `lipinski=` | Reject analogs violating Lipinski's rule of five (default off) | on\|off |
+| `veber=` | Reject analogs violating Veber's rules (default off) | on\|off |
+| `herg=` | Reject analogs with predicted hERG liability > 0.5 (default off) | on\|off |
+| `cyp=` | Reject analogs with predicted CYP2D6 or CYP3A4 inhibition > 0.5 (default off) | on\|off |
+| `max-logp=` | Reject analogs with logP above this value (default 7) | number |
+| `min-gain=` | Smallest improvement over the reference score that makes a hit, in kcal/mol or pKi (0 = any improvement, default 0.5) | number |
+| `limit-growth=` | Hits may not exceed max-dmw and max-dlogp over the reference (default off) | on\|off |
+| `max-dmw=` | Largest molecular-weight increase of a hit, in Da (default 50) | number |
+| `max-dlogp=` | Largest logP increase of a hit (default 1) | number |
+
+**`leadopt config`** — Show the reference, generation parameters, hit criteria and ADMET filters
+
+**`leadopt groups`** — List the functional groups of the catalogue with the ids 'groups=' and 'exclude=' take, and which are allowed or excluded
+
+**`leadopt defaults`** — Restore every generation parameter, hit criterion and filter to its default
+
+**`leadopt generate [option=value…]`** — Generate property-directed analogs (generation options as in 'leadopt set'); passing analogs go to the Ligand Database
+
+| Argument / option | Description | Type, range, default |
+|---|---|---|
+| `count=` | Maximum number of analogs to generate (1–500, default 50) | integer |
+| `similarity=` | Minimum Tanimoto similarity to the reference (0–1, default 0.7) | number |
+| `keep-scaffold=` | Edit R-groups only, never ring atoms (default on) | on\|off |
+| `edits=` | Types of edit, comma-separated: scan (group on aromatic C–H), swap (replace or remove substituents), bioisostere; or all (default all) | text |
+| `groups=` | Groups scan and swap may add: comma-separated ids from 'leadopt groups', or default / all (hydrogen allows removing substituents) | text |
+| `exclude=` | Groups no analog may contain unless the reference does: comma-separated ids from 'leadopt groups', or none (default none) | text |
 | `polarity=` | Polarity direction: -1 less polar … +1 more polar (default 0) | number |
 | `rigidity=` | Rigidity direction: -1 more flexible … +1 more rigid (default 0) | number |
 | `lipophilicity=` | Lipophilicity direction: -1 hydrophilic … +1 lipophilic (default 0) | number |
@@ -1810,32 +1866,12 @@ Lead optimization: pick a reference, set generation and ADMET options, generate,
 | `cyp=` | Reject analogs with predicted CYP2D6 or CYP3A4 inhibition > 0.5 (default off) | on\|off |
 | `max-logp=` | Reject analogs with logP above this value (default 7) | number |
 
-**`leadopt config`** — Show the reference, generation parameters and ADMET filters
-
-**`leadopt defaults`** — Restore every generation parameter and filter to its default
-
-**`leadopt generate [option=value…]`** — Generate property-directed analogs (options as in 'leadopt set'); passing analogs go to the Ligand Database
-
-| Argument / option | Description | Type, range, default |
-|---|---|---|
-| `count=` | Maximum number of analogs to generate (1–500, default 50) | integer |
-| `similarity=` | Minimum Tanimoto similarity to the reference (0–1, default 0.7) | number |
-| `keep-scaffold=` | Edit R-groups only, never ring atoms (default on) | on\|off |
-| `polarity=` | Polarity direction: -1 less polar … +1 more polar (default 0) | number |
-| `rigidity=` | Rigidity direction: -1 more flexible … +1 more rigid (default 0) | number |
-| `lipophilicity=` | Lipophilicity direction: -1 hydrophilic … +1 lipophilic (default 0) | number |
-| `size=` | Size direction: -1 smaller … +1 larger (default 0) | number |
-| `lipinski=` | Reject analogs violating Lipinski's rule of five (default off) | on\|off |
-| `veber=` | Reject analogs violating Veber's rules (default off) | on\|off |
-| `herg=` | Reject analogs with predicted hERG liability > 0.5 (default off) | on\|off |
-| `cyp=` | Reject analogs with predicted CYP2D6 or CYP3A4 inhibition > 0.5 (default off) | on\|off |
-| `max-logp=` | Reject analogs with logP above this value (default 7) | number |
-
-**`leadopt list [status=all|new|3d|docked|filtered|failed] [top=N]`** — List analogs with status, score and property deltas vs the reference
+**`leadopt list [status=all|new|3d|docked|filtered|failed] [hits=on|off] [top=N]`** — List analogs with status, score and property deltas vs the reference
 
 | Argument / option | Description | Type, range, default |
 |---|---|---|
 | `status=` | Only analogs with this status (default all) | one of all\|new\|3d\|docked\|filtered\|failed |
+| `hits=` | on: only the hits by the current criteria (see 'leadopt set min-gain=') | on\|off |
 | `top=` | Show at most N rows | integer |
 
 **`leadopt show <n>`** — Details of one analog: SMILES, descriptors and deltas, ADMET predictions, docking score
@@ -1864,8 +1900,10 @@ Examples:
 leadopt reference pose=1
 leadopt reference ligand=imatinib
 leadopt set count=25 similarity=0.6 polarity=0.5 herg=on max-logp=5
+leadopt set edits=scan,swap groups=F,Cl,Me,OMe,CF3,H exclude=NO2,Guan
 leadopt generate count=30 keep-scaffold=off
-leadopt list status=docked top=10
+leadopt set min-gain=1 limit-growth=on max-dmw=40
+leadopt list hits=on top=10
 leadopt show 1
 leadopt dock
 leadopt send database
@@ -1940,6 +1978,7 @@ Change the 3D view: render modes, colours, surface, clipping, camera, snapshots.
 | `ligand-mode=` | Render mode of the ligand; auto follows the protein (ball-and-stick under ribbon) | one of ballstick\|space\|wire\|auto |
 | `hydrogens=` | Show hydrogen atoms | on\|off |
 | `lighting=` | Uniform or directional lighting | one of uniform\|directional |
+| `depth-cue=` | Dim atoms behind the view centre so the far side recedes | on\|off |
 | `scheme=` | Colour scheme: element (CPK), ligand-focus (grey protein, gold ligand) or chain | one of element\|ligand-focus\|chain |
 | `surface=` | Show the molecular surface | on\|off |
 | `side-chains=` | Side chains drawn in ribbon mode | one of none\|interacting\|selected\|all |

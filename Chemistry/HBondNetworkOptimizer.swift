@@ -17,11 +17,12 @@ enum HBondNetworkOptimizer {
     // MARK: - Public types
 
     enum MoveableGroupKind: String, Sendable {
-        case rotatableOH   // Ser OG-HG, Thr OG1-HG1, Tyr OH-HH
-        case rotatableSH   // Cys SG-HG
-        case rotatableNH3  // Lys NZ-HZ1/HZ2/HZ3 (3-fold symmetric)
-        case flipAmide     // Asn OD1↔ND2, Gln OE1↔NE2
-        case flipHis       // His ring: reachable tautomers × 2 flip orientations
+        case rotatableOH    // Ser OG-HG, Thr OG1-HG1, Tyr OH-HH
+        case rotatableSH    // Cys SG-HG
+        case rotatableNH3   // Lys NZ-HZ1/HZ2/HZ3 (3-fold symmetric)
+        case flipAmide      // Asn OD1↔ND2, Gln OE1↔NE2
+        case flipHis        // His ring: reachable tautomers × 2 flip orientations
+        case rotatableWater // Retained pocket HOH/WAT: discrete 3D H1/H2 orientations
     }
 
     struct ResidueID: Hashable, Sendable {
@@ -71,6 +72,7 @@ enum HBondNetworkOptimizer {
         var rotatableNH3: Int = 0
         var flipAmide: Int = 0
         var flipHis: Int = 0
+        var rotatableWater: Int = 0
         var cliques: Int = 0
         var singletons: Int = 0
         var largestCliqueSize: Int = 0
@@ -201,8 +203,9 @@ enum HBondNetworkOptimizer {
             case .rotatableOH:  report.rotatableOH += 1
             case .rotatableSH:  report.rotatableSH += 1
             case .rotatableNH3: report.rotatableNH3 += 1
-            case .flipAmide:    report.flipAmide += 1
-            case .flipHis:      report.flipHis += 1
+            case .flipAmide:      report.flipAmide += 1
+            case .flipHis:        report.flipHis += 1
+            case .rotatableWater: report.rotatableWater += 1
             }
         }
         report.cliques = graph.cliques.count
@@ -214,18 +217,22 @@ enum HBondNetworkOptimizer {
 
     // MARK: - Residue grouping
 
+    private static let waterResidueNames: Set<String> = ["HOH", "WAT", "DOD", "H2O"]
+
     private static func groupAtomsByResidue(
         atoms: [Atom]
     ) -> [(ResidueID, [Int])] {
         var map: [ResidueID: [Int]] = [:]
         var order: [ResidueID] = []
         for (index, atom) in atoms.enumerated() {
-            guard !atom.isHetAtom || atom.residueName == "ACE" || atom.residueName == "NME" else { continue }
+            let resUpper = atom.residueName.trimmingCharacters(in: .whitespaces).uppercased()
+            let isIncludedHet = resUpper == "ACE" || resUpper == "NME" || waterResidueNames.contains(resUpper)
+            guard !atom.isHetAtom || isIncludedHet else { continue }
             let key = ResidueID(
                 chainID: atom.chainID,
                 residueSeq: atom.residueSeq,
                 insertionCode: atom.insertionCode.trimmingCharacters(in: .whitespaces),
-                residueName: atom.residueName
+                residueName: resUpper
             )
             if map[key] == nil { order.append(key) }
             map[key, default: []].append(index)
@@ -330,10 +337,18 @@ enum HBondNetworkOptimizer {
                 h1Name: "HE21", h2Name: "HE22"
             )
         case "HIS":
+            // A ring flip would break the observed coordination bond.
+            guard predictionMap[residueID]?.metalBoundAtoms.isEmpty != false else { return [] }
             return makeFlipHis(
                 residueID: residueID, atoms: atoms,
                 nameToIndex: nameToIndex,
                 predictionMap: predictionMap
+            )
+        case "HOH", "WAT", "DOD", "H2O":
+            return makeRotatableWater(
+                residueID: residueID, atoms: atoms,
+                atomIndices: atomIndices,
+                acceptorHash: acceptorHash
             )
         default:
             return []
@@ -640,7 +655,9 @@ enum HBondNetworkOptimizer {
 
         var states: [GroupState] = []
 
-        // Unflipped states first (state 0 is the input tautomer and orientation)
+        // Unflipped states first (state 0 is the input tautomer and orientation).
+        // Neutral HID (δ-tautomer) carries a small 0.4 kcal/mol intrinsic penalty relative
+        // to HIE (ε-tautomer), reflecting the ~4:1 solution preference for HIE.
         let unflippedRing: [String: SIMD3<Float>] = [
             "ND1": nd1Pos, "CD2": cd2Pos, "CE1": ce1Pos, "NE2": ne2Pos,
         ]
@@ -650,10 +667,11 @@ enum HBondNetworkOptimizer {
             if tautomer.he2 { positions["HE2"] = he2Pos }
             if let hi = he1Index { positions["HE1"] = atoms[hi].position }
             if let hi = hd2Index { positions["HD2"] = atoms[hi].position }
+            let tautomerPenalty: Float = (tautomer.hd1 && !tautomer.he2) ? 0.4 : 0.0
             states.append(GroupState(
                 label: tautomer.label,
                 atomPositions: positions,
-                penalty: 0.0,
+                penalty: tautomerPenalty,
                 isFlipped: false
             ))
         }
@@ -664,10 +682,11 @@ enum HBondNetworkOptimizer {
             if tautomer.he2 { positions["HE2"] = he2PosFlipped }
             if let p = he1PosFlipped { positions["HE1"] = p }
             if let p = hd2PosFlipped { positions["HD2"] = p }
+            let tautomerPenalty: Float = (tautomer.hd1 && !tautomer.he2) ? 0.4 : 0.0
             states.append(GroupState(
                 label: "flipped \(tautomer.label)",
                 atomPositions: positions,
-                penalty: 0.5,
+                penalty: 0.5 + tautomerPenalty,
                 isFlipped: true
             ))
         }
@@ -684,6 +703,123 @@ enum HBondNetworkOptimizer {
             residueID: residueID,
             moveableAtomIndices: moveableIndices,
             allAtomIndices: allIndices,
+            states: states
+        )]
+    }
+
+    // MARK: - Rotatable Water (retained pocket HOH / WAT)
+
+    /// Enumerates discrete 3D orientation states for a retained water molecule (O fixed,
+    /// H1 & H2 rotated at ideal geometry: r(O-H) = 0.9572 Å, ∠H-O-H = 104.52°).
+    /// Prioritizes orientations pointing H1/H2 toward pairs of nearby polar acceptors,
+    /// augmented with a compact octahedral/tetrahedral basis so isolated or singly-bridged
+    /// waters always find clash-free H-bond orientations.
+    private static func makeRotatableWater(
+        residueID: ResidueID,
+        atoms: [Atom],
+        atomIndices: [Int],
+        acceptorHash: AcceptorSpatialHash?
+    ) -> [MoveableGroup] {
+        guard let oIdx = atomIndices.first(where: { atoms[$0].element == .O }) else { return [] }
+        let hIndices = atomIndices.filter { atoms[$0].element == .H }
+        guard hIndices.count == 2 else { return [] }
+
+        let h1Idx = hIndices[0]
+        let h2Idx = hIndices[1]
+        let h1Name = atoms[h1Idx].name.trimmingCharacters(in: .whitespaces).uppercased()
+        let h2Name = atoms[h2Idx].name.trimmingCharacters(in: .whitespaces).uppercased()
+        let oPos = atoms[oIdx].position
+
+        let ohLen: Float = 0.9572
+        let hohAngle: Float = 104.52 * .pi / 180.0
+        let cosAngle = cos(hohAngle)
+        let sinAngle = sin(hohAngle)
+
+        func waterPositions(dir1 rawD1: SIMD3<Float>, hint rawHint: SIMD3<Float>) -> (SIMD3<Float>, SIMD3<Float>) {
+            let d1 = normalized(rawD1)
+            var perp = rawHint - simd_dot(rawHint, d1) * d1
+            if simd_length(perp) < 1e-4 {
+                let basis = abs(d1.x) < 0.9 ? SIMD3<Float>(1, 0, 0) : SIMD3<Float>(0, 1, 0)
+                perp = simd_cross(d1, basis)
+            }
+            let u = normalized(perp)
+            let d2 = normalized(d1 * cosAngle + u * sinAngle)
+            return (oPos + d1 * ohLen, oPos + d2 * ohLen)
+        }
+
+        var states: [GroupState] = []
+        // State 0: original orientation
+        states.append(GroupState(
+            label: "original",
+            atomPositions: [h1Name: atoms[h1Idx].position, h2Name: atoms[h2Idx].position],
+            penalty: 0.0,
+            isFlipped: false
+        ))
+
+        let excludeSet = Set(atomIndices)
+        let nearby = acceptorHash?.query(center: oPos, radius: 3.5, excludeIndices: excludeSet)
+            ?? findNearbyAcceptors(center: oPos, radius: 3.5, atoms: atoms, excludeIndices: excludeSet)
+
+        let dirsToAcceptors = nearby.prefix(6).map { normalized($0 - oPos) }
+
+        // Acceptor-directed pair states: H1 aimed at acceptor i, H2 in plane toward acceptor j
+        if dirsToAcceptors.count >= 2 {
+            for i in 0..<dirsToAcceptors.count {
+                for j in 0..<dirsToAcceptors.count where j != i {
+                    let (p1, p2) = waterPositions(dir1: dirsToAcceptors[i], hint: dirsToAcceptors[j])
+                    states.append(GroupState(
+                        label: "hb_\(i)_\(j)",
+                        atomPositions: [h1Name: p1, h2Name: p2],
+                        penalty: 0.0,
+                        isFlipped: false
+                    ))
+                    if states.count >= 16 { break }
+                }
+                if states.count >= 16 { break }
+            }
+        } else if let firstDir = dirsToAcceptors.first {
+            // Single nearby acceptor: aim H1 at acceptor and sample 4 rotations of H2 around O-H1
+            let baseHint = abs(firstDir.x) < 0.9 ? SIMD3<Float>(1, 0, 0) : SIMD3<Float>(0, 1, 0)
+            let (p1Base, p2Base) = waterPositions(dir1: firstDir, hint: baseHint)
+            for k in 0..<4 {
+                let angle = Float(k) * (.pi * 0.5)
+                let p2 = rotatePoint(p2Base, around: oPos, axis: p1Base, angle: angle)
+                states.append(GroupState(
+                    label: "hb_rot_\(k * 90)",
+                    atomPositions: [h1Name: p1Base, h2Name: p2],
+                    penalty: 0.0,
+                    isFlipped: false
+                ))
+            }
+        }
+
+        // Compact 12-orientation octahedral fallback basis (covers 6 axis directions × 2 perpendicular planes)
+        if states.count < 12 {
+            let axes: [SIMD3<Float>] = [
+                SIMD3(1, 0, 0), SIMD3(-1, 0, 0),
+                SIMD3(0, 1, 0), SIMD3(0, -1, 0),
+                SIMD3(0, 0, 1), SIMD3(0, 0, -1),
+            ]
+            for (ai, axis) in axes.enumerated() {
+                let perpA = abs(axis.x) < 0.5 ? SIMD3<Float>(1, 0, 0) : SIMD3<Float>(0, 1, 0)
+                let perpB = simd_cross(axis, perpA)
+                for (pi, hint) in [perpA, perpB].enumerated() {
+                    let (p1, p2) = waterPositions(dir1: axis, hint: hint)
+                    states.append(GroupState(
+                        label: "oct_\(ai)_\(pi)",
+                        atomPositions: [h1Name: p1, h2Name: p2],
+                        penalty: 0.0,
+                        isFlipped: false
+                    ))
+                }
+            }
+        }
+
+        return [MoveableGroup(
+            kind: .rotatableWater,
+            residueID: residueID,
+            moveableAtomIndices: [h1Idx, h2Idx],
+            allAtomIndices: atomIndices,
             states: states
         )]
     }
@@ -721,10 +857,12 @@ enum HBondNetworkOptimizer {
         let stepRad = Float(coarseStep) * .pi / 180.0
         let totalSteps = Int(360.0 / Float(coarseStep))
 
-        // Collect candidate angles
-        var candidateAngles: [Float] = []
+        // Collect candidate angles — always keep angle 0.0 (input orientation) as state 0
+        // so originalScore / deltaEnergy / rotationsOptimized use the true unrotated baseline.
+        var candidateAngles: [Float] = [0.0]
 
         // For each nearby acceptor, compute the dihedral angle that points H toward it
+        var hasAcceptorTarget = false
         for acceptorPos in nearbyAcceptors {
             let toAcceptor = acceptorPos - axisEnd
             let projAcceptor = toAcceptor - simd_dot(toAcceptor, axis) * axis
@@ -740,11 +878,12 @@ enum HBondNetworkOptimizer {
             )
             let angle = atan2(crossVal, cosAngle)
             candidateAngles.append(angle)
+            hasAcceptorTarget = true
         }
 
         // If no acceptors found, sample uniformly
-        if candidateAngles.isEmpty {
-            for step in 0..<totalSteps {
+        if !hasAcceptorTarget {
+            for step in 1..<totalSteps {
                 candidateAngles.append(Float(step) * stepRad)
             }
         } else {
@@ -754,7 +893,7 @@ enum HBondNetworkOptimizer {
             var bestMinDist: Float = -1
             for step in 0..<totalSteps {
                 let testAngle = Float(step) * stepRad
-                let minDist = candidateAngles.map { abs(angleDifference(testAngle, $0)) }.min() ?? .pi
+                let minDist = candidateAngles.dropFirst().map { abs(angleDifference(testAngle, $0)) }.min() ?? .pi
                 if minDist > bestMinDist {
                     bestMinDist = minDist
                     bestFarAngle = testAngle
@@ -1121,11 +1260,189 @@ enum HBondNetworkOptimizer {
         return (result.atoms, result.bonds, report, updatedPredictions)
     }
 
-    // MARK: - GPU Scoring (Batched)
+    // MARK: - Cached GPU State
+
+    private final class GPUContext: @unchecked Sendable {
+        let queue: MTLCommandQueue
+        let pipeline: MTLComputePipelineState
+        let scratchLock = NSLock()
+        var candidateBuf: MTLBuffer?
+        var envBuf: MTLBuffer?
+        var scoreBuf: MTLBuffer?
+        var cellStartBuf: MTLBuffer?
+        var cellCountBuf: MTLBuffer?
+
+        init(queue: MTLCommandQueue, pipeline: MTLComputePipelineState) {
+            self.queue = queue
+            self.pipeline = pipeline
+        }
+
+        func ensureBuffer(_ slot: inout MTLBuffer?, device: MTLDevice, minBytes: Int) -> MTLBuffer? {
+            let needed = max(minBytes, 64)
+            if let existing = slot, existing.length >= needed { return existing }
+            let grown = max(needed, (slot?.length ?? 0) * 2)
+            let buf = device.makeBuffer(length: grown, options: .storageModeShared)
+            slot = buf
+            return buf
+        }
+    }
+
+    private static let gpuCacheLock = NSLock()
+    private nonisolated(unsafe) static var gpuContextCache: [UInt64: GPUContext] = [:]
+
+    private static func gpuContext(for device: MTLDevice) -> GPUContext? {
+        let key = device.registryID
+        gpuCacheLock.lock()
+        defer { gpuCacheLock.unlock() }
+        if let cached = gpuContextCache[key] {
+            return cached
+        }
+        guard let commandQueue = device.makeCommandQueue(),
+              let library = device.makeDefaultLibrary(),
+              let function = library.makeFunction(name: "scoreHBondCandidates"),
+              let pipeline = try? device.makeComputePipelineState(function: function) else {
+            return nil
+        }
+        let ctx = GPUContext(queue: commandQueue, pipeline: pipeline)
+        gpuContextCache[key] = ctx
+        return ctx
+    }
+
+    // MARK: - Element & Donor/Acceptor Classification
+
+    /// Infers element from PDB atom name when an atom index is not directly mapped
+    /// (e.g. a transferred His proton or ring atom). Properly classifies C/N/O/S/H.
+    private static func inferElement(fromAtomName rawName: String) -> Element {
+        let name = rawName.trimmingCharacters(in: .whitespaces).uppercased()
+        if name.hasPrefix("H") || (name.first?.isNumber == true && name.dropFirst().hasPrefix("H")) {
+            return .H
+        }
+        if name.hasPrefix("C") { return .C }
+        if name.hasPrefix("N") { return .N }
+        if name.hasPrefix("O") { return .O }
+        if name.hasPrefix("S") { return .S }
+        return .C
+    }
+
+    /// True if a hydrogen candidate in a moveable group is polar (bonded to N, O, or S).
+    /// Nonpolar C-H hydrogens (such as His HE1 and HD2) return false.
+    private static func isPolarCandidateHydrogen(atomName: String, groupKind: MoveableGroupKind) -> Bool {
+        if groupKind == .flipHis {
+            // Only ND1-HD1 and NE2-HE2 are polar; CE1-HE1 and CD2-HD2 are C-H
+            return atomName == "HD1" || atomName == "HE2"
+        }
+        return true
+    }
+
+    /// Computes exact H-bond donor/acceptor flags for a candidate atom in a moveable group state.
+    private static func candidateFlags(
+        element: Element,
+        atomName: String,
+        group: MoveableGroup,
+        state: GroupState,
+        formalCharge: Int32
+    ) -> UInt32 {
+        var flags: UInt32 = 0
+        switch element {
+        case .H:
+            flags |= UInt32(HBNET_FLAG_HYDROGEN)
+            if isPolarCandidateHydrogen(atomName: atomName, groupKind: group.kind) {
+                flags |= UInt32(HBNET_FLAG_DONOR)
+            }
+        case .N:
+            switch group.kind {
+            case .flipHis:
+                // Only the unprotonated imidazole N has an available lone pair.
+                if atomName == "ND1" {
+                    if state.atomPositions["HD1"] == nil {
+                        flags |= UInt32(HBNET_FLAG_ACCEPTOR)
+                    } else {
+                        flags |= UInt32(HBNET_FLAG_DONOR)
+                    }
+                } else if atomName == "NE2" {
+                    if state.atomPositions["HE2"] == nil {
+                        flags |= UInt32(HBNET_FLAG_ACCEPTOR)
+                    } else {
+                        flags |= UInt32(HBNET_FLAG_DONOR)
+                    }
+                }
+            case .flipAmide:
+                // Amide NH2 (Asn ND2, Gln NE2) has a conjugated planar lone pair — donor only.
+                flags |= UInt32(HBNET_FLAG_DONOR)
+            case .rotatableNH3:
+                // Protonated Lys NZ has no lone pair; neutral NH2 has one.
+                flags |= UInt32(HBNET_FLAG_DONOR)
+                if formalCharge == 0 {
+                    flags |= UInt32(HBNET_FLAG_ACCEPTOR)
+                }
+            default:
+                if formalCharge <= 0 {
+                    flags |= UInt32(HBNET_FLAG_ACCEPTOR)
+                }
+            }
+        case .O:
+            flags |= UInt32(HBNET_FLAG_ACCEPTOR)
+        case .S:
+            flags |= UInt32(HBNET_FLAG_ACCEPTOR)
+        default:
+            break
+        }
+        if formalCharge != 0 {
+            flags |= UInt32(HBNET_FLAG_CHARGED)
+        }
+        return flags
+    }
+
+    /// Builds `HBondCandidateAtom` array for a single `(group, state)`.
+    private static func buildCandidates(
+        for group: MoveableGroup,
+        state: GroupState,
+        atoms: [Atom],
+        residueId: Int32 = -1
+    ) -> [HBondCandidateAtom] {
+        var candidates: [HBondCandidateAtom] = []
+        candidates.reserveCapacity(state.atomPositions.count)
+        for (atomName, position) in state.atomPositions {
+            let atomIndex = group.moveableAtomIndices.first { idx in
+                atoms[idx].name.trimmingCharacters(in: .whitespaces).uppercased() == atomName
+            }
+            let element: Element
+            let formalCharge: Int32
+            if let idx = atomIndex {
+                element = atoms[idx].element
+                formalCharge = Int32(atoms[idx].formalCharge)
+            } else {
+                element = inferElement(fromAtomName: atomName)
+                formalCharge = 0
+            }
+
+            let flags = candidateFlags(
+                element: element,
+                atomName: atomName,
+                group: group,
+                state: state,
+                formalCharge: formalCharge
+            )
+
+            candidates.append(HBondCandidateAtom(
+                position: position,
+                vdwRadius: element.vdwRadius,
+                flags: flags,
+                formalCharge: formalCharge,
+                residueId: residueId,
+                _pad1: 0
+            ))
+        }
+        return candidates
+    }
+
+    // MARK: - GPU Scoring (Batched Spatial Grid)
 
     /// Batched GPU scoring: pre-computes ALL candidates from ALL groups/states into a
-    /// single flat array, dispatches ONE Metal kernel, then partitions scores back.
-    /// This eliminates ~2500 individual command buffer dispatches (the main bottleneck).
+    /// single flat array, packs non-moveable environment atoms into a uniform 3D spatial
+    /// cell grid (cellSize >= maxSumRadii + 1.0 Å), tags same-residue atoms with a dense
+    /// residueId (eliminating the O(N_cand × N_env) exclude bitmask), dispatches ONE Metal
+    /// kernel that visits only 3×3×3 neighbor cells per candidate, then partitions scores back.
     private static func optimizeWithGPU(
         graph: ConflictGraph,
         atoms: [Atom],
@@ -1133,29 +1450,60 @@ enum HBondNetworkOptimizer {
         device: MTLDevice,
         report: inout NetworkReport
     ) -> [Int] {
-        guard let commandQueue = device.makeCommandQueue(),
-              let library = device.makeDefaultLibrary(),
-              let function = library.makeFunction(name: "scoreHBondCandidates"),
-              let pipeline = try? device.makeComputePipelineState(function: function) else {
+        guard let ctx = gpuContext(for: device) else {
             return optimizeOnCPU(graph: graph, atoms: atoms, bonds: bonds, report: &report)
         }
 
-        // Build environment atoms (all non-moveable protein atoms)
-        let moveableIndices = Set(graph.groups.flatMap(\.moveableAtomIndices))
-        let envAtomData = buildEnvironmentAtoms(atoms: atoms, excludeIndices: moveableIndices)
+        let adjacency = buildBondAdjacency(atoms: atoms, bonds: bonds)
 
-        guard !envAtomData.isEmpty else {
-            return optimizeOnCPU(graph: graph, atoms: atoms, bonds: bonds, report: &report)
+        // Mark moveable atoms with a flat boolean array (O(1) lookup, no hashing).
+        var isMoveable = [Bool](repeating: false, count: atoms.count)
+        for group in graph.groups {
+            for idx in group.moveableAtomIndices where idx < atoms.count {
+                isMoveable[idx] = true
+            }
         }
 
-        let numEnv = envAtomData.count
-        let maskStride = (numEnv + 31) / 32
-        let envIndexByAtom = environmentIndexMap(atomCount: atoms.count, excludeIndices: moveableIndices)
+        // Assign dense residueId per moveable group's ResidueID and tag every same-residue
+        // atom in group.allAtomIndices (exact match to findSameResidueEnvIndices).
+        struct GroupResidueKey: Hashable {
+            let chainID: String
+            let residueSeq: Int
+            let insertionCode: String
+        }
+        var resKeyToId: [GroupResidueKey: Int32] = [:]
+        resKeyToId.reserveCapacity(graph.groups.count)
+        var groupResidueIds = [Int32](repeating: -1, count: graph.groups.count)
+        var atomResidueTag = [Int32](repeating: -1, count: atoms.count)
+
+        for (gi, group) in graph.groups.enumerated() {
+            let key = GroupResidueKey(
+                chainID: group.residueID.chainID,
+                residueSeq: group.residueID.residueSeq,
+                insertionCode: group.residueID.insertionCode
+            )
+            let rid: Int32
+            if let existing = resKeyToId[key] {
+                rid = existing
+            } else {
+                rid = Int32(resKeyToId.count)
+                resKeyToId[key] = rid
+            }
+            groupResidueIds[gi] = rid
+            let chain = group.residueID.chainID
+            let seq = group.residueID.residueSeq
+            for idx in group.allAtomIndices where idx < atoms.count {
+                if atoms[idx].chainID == chain && atoms[idx].residueSeq == seq {
+                    atomResidueTag[idx] = rid
+                }
+            }
+        }
 
         // --- Phase A: Pre-compute ALL candidates from ALL group-state combos into flat arrays ---
         var allCandidates: [HBondCandidateAtom] = []
-        var allExcludeMask: [UInt32] = []
-        // Track (groupIndex, stateIndex, startOffset, count) for each group-state combo
+        var candidatesByGroupState: [[[HBondCandidateAtom]]] = []
+        candidatesByGroupState.reserveCapacity(graph.groups.count)
+
         struct BatchSlice {
             let groupIndex: Int
             let stateIndex: Int
@@ -1163,61 +1511,24 @@ enum HBondNetworkOptimizer {
             let count: Int
         }
         var slices: [BatchSlice] = []
+        var candMin = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+        var candMax = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
+        var maxCandRad: Float = 0
 
         for (gi, group) in graph.groups.enumerated() {
-            // Same-residue exclusion mask, identical for every candidate of this group
-            var groupMaskWords = [UInt32](repeating: 0, count: maskStride)
-            for ei in findSameResidueEnvIndices(group: group, atoms: atoms, envIndexByAtom: envIndexByAtom) {
-                groupMaskWords[ei / 32] |= (1 << (ei & 31))
-            }
+            let rid = groupResidueIds[gi]
+            var perStateCandidates: [[HBondCandidateAtom]] = []
+            perStateCandidates.reserveCapacity(group.states.count)
 
             for (si, state) in group.states.enumerated() {
                 let startOffset = allCandidates.count
-                var candidatesForState: [HBondCandidateAtom] = []
+                let candidatesForState = buildCandidates(for: group, state: state, atoms: atoms, residueId: rid)
+                perStateCandidates.append(candidatesForState)
 
-                for (atomName, position) in state.atomPositions {
-                    let atomIndex = group.moveableAtomIndices.first { idx in
-                        atoms[idx].name.trimmingCharacters(in: .whitespaces).uppercased() == atomName
-                    }
-
-                    let element: Element
-                    let formalCharge: Int32
-                    if let idx = atomIndex {
-                        element = atoms[idx].element
-                        formalCharge = Int32(atoms[idx].formalCharge)
-                    } else {
-                        element = atomName.hasPrefix("H") ? .H : (atomName.hasPrefix("N") ? .N : .O)
-                        formalCharge = 0
-                    }
-
-                    var flags: UInt32 = 0
-                    if element == .H {
-                        flags |= UInt32(HBNET_FLAG_HYDROGEN)
-                        flags |= UInt32(HBNET_FLAG_DONOR)
-                    } else if element == .N {
-                        flags |= UInt32(HBNET_FLAG_DONOR)
-                        flags |= UInt32(HBNET_FLAG_ACCEPTOR)
-                    } else if element == .O {
-                        flags |= UInt32(HBNET_FLAG_ACCEPTOR)
-                    } else if element == .S {
-                        flags |= UInt32(HBNET_FLAG_ACCEPTOR)
-                    }
-                    if formalCharge != 0 {
-                        flags |= UInt32(HBNET_FLAG_CHARGED)
-                    }
-
-                    candidatesForState.append(HBondCandidateAtom(
-                        position: position,
-                        vdwRadius: element.vdwRadius,
-                        flags: flags,
-                        formalCharge: formalCharge,
-                        _pad0: 0, _pad1: 0
-                    ))
-                }
-
-                // Exclusion mask rows for these candidates
-                for _ in 0..<candidatesForState.count {
-                    allExcludeMask.append(contentsOf: groupMaskWords)
+                for c in candidatesForState {
+                    candMin = simd_min(candMin, c.position)
+                    candMax = simd_max(candMax, c.position)
+                    if c.vdwRadius > maxCandRad { maxCandRad = c.vdwRadius }
                 }
 
                 slices.append(BatchSlice(
@@ -1228,11 +1539,95 @@ enum HBondNetworkOptimizer {
                 ))
                 allCandidates.append(contentsOf: candidatesForState)
             }
+            candidatesByGroupState.append(perStateCandidates)
         }
 
         let totalCandidates = allCandidates.count
         guard totalCandidates > 0 else {
             return optimizeOnCPU(graph: graph, atoms: atoms, bonds: bonds, report: &report)
+        }
+
+        // Collect all non-moveable environment atoms within the global candidate AABB + max cutoff.
+        // Max possible interaction distance is maxCandRad + maxEnvRad(2.75) + 1.0 <= 5.6 Å.
+        let aabbMargin: Float = maxCandRad + 3.8
+        let boxMin = candMin - SIMD3<Float>(repeating: aabbMargin)
+        let boxMax = candMax + SIMD3<Float>(repeating: aabbMargin)
+
+        var rawEnvAtoms: [HBondEnvAtom] = []
+        rawEnvAtoms.reserveCapacity(atoms.count)
+        var maxEnvRad: Float = 0
+
+        for index in 0..<atoms.count {
+            if isMoveable[index] { continue }
+            let atom = atoms[index]
+            let p = atom.position
+            if p.x < boxMin.x || p.x > boxMax.x ||
+               p.y < boxMin.y || p.y > boxMax.y ||
+               p.z < boxMin.z || p.z > boxMax.z {
+                continue
+            }
+            let rad = atom.element.vdwRadius
+            if rad > maxEnvRad { maxEnvRad = rad }
+            let flags = environmentAtomFlags(atomIndex: index, atoms: atoms, adjacency: adjacency)
+            rawEnvAtoms.append(HBondEnvAtom(
+                position: p,
+                vdwRadius: rad,
+                flags: flags,
+                formalCharge: Int32(atom.formalCharge),
+                residueId: atomResidueTag[index],
+                _pad1: 0
+            ))
+        }
+
+        guard !rawEnvAtoms.isEmpty else {
+            return optimizeOnCPU(graph: graph, atoms: atoms, bonds: bonds, report: &report)
+        }
+
+        // Build compact uniform 3D spatial cell grid (cellSize >= maxCandRad + maxEnvRad + 1.05 Å)
+        // so a 3×3×3 stencil around any candidate is guaranteed to visit every interacting env atom.
+        var cellSize: Float = max(4.5, maxCandRad + maxEnvRad + 1.05)
+        let gridOrigin = boxMin
+        let extent = boxMax - boxMin
+        // Cap total cells at 2,000,000 for sparse/outlier coordinates (larger cellSize keeps 3×3×3 exact).
+        let maxCells: Double = 2_000_000
+        let rawVol = Double(max(extent.x, 1)) * Double(max(extent.y, 1)) * Double(max(extent.z, 1))
+        if rawVol / pow(Double(cellSize), 3) > maxCells {
+            cellSize = max(cellSize, Float(cbrt(rawVol / maxCells)) * 1.05)
+        }
+        let invCellSize: Float = 1.0 / cellSize
+        let nx = max(1, Int(ceilf(extent.x * invCellSize)))
+        let ny = max(1, Int(ceilf(extent.y * invCellSize)))
+        let nz = max(1, Int(ceilf(extent.z * invCellSize)))
+        let numCells = nx * ny * nz
+        let numEnv = rawEnvAtoms.count
+
+        // Counting sort rawEnvAtoms by cell index (O(numEnv + numCells))
+        var cellCounts = [UInt32](repeating: 0, count: numCells)
+        var atomCell = [Int](repeating: 0, count: numEnv)
+        for i in 0..<numEnv {
+            let rel = (rawEnvAtoms[i].position - gridOrigin) * invCellSize
+            let cx = min(nx - 1, max(0, Int(floorf(rel.x))))
+            let cy = min(ny - 1, max(0, Int(floorf(rel.y))))
+            let cz = min(nz - 1, max(0, Int(floorf(rel.z))))
+            let ci = (cz * ny + cy) * nx + cx
+            atomCell[i] = ci
+            cellCounts[ci] &+= 1
+        }
+
+        var cellStarts = [UInt32](repeating: 0, count: numCells)
+        var running: UInt32 = 0
+        for c in 0..<numCells {
+            cellStarts[c] = running
+            running &+= cellCounts[c]
+        }
+
+        var cursor = cellStarts
+        var sortedEnvAtoms = [HBondEnvAtom](repeating: rawEnvAtoms[0], count: numEnv)
+        for i in 0..<numEnv {
+            let ci = atomCell[i]
+            let dst = Int(cursor[ci])
+            sortedEnvAtoms[dst] = rawEnvAtoms[i]
+            cursor[ci] = UInt32(dst + 1)
         }
 
         // --- Phase B: Single GPU dispatch for ALL candidates ---
@@ -1244,42 +1639,55 @@ enum HBondNetworkOptimizer {
             minRegHBGap: 0.6,
             minChargedHBGap: 0.8,
             badBumpGapCut: 0.4,
-            gapScale: 0.25
+            gapScale: 0.25,
+            gridOrigin: gridOrigin,
+            invCellSize: invCellSize,
+            gridDims: SIMD3<UInt32>(UInt32(nx), UInt32(ny), UInt32(nz)),
+            numCells: UInt32(numCells)
         )
 
-        guard let candidateBuf = device.makeBuffer(
-                bytes: &allCandidates,
-                length: totalCandidates * MemoryLayout<HBondCandidateAtom>.stride,
-                options: .storageModeShared),
-              let envBuf = device.makeBuffer(
-                bytes: envAtomData,
-                length: numEnv * MemoryLayout<HBondEnvAtom>.stride,
-                options: .storageModeShared),
-              let scoreBuf = device.makeBuffer(
-                length: totalCandidates * MemoryLayout<HBondAtomScore>.stride,
-                options: .storageModeShared),
-              let paramBuf = device.makeBuffer(
-                bytes: &params,
-                length: MemoryLayout<HBondScoringParams>.stride,
-                options: .storageModeShared),
-              let maskBuf = device.makeBuffer(
-                bytes: &allExcludeMask,
-                length: allExcludeMask.count * MemoryLayout<UInt32>.stride,
-                options: .storageModeShared),
-              let cmdBuf = commandQueue.makeCommandBuffer(),
+        let candBytes = totalCandidates * MemoryLayout<HBondCandidateAtom>.stride
+        let envBytes = numEnv * MemoryLayout<HBondEnvAtom>.stride
+        let scoreBytes = totalCandidates * MemoryLayout<HBondAtomScore>.stride
+        let cellBytes = numCells * MemoryLayout<UInt32>.stride
+
+        ctx.scratchLock.lock()
+        defer { ctx.scratchLock.unlock() }
+
+        guard let candidateBuf = ctx.ensureBuffer(&ctx.candidateBuf, device: device, minBytes: candBytes),
+              let envBuf = ctx.ensureBuffer(&ctx.envBuf, device: device, minBytes: envBytes),
+              let scoreBuf = ctx.ensureBuffer(&ctx.scoreBuf, device: device, minBytes: scoreBytes),
+              let cellStartBuf = ctx.ensureBuffer(&ctx.cellStartBuf, device: device, minBytes: cellBytes),
+              let cellCountBuf = ctx.ensureBuffer(&ctx.cellCountBuf, device: device, minBytes: cellBytes),
+              let cmdBuf = ctx.queue.makeCommandBuffer(),
               let enc = cmdBuf.makeComputeCommandEncoder() else {
-            // CPU fallback: score all group-states on CPU
             return optimizeOnCPU(graph: graph, atoms: atoms, bonds: bonds, report: &report)
         }
 
-        enc.setComputePipelineState(pipeline)
+        allCandidates.withUnsafeBytes { raw in
+            if let base = raw.baseAddress { memcpy(candidateBuf.contents(), base, candBytes) }
+        }
+        sortedEnvAtoms.withUnsafeBytes { raw in
+            if let base = raw.baseAddress { memcpy(envBuf.contents(), base, envBytes) }
+        }
+        cellStarts.withUnsafeBytes { raw in
+            if let base = raw.baseAddress { memcpy(cellStartBuf.contents(), base, cellBytes) }
+        }
+        cellCounts.withUnsafeBytes { raw in
+            if let base = raw.baseAddress { memcpy(cellCountBuf.contents(), base, cellBytes) }
+        }
+
+        enc.setComputePipelineState(ctx.pipeline)
         enc.setBuffer(candidateBuf, offset: 0, index: 0)
         enc.setBuffer(envBuf, offset: 0, index: 1)
         enc.setBuffer(scoreBuf, offset: 0, index: 2)
-        enc.setBuffer(paramBuf, offset: 0, index: 3)
-        enc.setBuffer(maskBuf, offset: 0, index: 4)
+        enc.setBytes(&params, length: MemoryLayout<HBondScoringParams>.stride, index: 3)
+        enc.setBuffer(cellStartBuf, offset: 0, index: 4)
+        enc.setBuffer(cellCountBuf, offset: 0, index: 5)
 
-        let threadgroupSize = min(totalCandidates, pipeline.maxTotalThreadsPerThreadgroup)
+        // Cap threadgroup size at 128 (4 SIMD groups) so candidates distribute across all
+        // Apple Silicon GPU cores instead of collapsing into 1 threadgroup for <=1024 candidates.
+        let threadgroupSize = min(128, ctx.pipeline.maxTotalThreadsPerThreadgroup)
         let threadgroupCount = (totalCandidates + threadgroupSize - 1) / threadgroupSize
         enc.dispatchThreadgroups(
             MTLSize(width: threadgroupCount, height: 1, depth: 1),
@@ -1288,6 +1696,9 @@ enum HBondNetworkOptimizer {
         enc.endEncoding()
         cmdBuf.commit()
         cmdBuf.waitUntilCompleted()
+        guard cmdBuf.status == .completed else {
+            return optimizeOnCPU(graph: graph, atoms: atoms, bonds: bonds, report: &report)
+        }
 
         // --- Phase C: Partition output scores back by (group, state) offsets ---
         let scorePtr = scoreBuf.contents().bindMemory(to: HBondAtomScore.self, capacity: totalCandidates)
@@ -1304,7 +1715,9 @@ enum HBondNetworkOptimizer {
 
         // Score pairwise interactions for clique members
         let pairwiseScores = scorePairwiseInteractions(
-            graph: graph, atoms: atoms, groupStateScores: &groupStateScores
+            graph: graph,
+            candidatesByGroupState: candidatesByGroupState,
+            groupStateScores: &groupStateScores
         )
 
         // Optimize: singletons pick their best, cliques use greedy/SA
@@ -1324,54 +1737,40 @@ enum HBondNetworkOptimizer {
         bonds: [Bond],
         report: inout NetworkReport
     ) -> [Int] {
+        let adjacency = buildBondAdjacency(atoms: atoms, bonds: bonds)
         let moveableIndices = Set(graph.groups.flatMap(\.moveableAtomIndices))
-        let envAtoms = buildEnvironmentAtoms(atoms: atoms, excludeIndices: moveableIndices)
-        let envIndexByAtom = environmentIndexMap(atomCount: atoms.count, excludeIndices: moveableIndices)
+        let (envAtoms, envIndexByAtom) = buildFilteredEnvironmentAtoms(
+            atoms: atoms,
+            adjacency: adjacency,
+            graph: graph,
+            excludeIndices: moveableIndices
+        )
 
         var groupStateScores: [[Float]] = []
+        var candidatesByGroupState: [[[HBondCandidateAtom]]] = []
+        candidatesByGroupState.reserveCapacity(graph.groups.count)
+
         let params = HBondScoringParams(
             numCandidates: 0, numEnvAtoms: UInt32(envAtoms.count),
             bumpWeight: 10.0, hbondWeight: 4.0,
             minRegHBGap: 0.6, minChargedHBGap: 0.8,
-            badBumpGapCut: 0.4, gapScale: 0.25
+            badBumpGapCut: 0.4, gapScale: 0.25,
+            gridOrigin: .zero, invCellSize: 0,
+            gridDims: .zero, numCells: 0
         )
 
         for group in graph.groups {
             var stateScores: [Float] = []
+            var perStateCandidates: [[HBondCandidateAtom]] = []
             let sameResIndices = findSameResidueEnvIndices(
                 group: group, atoms: atoms, envIndexByAtom: envIndexByAtom
             )
 
             for state in group.states {
-                var candidates: [HBondCandidateAtom] = []
-                for (atomName, position) in state.atomPositions {
-                    let atomIndex = group.moveableAtomIndices.first { idx in
-                        atoms[idx].name.trimmingCharacters(in: .whitespaces).uppercased() == atomName
-                    }
-                    let element: Element
-                    let formalCharge: Int32
-                    if let idx = atomIndex {
-                        element = atoms[idx].element
-                        formalCharge = Int32(atoms[idx].formalCharge)
-                    } else {
-                        element = atomName.hasPrefix("H") ? .H : (atomName.hasPrefix("N") ? .N : .O)
-                        formalCharge = 0
-                    }
+                let candidates = buildCandidates(for: group, state: state, atoms: atoms)
+                perStateCandidates.append(candidates)
 
-                    var flags: UInt32 = 0
-                    if element == .H { flags |= UInt32(HBNET_FLAG_HYDROGEN) | UInt32(HBNET_FLAG_DONOR) }
-                    else if element == .N { flags |= UInt32(HBNET_FLAG_DONOR) | UInt32(HBNET_FLAG_ACCEPTOR) }
-                    else if element == .O { flags |= UInt32(HBNET_FLAG_ACCEPTOR) }
-                    else if element == .S { flags |= UInt32(HBNET_FLAG_ACCEPTOR) }
-                    if formalCharge != 0 { flags |= UInt32(HBNET_FLAG_CHARGED) }
-
-                    candidates.append(HBondCandidateAtom(
-                        position: position, vdwRadius: element.vdwRadius,
-                        flags: flags, formalCharge: formalCharge, _pad0: 0, _pad1: 0
-                    ))
-                }
-
-                let maskStride = (envAtoms.count + 31) / 32
+                let maskStride = max(1, (envAtoms.count + 31) / 32)
                 var excludeMask = [UInt32](repeating: 0, count: candidates.count * maskStride)
                 for ci in 0..<candidates.count {
                     for ei in sameResIndices {
@@ -1386,10 +1785,13 @@ enum HBondNetworkOptimizer {
                 stateScores.append(score - state.penalty)
             }
             groupStateScores.append(stateScores)
+            candidatesByGroupState.append(perStateCandidates)
         }
 
         let pairwiseScores = scorePairwiseInteractions(
-            graph: graph, atoms: atoms, groupStateScores: &groupStateScores
+            graph: graph,
+            candidatesByGroupState: candidatesByGroupState,
+            groupStateScores: &groupStateScores
         )
 
         return optimizeStates(
@@ -1406,7 +1808,7 @@ enum HBondNetworkOptimizer {
         params: HBondScoringParams,
         excludeMask: [UInt32]
     ) -> Float {
-        let maskStride = (envAtoms.count + 31) / 32
+        let maskStride = max(1, (envAtoms.count + 31) / 32)
         var totalScore: Float = 0
 
         for (ci, candidate) in candidates.enumerated() {
@@ -1414,7 +1816,6 @@ enum HBondNetworkOptimizer {
             let cRad = candidate.vdwRadius
             let cIsDonor = (candidate.flags & UInt32(HBNET_FLAG_DONOR)) != 0
             let cIsAcceptor = (candidate.flags & UInt32(HBNET_FLAG_ACCEPTOR)) != 0
-            let cIsHydrogen = (candidate.flags & UInt32(HBNET_FLAG_HYDROGEN)) != 0
             let cIsCharged = (candidate.flags & UInt32(HBNET_FLAG_CHARGED)) != 0
             let cCharge = candidate.formalCharge
 
@@ -1434,8 +1835,7 @@ enum HBondNetworkOptimizer {
                 let eCharge = envAtom.formalCharge
 
                 var isaHB = false
-                if (cIsDonor && eIsAcceptor) || (cIsAcceptor && eIsDonor) ||
-                   (cIsHydrogen && eIsAcceptor) {
+                if (cIsDonor && eIsAcceptor) || (cIsAcceptor && eIsDonor) {
                     let sameSign = (cCharge > 0 && eCharge > 0) || (cCharge < 0 && eCharge < 0)
                     if !sameSign { isaHB = true }
                 }
@@ -1464,56 +1864,158 @@ enum HBondNetworkOptimizer {
         return totalScore
     }
 
-    // MARK: - Environment atoms
+    // MARK: - Environment atoms (with spatial filtering & chemically accurate flags)
 
-    private static func buildEnvironmentAtoms(
+    /// Computes chemically accurate H-bond donor/acceptor flags for a fixed environment atom.
+    /// - Only polar hydrogens (bonded to N, O, or S — never C-H) receive `HBNET_FLAG_DONOR`.
+    /// - Only atoms with an actual available lone pair receive `HBNET_FLAG_ACCEPTOR`
+    ///   (excludes protonated LYS NZ, ARG guanidinium, backbone amide N, ASN ND2 / GLN NE2 /
+    ///   TRP NE1, and protonated HIS ND1/NE2).
+    private static func environmentAtomFlags(
+        atomIndex: Int,
         atoms: [Atom],
+        adjacency: [[Int]]
+    ) -> UInt32 {
+        let atom = atoms[atomIndex]
+        let neighbors = atomIndex < adjacency.count ? adjacency[atomIndex] : []
+        let atomName = atom.name.trimmingCharacters(in: .whitespaces).uppercased()
+        let resName = atom.residueName.trimmingCharacters(in: .whitespaces).uppercased()
+
+        var flags: UInt32 = 0
+        switch atom.element {
+        case .H:
+            flags |= UInt32(HBNET_FLAG_HYDROGEN)
+            let bondedToPolar = neighbors.contains { nb in
+                let el = atoms[nb].element
+                return el == .N || el == .O || el == .S
+            }
+            if bondedToPolar {
+                flags |= UInt32(HBNET_FLAG_DONOR)
+            }
+        case .N:
+            let attachedHs = neighbors.filter { atoms[$0].element == .H }.count
+            if attachedHs > 0 {
+                flags |= UInt32(HBNET_FLAG_DONOR)
+            }
+            // Determine whether this nitrogen actually carries a free lone pair
+            let hasLonePair: Bool
+            if atom.formalCharge > 0 {
+                hasLonePair = false
+            } else if resName == "ARG" && (atomName == "NE" || atomName == "NH1" || atomName == "NH2") {
+                hasLonePair = false
+            } else if resName == "LYS" && atomName == "NZ" {
+                hasLonePair = (attachedHs <= 2)
+            } else if atomName == "N" {
+                // Backbone peptide amide N is conjugated (no lone pair); only neutral free N-term NH2 accepts
+                let bondedHeavy = neighbors.filter { atoms[$0].element != .H }.count
+                hasLonePair = (bondedHeavy <= 1 && attachedHs <= 2)
+            } else if (resName == "ASN" && atomName == "ND2") ||
+                      (resName == "GLN" && atomName == "NE2") ||
+                      (resName == "TRP" && atomName == "NE1") {
+                hasLonePair = false
+            } else if resName == "HIS" && (atomName == "ND1" || atomName == "NE2") {
+                hasLonePair = (attachedHs == 0)
+            } else {
+                // Generic heteroatom / cofactor N: acceptor if uncharged and degree <= 3 without H (or neutral amine)
+                hasLonePair = (neighbors.count <= 3 && attachedHs == 0)
+            }
+            if hasLonePair {
+                flags |= UInt32(HBNET_FLAG_ACCEPTOR)
+            }
+        case .O:
+            flags |= UInt32(HBNET_FLAG_ACCEPTOR)
+            if neighbors.contains(where: { atoms[$0].element == .H }) {
+                flags |= UInt32(HBNET_FLAG_DONOR)
+            }
+        case .S:
+            flags |= UInt32(HBNET_FLAG_ACCEPTOR)
+            if neighbors.contains(where: { atoms[$0].element == .H }) {
+                flags |= UInt32(HBNET_FLAG_DONOR)
+            }
+        default:
+            break
+        }
+        if atom.formalCharge != 0 {
+            flags |= UInt32(HBNET_FLAG_CHARGED)
+        }
+        return flags
+    }
+
+    /// Builds environment atoms filtered to those within `5.0 Å` of at least one moveable
+    /// group's bounding sphere (all atom pairs beyond `sumRadii + 1.0 <= 4.8 Å` have zero score).
+    private static func buildFilteredEnvironmentAtoms(
+        atoms: [Atom],
+        adjacency: [[Int]],
+        graph: ConflictGraph,
         excludeIndices: Set<Int>
-    ) -> [HBondEnvAtom] {
+    ) -> (envAtoms: [HBondEnvAtom], envIndexByAtom: [Int]) {
+        // Compute per-group bounding spheres over all candidate positions
+        let margin: Float = 5.0
+        var groupSpheres: [(center: SIMD3<Float>, radiusSq: Float)] = []
+        groupSpheres.reserveCapacity(graph.groups.count)
+        var globalMin = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+        var globalMax = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
+
+        for group in graph.groups {
+            var sum = SIMD3<Float>.zero
+            var count = 0
+            for state in group.states {
+                for pos in state.atomPositions.values {
+                    sum += pos
+                    count += 1
+                    globalMin = simd_min(globalMin, pos)
+                    globalMax = simd_max(globalMax, pos)
+                }
+            }
+            guard count > 0 else { continue }
+            let center = sum / Float(count)
+            var maxDistSq: Float = 0
+            for state in group.states {
+                for pos in state.atomPositions.values {
+                    maxDistSq = max(maxDistSq, simd_length_squared(pos - center))
+                }
+            }
+            let r = sqrt(maxDistSq) + margin
+            groupSpheres.append((center, r * r))
+        }
+
+        let boxMin = globalMin - SIMD3<Float>(repeating: margin)
+        let boxMax = globalMax + SIMD3<Float>(repeating: margin)
+
         var envAtoms: [HBondEnvAtom] = []
-        envAtoms.reserveCapacity(atoms.count)
+        envAtoms.reserveCapacity(min(atoms.count, max(256, graph.groups.count * 40)))
+        var envIndexByAtom = [Int](repeating: -1, count: atoms.count)
 
         for (index, atom) in atoms.enumerated() {
             if excludeIndices.contains(index) { continue }
-
-            var flags: UInt32 = 0
-            switch atom.element {
-            case .H:
-                flags |= UInt32(HBNET_FLAG_HYDROGEN) | UInt32(HBNET_FLAG_DONOR)
-            case .N:
-                flags |= UInt32(HBNET_FLAG_DONOR) | UInt32(HBNET_FLAG_ACCEPTOR)
-            case .O:
-                flags |= UInt32(HBNET_FLAG_ACCEPTOR)
-            case .S:
-                flags |= UInt32(HBNET_FLAG_ACCEPTOR)
-            default:
-                break
+            let p = atom.position
+            // Fast AABB reject
+            if p.x < boxMin.x || p.x > boxMax.x ||
+               p.y < boxMin.y || p.y > boxMax.y ||
+               p.z < boxMin.z || p.z > boxMax.z {
+                continue
             }
-            if atom.formalCharge != 0 {
-                flags |= UInt32(HBNET_FLAG_CHARGED)
+            // Group bounding-sphere check
+            var nearAnyGroup = false
+            for sphere in groupSpheres {
+                if simd_length_squared(p - sphere.center) <= sphere.radiusSq {
+                    nearAnyGroup = true
+                    break
+                }
             }
+            guard nearAnyGroup else { continue }
 
+            let flags = environmentAtomFlags(atomIndex: index, atoms: atoms, adjacency: adjacency)
+            envIndexByAtom[index] = envAtoms.count
             envAtoms.append(HBondEnvAtom(
-                position: atom.position,
+                position: p,
                 vdwRadius: atom.element.vdwRadius,
                 flags: flags,
                 formalCharge: Int32(atom.formalCharge),
-                _pad0: 0, _pad1: 0
+                residueId: -1, _pad1: 0
             ))
         }
-        return envAtoms
-    }
-
-    /// Maps each atom index to its position in `buildEnvironmentAtoms` output
-    /// (same ordering and exclusions), or -1 when the atom is not an environment atom.
-    private static func environmentIndexMap(atomCount: Int, excludeIndices: Set<Int>) -> [Int] {
-        var map = [Int](repeating: -1, count: atomCount)
-        var next = 0
-        for index in 0..<atomCount where !excludeIndices.contains(index) {
-            map[index] = next
-            next += 1
-        }
-        return map
+        return (envAtoms, envIndexByAtom)
     }
 
     private static func findSameResidueEnvIndices(
@@ -1535,47 +2037,73 @@ enum HBondNetworkOptimizer {
 
     // MARK: - Pairwise interaction scoring
 
-    /// Computes interaction scores between pairs of groups in the same clique.
-    /// For each pair (i,j) and each state combination (si,sj), estimates the
-    /// inter-group interaction by checking VDW overlap between their moveable atoms.
+    /// Computes interaction scores between pairs of groups in the same clique using the
+    /// exact same H-bond / bump / contact scoring function as single-body evaluation.
+    private struct CandidateSoA {
+        let x: [Float], y: [Float], z: [Float]
+        let r: [Float], q: [Float], f: [UInt32]
+        var count: Int { x.count }
+
+        init(_ atoms: [HBondCandidateAtom]) {
+            let n = atoms.count
+            var ax = [Float](repeating: 0, count: n), ay = [Float](repeating: 0, count: n), az = [Float](repeating: 0, count: n)
+            var ar = [Float](repeating: 0, count: n), aq = [Float](repeating: 0, count: n), af = [UInt32](repeating: 0, count: n)
+            for i in 0..<n {
+                let a = atoms[i]
+                ax[i] = a.position.x; ay[i] = a.position.y; az[i] = a.position.z
+                ar[i] = a.vdwRadius; aq[i] = Float(a.formalCharge); af[i] = a.flags
+            }
+            self.x = ax; self.y = ay; self.z = az; self.r = ar; self.q = aq; self.f = af
+        }
+    }
+
     private static func scorePairwiseInteractions(
         graph: ConflictGraph,
-        atoms: [Atom],
+        candidatesByGroupState: [[[HBondCandidateAtom]]],
         groupStateScores: inout [[Float]]
     ) -> [Int: [Int: [[Float]]]] {
-        // pairwiseScores[i][j][si][sj] = interaction score between group i in state si
-        // and group j in state sj
         var pairwise: [Int: [Int: [[Float]]]] = [:]
+        // Pre-pack SoA once per (group, state) for clique members to eliminate O(cliques * |S_i| * |S_j|) heap allocations.
+        var packedByGroup: [Int: [CandidateSoA]] = [:]
+        for clique in graph.cliques {
+            for g in clique where packedByGroup[g] == nil {
+                packedByGroup[g] = candidatesByGroupState[g].map(CandidateSoA.init)
+            }
+        }
 
         for clique in graph.cliques {
             for ci in 0..<clique.count {
                 let i = clique[ci]
-                let groupI = graph.groups[i]
+                guard let statesI = packedByGroup[i] else { continue }
                 for cj in (ci + 1)..<clique.count {
                     let j = clique[cj]
-                    let groupJ = graph.groups[j]
+                    guard let statesJ = packedByGroup[j] else { continue }
 
                     var matrix = [[Float]](
-                        repeating: [Float](repeating: 0, count: groupJ.states.count),
-                        count: groupI.states.count
+                        repeating: [Float](repeating: 0, count: statesJ.count),
+                        count: statesI.count
                     )
 
-                    for si in 0..<groupI.states.count {
-                        for sj in 0..<groupJ.states.count {
-                            matrix[si][sj] = pairwiseInteractionScore(
-                                groupI.states[si], groupJ.states[sj]
+                    for si in 0..<statesI.count {
+                        let a = statesI[si]
+                        guard a.count > 0 else { continue }
+                        for sj in 0..<statesJ.count {
+                            let b = statesJ[sj]
+                            guard b.count > 0 else { continue }
+                            matrix[si][sj] = druse_neon_hbond_pairwise_score(
+                                a.x, a.y, a.z, a.r, a.f, a.q, a.count,
+                                b.x, b.y, b.z, b.r, b.f, b.q, b.count
                             )
                         }
                     }
 
                     pairwise[i, default: [:]][j] = matrix
-                    // Symmetric: transpose for j→i lookup
                     var transposed = [[Float]](
-                        repeating: [Float](repeating: 0, count: groupI.states.count),
-                        count: groupJ.states.count
+                        repeating: [Float](repeating: 0, count: statesI.count),
+                        count: statesJ.count
                     )
-                    for si in 0..<groupI.states.count {
-                        for sj in 0..<groupJ.states.count {
+                    for si in 0..<statesI.count {
+                        for sj in 0..<statesJ.count {
                             transposed[sj][si] = matrix[si][sj]
                         }
                     }
@@ -1587,29 +2115,29 @@ enum HBondNetworkOptimizer {
     }
 
     private static func pairwiseInteractionScore(
-        _ stateA: GroupState,
-        _ stateB: GroupState
+        _ atomsA: [HBondCandidateAtom],
+        _ atomsB: [HBondCandidateAtom]
     ) -> Float {
-        var score: Float = 0
-        for (_, posA) in stateA.atomPositions {
-            for (nameB, posB) in stateB.atomPositions {
-                let d = simd_length(posA - posB)
-                let elementB: Element = nameB.hasPrefix("H") ? .H : (nameB.hasPrefix("N") ? .N : .O)
-                let radA: Float = 1.2 // approximate
-                let radB = elementB.vdwRadius
-                let gap = d - (radA + radB)
-
-                if gap < 0 {
-                    // Clash penalty
-                    score -= 10.0 * (-0.5 * gap)
-                } else if gap < 1.0 {
-                    // Weak contact
-                    let scaled = gap / 0.25
-                    score += exp(-scaled * scaled) * 0.1
-                }
-            }
+        let nA = atomsA.count, nB = atomsB.count
+        guard nA > 0, nB > 0 else { return 0 }
+        var ax = [Float](repeating: 0, count: nA), ay = [Float](repeating: 0, count: nA), az = [Float](repeating: 0, count: nA)
+        var ar = [Float](repeating: 0, count: nA), aq = [Float](repeating: 0, count: nA), af = [UInt32](repeating: 0, count: nA)
+        for i in 0..<nA {
+            let a = atomsA[i]
+            ax[i] = a.position.x; ay[i] = a.position.y; az[i] = a.position.z
+            ar[i] = a.vdwRadius; aq[i] = Float(a.formalCharge); af[i] = a.flags
         }
-        return score
+        var bx = [Float](repeating: 0, count: nB), by = [Float](repeating: 0, count: nB), bz = [Float](repeating: 0, count: nB)
+        var br = [Float](repeating: 0, count: nB), bq = [Float](repeating: 0, count: nB), bf = [UInt32](repeating: 0, count: nB)
+        for j in 0..<nB {
+            let b = atomsB[j]
+            bx[j] = b.position.x; by[j] = b.position.y; bz[j] = b.position.z
+            br[j] = b.vdwRadius; bq[j] = Float(b.formalCharge); bf[j] = b.flags
+        }
+        return druse_neon_hbond_pairwise_score(
+            ax, ay, az, ar, af, aq, nA,
+            bx, by, bz, br, bf, bq, nB
+        )
     }
 
     // MARK: - State optimization
@@ -1690,6 +2218,8 @@ enum HBondNetworkOptimizer {
     }
 
     /// Exhaustive search for small cliques (≤4 groups).
+    /// Hoists vertex arrays and pairwise matrices out of the recursion and accumulates
+    /// partial scores incrementally so even 36^4 cliques evaluate in a few milliseconds.
     private static func exhaustiveSearch(
         clique: [Int],
         groupStateScores: [[Float]],
@@ -1698,41 +2228,51 @@ enum HBondNetworkOptimizer {
     ) -> [Int] {
         let numGroups = clique.count
         let stateCounts = clique.map { groups[$0].states.count }
+        guard numGroups > 0 else { return [] }
 
-        var bestScore: Float = -.infinity
-        var bestAssignment = [Int](repeating: 0, count: numGroups)
-        var current = [Int](repeating: 0, count: numGroups)
-
-        func enumerate(depth: Int) {
-            if depth == numGroups {
-                var score: Float = 0
-                // Vertex scores
-                for ci in 0..<numGroups {
-                    score += groupStateScores[clique[ci]][current[ci]]
-                }
-                // Pairwise scores
-                for ci in 0..<numGroups {
-                    for cj in (ci + 1)..<numGroups {
-                        let i = clique[ci], j = clique[cj]
-                        if let matrix = pairwiseScores[i]?[j] {
-                            score += matrix[current[ci]][current[cj]]
-                        }
-                    }
-                }
-                if score > bestScore {
-                    bestScore = score
-                    bestAssignment = current
-                }
-                return
+        // Guard against pathological 4-group cliques with millions of combinations
+        var totalCombos = 1
+        for c in stateCounts {
+            let (prod, overflow) = totalCombos.multipliedReportingOverflow(by: max(c, 1))
+            if overflow || prod > 2_000_000 {
+                return simulatedAnnealing(
+                    clique: clique,
+                    groupStateScores: groupStateScores,
+                    pairwiseScores: pairwiseScores,
+                    groups: groups
+                )
             }
-            for s in 0..<stateCounts[depth] {
-                current[depth] = s
-                enumerate(depth: depth + 1)
-            }
+            totalCombos = prod
         }
 
-        enumerate(depth: 0)
-        return bestAssignment
+        // Flatten clique single-body scores and pairwise matrices for 4-wide NEON exhaustive search
+        var stateCounts32 = [Int32](repeating: 0, count: numGroups)
+        var vOffsets = [Int32](repeating: 0, count: numGroups)
+        var vData: [Float] = []
+        for ci in 0..<numGroups {
+            let sc = groupStateScores[clique[ci]]
+            stateCounts32[ci] = Int32(stateCounts[ci])
+            vOffsets[ci] = Int32(vData.count)
+            vData.append(contentsOf: sc)
+        }
+        var pairOffsets = [Int32](repeating: -1, count: numGroups * numGroups)
+        var pairData: [Float] = []
+        for ci in 0..<numGroups {
+            if let row = pairwiseScores[clique[ci]] {
+                for cj in (ci + 1)..<numGroups {
+                    if let mat = row[clique[cj]] {
+                        pairOffsets[ci * numGroups + cj] = Int32(pairData.count)
+                        for sRow in mat { pairData.append(contentsOf: sRow) }
+                    }
+                }
+            }
+        }
+        if pairData.isEmpty { pairData.append(0) }
+        var best32 = [Int32](repeating: 0, count: numGroups)
+        druse_neon_hbond_exhaustive(
+            Int32(numGroups), stateCounts32, vOffsets, vData, pairOffsets, pairData, &best32
+        )
+        return best32.map { Int($0) }
     }
 
     /// Simulated annealing for larger cliques.
@@ -1744,11 +2284,22 @@ enum HBondNetworkOptimizer {
     ) -> [Int] {
         let numGroups = clique.count
         let stateCounts = clique.map { groups[$0].states.count }
+        let vScores: [[Float]] = clique.map { groupStateScores[$0] }
+
+        // Pre-extract pairwise matrices into flat [ci * numGroups + cj] table (zero Dictionary hashes in SA loop)
+        var pMats = [[[Float]]?](repeating: nil, count: numGroups * numGroups)
+        for ci in 0..<numGroups {
+            if let row = pairwiseScores[clique[ci]] {
+                for cj in 0..<numGroups where cj != ci {
+                    pMats[ci * numGroups + cj] = row[clique[cj]]
+                }
+            }
+        }
 
         // Start with greedy: each group picks its locally best state
         var current = [Int](repeating: 0, count: numGroups)
         for ci in 0..<numGroups {
-            let scores = groupStateScores[clique[ci]]
+            let scores = vScores[ci]
             if let best = scores.indices.max(by: { scores[$0] < scores[$1] }) {
                 current[ci] = best
             }
@@ -1757,12 +2308,11 @@ enum HBondNetworkOptimizer {
         func totalScore(_ assignment: [Int]) -> Float {
             var score: Float = 0
             for ci in 0..<numGroups {
-                score += groupStateScores[clique[ci]][assignment[ci]]
+                score += vScores[ci][assignment[ci]]
             }
             for ci in 0..<numGroups {
                 for cj in (ci + 1)..<numGroups {
-                    let i = clique[ci], j = clique[cj]
-                    if let matrix = pairwiseScores[i]?[j] {
+                    if let matrix = pMats[ci * numGroups + cj] {
                         score += matrix[assignment[ci]][assignment[cj]]
                     }
                 }
@@ -1801,14 +2351,14 @@ enum HBondNetworkOptimizer {
                 }
 
                 // Compute delta score
-                let oldGroupScore = groupStateScores[clique[ci]][current[ci]]
-                let newGroupScore = groupStateScores[clique[ci]][newState]
-                var delta = newGroupScore - oldGroupScore
+                let oldState = current[ci]
+                var delta = vScores[ci][newState] - vScores[ci][oldState]
 
+                let rowBase = ci * numGroups
                 for cj in 0..<numGroups where cj != ci {
-                    let i = clique[ci], j = clique[cj]
-                    if let matrix = pairwiseScores[i]?[j] {
-                        delta += matrix[newState][current[cj]] - matrix[current[ci]][current[cj]]
+                    if let matrix = pMats[rowBase + cj] {
+                        let sJ = current[cj]
+                        delta += matrix[newState][sJ] - matrix[oldState][sJ]
                     }
                 }
 

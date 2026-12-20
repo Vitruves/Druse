@@ -4,10 +4,6 @@
 import Foundation
 
 /// Chemistry-aware H-bond donor/acceptor classification for ligand atoms.
-///
-/// Shared between the post-docking interaction analysis (DockingEngine+Analysis)
-/// and the DruseAFv4 / Druscore feature extractor (ML/Inference). Extracted
-/// here to avoid a cross-module dependency from ML → @MainActor DockingEngine.
 enum HBondClassifier {
 
     /// Default neutral valence.
@@ -123,17 +119,22 @@ enum HBondClassifier {
     /// name lookup table. Backbone N (except PRO) always has 1 H. Side-chain
     /// donors are listed explicitly; everything else is treated as no-H.
     static func proteinHBondDonorFlag(_ atom: Atom) -> Bool {
-        let resName = atom.residueName
+        let resName = atom.residueName.trimmingCharacters(in: .whitespaces).uppercased()
         let atomName = atom.name.trimmingCharacters(in: .whitespaces)
         if atomName == "N" && resName != "PRO" { return true }
         switch (resName, atomName) {
         case ("SER", "OG"),  ("THR", "OG1"), ("TYR", "OH"),
              ("CYS", "SG"),
              ("ASN", "ND2"), ("GLN", "NE2"),
-             ("LYS", "NZ"),
+             ("LYS", "NZ"),  ("LYN", "NZ"),
              ("ARG", "NE"),  ("ARG", "NH1"), ("ARG", "NH2"),
              ("TRP", "NE1"),
-             ("HIS", "ND1"), ("HIS", "NE2"):
+             ("HIS", "ND1"), ("HIS", "NE2"),
+             ("HIP", "ND1"), ("HIP", "NE2"), ("HSP", "ND1"), ("HSP", "NE2"),
+             ("HID", "ND1"), ("HSD", "ND1"),
+             ("HIE", "NE2"), ("HSE", "NE2"),
+             ("ASH", "OD1"), ("ASH", "OD2"),
+             ("GLH", "OE1"), ("GLH", "OE2"):
             return true
         default:
             return false
@@ -143,18 +144,21 @@ enum HBondClassifier {
     /// Protein-side H-bond acceptor lookup. Returns true for atoms whose
     /// chemistry permits accepting an H. Mirrors the standard biochem rules.
     static func proteinHBondAcceptorFlag(_ atom: Atom) -> Bool {
-        let resName = atom.residueName
+        let resName = atom.residueName.trimmingCharacters(in: .whitespaces).uppercased()
         let atomName = atom.name.trimmingCharacters(in: .whitespaces)
         if atomName == "O" || atomName == "OXT" { return true }
         switch (resName, atomName) {
-        case ("ASP", "OD1"), ("ASP", "OD2"),
-             ("GLU", "OE1"), ("GLU", "OE2"),
+        case ("ASP", "OD1"), ("ASP", "OD2"), ("ASH", "OD1"), ("ASH", "OD2"),
+             ("GLU", "OE1"), ("GLU", "OE2"), ("GLH", "OE1"), ("GLH", "OE2"),
              ("ASN", "OD1"),
              ("GLN", "OE1"),
-             ("SER", "OG"),  ("THR", "OG1"), ("TYR", "OH"),
-             ("CYS", "SG"),
+             ("SER", "OG"),  ("THR", "OG1"), ("TYR", "OH"),  ("TYM", "OH"),
+             ("CYS", "SG"),  ("CYM", "SG"),
              ("MET", "SD"),
-             ("HIS", "ND1"), ("HIS", "NE2"):
+             ("LYN", "NZ"),
+             ("HIS", "ND1"), ("HIS", "NE2"),
+             ("HID", "NE2"), ("HSD", "NE2"),
+             ("HIE", "ND1"), ("HSE", "ND1"):
             return true
         default:
             return false

@@ -69,6 +69,11 @@ coordgen — 2D coordinate generation (via RDKit)
   License: BSD 3-Clause
   https://github.com/schrodinger/coordgenlibs
 
+cchem — High-performance cheminformatics and molecular descriptors library
+  Copyright (c) 2025-2026 Johan H.G. Natter (Vitruves)
+  License: Apache-2.0
+  https://github.com/Vitruves/cchem
+
 --------------------------------------------------------------------------------
 Algorithms and parameter sets
 --------------------------------------------------------------------------------

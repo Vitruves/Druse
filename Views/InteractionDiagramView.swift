@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Johan H.G. Natter
 // SPDX-License-Identifier: Apache-2.0
 
+import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -17,7 +18,10 @@ struct InteractionDiagramView: View {
     let ligandAtoms: [Atom]
     /// Bonds between `ligandAtoms`, indexed into that array.
     let ligandBonds: [Bond]
+    /// Receptor heavy atoms, in the order interaction `proteinAtomIndex` values refer to.
     let proteinAtoms: [Atom]
+    /// Receptor hydrogens: they set the protonation state each residue is drawn in.
+    let proteinHydrogens: [Atom]
     /// Recorded SMILES; nil for SDF/PDB ligands, whose SMILES is derived from the atom graph.
     let ligandSmiles: String?
     let poseEnergy: Float
@@ -25,13 +29,25 @@ struct InteractionDiagramView: View {
     var scoringMethod: ScoringMethod = .vina
     /// Called when a residue is clicked (selects it in the 3D view).
     var onSelectResidue: ((ResidueKey) -> Void)?
+    /// Optional 2A/2B energy & BUPA overlay (toggled from the diagram toolbar).
+    var energyOverlay: DiagramEnergyOverlay? = nil
+    /// Called when the user clicks a ligand atom and triggers "Optimize from this vector" (1B).
+    var onTargetAtomForLeadOpt: ((Int) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var scene: DiagramScene?
+    @State private var depiction: RDKitBridge.Coords2D?
+    @State private var contactType: MolecularInteraction.InteractionType?
+    @State private var selectedResidue: ResidueKey?
+    @State private var selectedLigandAtom: Int?
+    @State private var showEnergyOverlay = false
+    @State private var residueQuery = ""
+    @State private var exportError: String?
     @State private var isLoading = true
-    @State private var showLegend = true
+    @AppStorage("ui.diagram.showLegend") private var showLegend = true
+    @AppStorage("ui.diagram.showContacts") private var showContacts = false
 
     @State private var zoomScale: CGFloat = 1.0
     @State private var panOffset: CGSize = .zero
@@ -39,9 +55,8 @@ struct InteractionDiagramView: View {
     @State private var lastZoomScale: CGFloat = 1.0
 
     @State private var hoveredResidue: Int?
-    @State private var hoverPoint: CGPoint = .zero
 
-    private enum ExportFormat { case png, pdf, svg }
+    enum ExportFormat { case png, pdf, svg }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -51,6 +66,12 @@ struct InteractionDiagramView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let scene {
                 diagramCanvas(scene)
+                if scene.residues.isEmpty {
+                    Text("No contacts to display for this pose and interaction filter.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .padding()
+                }
                 if showLegend {
                     legend(scene)
                 }
@@ -58,26 +79,96 @@ struct InteractionDiagramView: View {
                 contactListFallback
             }
         }
-        .frame(minWidth: 650, minHeight: 550)
+        .frame(minWidth: 520, minHeight: 420)
         // The toolbar picker already names the pose; the subtitle adds the ligand and exact score.
         .navigationSubtitle(String(format: "%@ · %@ %.2f %@", ligandName, scoringMethod.shortLabel, poseEnergy, scoringMethod.unitLabel))
         .toolbar { toolbarContent }
-        .task {
+        .inspector(isPresented: $showContacts) {
+            if let scene {
+                contactInspector(scene)
+                    .inspectorColumnWidth(min: 225, ideal: 265, max: 380)
+            }
+        }
+        .alert("Couldn’t export the diagram", isPresented: Binding(
+            get: { exportError != nil }, set: { if !$0 { exportError = nil } }
+        )) {
+            Button("OK") { exportError = nil }
+        } message: { Text(exportError ?? "") }
+        .task(id: contactType) {
+            isLoading = true
+            selectedResidue = nil
+            hoveredResidue = nil
+            resetView()
             let recorded = ligandSmiles
             let atoms = ligandAtoms
             let bonds = ligandBonds
-            let contacts = interactions
+            let contacts = visibleContacts
             let protein = proteinAtoms
-            scene = await Task.detached { () -> DiagramScene? in
-                guard let smiles = recorded.flatMap({ $0.isEmpty ? nil : $0 })
-                        ?? RDKitBridge.atomsBondsToSMILES(atoms: atoms, bonds: bonds),
-                      let depiction = RDKitBridge.compute2DCoords(smiles: smiles) else { return nil }
-                // Fall back to SMILES order only if the graphs cannot be matched.
-                let aligned = alignDepiction(depiction, toHeavyAtoms: atoms, bonds: bonds)
-                return buildDiagramScene(coords: aligned ?? depiction, aligned: aligned != nil,
-                                         interactions: contacts, ligandAtoms: atoms, proteinAtoms: protein)
+            let hydrogens = proteinHydrogens
+            let cached = depiction
+            let layout = await Task.detached { () -> (RDKitBridge.Coords2D, DiagramScene)? in
+                guard let coords = cached ?? ligandDepiction(smiles: recorded, atoms: atoms, bonds: bonds),
+                      let diagram = buildDiagramScene(coords: coords, interactions: contacts, ligandAtoms: atoms,
+                                                     proteinAtoms: protein, proteinHydrogens: hydrogens) else { return nil }
+                return (coords, diagram)
             }.value
+            guard !Task.isCancelled else { return }
+            depiction = layout?.0
+            scene = layout?.1
             isLoading = false
+        }
+    }
+
+    private var visibleContacts: [MolecularInteraction] {
+        interactions.filter { contact in
+            (contactType == nil || contact.type == contactType)
+                && proteinAtoms.indices.contains(contact.proteinAtomIndex)
+                && ligandAtoms.indices.contains(contact.ligandAtomIndex)
+                && contact.distance.isFinite && contact.distance >= 0
+        }
+    }
+
+    @ViewBuilder
+    private func contactInspector(_ scene: DiagramScene) -> some View {
+        let rows = scene.residues.filter { $0.matches(residueQuery) }
+            .sorted { $0.closestDistance < $1.closestDistance }
+        VStack(spacing: 0) {
+            TextField("Residue, chain or interaction", text: $residueQuery)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("diagram_search")
+                .padding(DS.Space.m)
+            List(rows, id: \.key, selection: $selectedResidue) { residue in
+                VStack(alignment: .leading, spacing: DS.Space.xs) {
+                    Text(residue.key.displayLabel(withChain: true)).font(.headline)
+                    ForEach(residue.interactions.sorted { $0.distance < $1.distance }) { contact in
+                        HStack(spacing: DS.Space.xs) {
+                            Circle().fill(contact.type.themeColor).frame(width: 6, height: 6)
+                            Text(contact.type.label)
+                            Spacer(minLength: DS.Space.xs)
+                            Text(String(format: "%.2f Å", contact.distance)).monospacedDigit()
+                        }
+                        .font(.callout)
+                    }
+                }
+                .padding(.vertical, DS.Space.xs)
+                .tag(residue.key)
+            }
+            .listStyle(.sidebar)
+            .overlay {
+                if rows.isEmpty { ContentUnavailableView.search(text: residueQuery) }
+            }
+            Divider()
+            HStack {
+                Text("\(rows.count) residues").foregroundStyle(.secondary)
+                Spacer()
+                if let onSelectResidue {
+                    Button("Show in 3D") {
+                        if let selectedResidue { onSelectResidue(selectedResidue) }
+                    }
+                    .disabled(selectedResidue == nil)
+                }
+            }
+            .padding(DS.Space.m)
         }
     }
 
@@ -86,29 +177,62 @@ struct InteractionDiagramView: View {
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         ToolbarItem {
+            Picker("Interaction", selection: $contactType) {
+                Text("All types").tag(nil as MolecularInteraction.InteractionType?)
+                ForEach(MolecularInteraction.InteractionType.allCases.filter { type in
+                    interactions.contains { $0.type == type }
+                }, id: \.rawValue) { type in
+                    Text(type.label).tag(Optional(type))
+                }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .disabled(interactions.isEmpty)
+            .help("Filter the diagram and its export by interaction type")
+            .accessibilityIdentifier("diagram_interaction")
+        }
+        ToolbarItem {
             ControlGroup {
                 Button { setZoom(max(0.3, zoomScale - 0.2)) } label: {
                     Label("Zoom Out", systemImage: "minus.magnifyingglass")
                 }
-                .help("Zoom out")
+                .keyboardShortcut("-", modifiers: .command)
+                .help("Zoom out (⌘−)")
                 Button { resetView() } label: {
-                    Text(String(format: "%.0f%%", zoomScale * 100))
+                    Text(isFitted ? "Fit" : String(format: "%.0f%%", zoomScale * 100))
                         .monospacedDigit()
                         .frame(minWidth: 40)
                 }
-                .help("Reset zoom and pan (or double-click the diagram)")
+                .help("Zoom to fit the window (or double-click the diagram)")
                 Button { setZoom(min(5.0, zoomScale + 0.2)) } label: {
                     Label("Zoom In", systemImage: "plus.magnifyingglass")
                 }
-                .help("Zoom in")
+                .keyboardShortcut("+", modifiers: .command)
+                .help("Zoom in (⌘+)")
+            }
+            .disabled(scene == nil || isLoading)
+        }
+        ToolbarItem {
+            Toggle(isOn: $showContacts) {
+                Label("Contacts", systemImage: "sidebar.right")
             }
             .disabled(scene == nil)
+            .help("Find a residue or inspect its contacts")
+            .accessibilityIdentifier("diagram_contacts")
         }
         ToolbarItem {
             Toggle(isOn: $showLegend) {
                 Label("Legend", systemImage: "list.bullet.rectangle")
             }
             .help(showLegend ? "Hide legend" : "Show legend")
+        }
+        if energyOverlay != nil {
+            ToolbarItem {
+                Toggle(isOn: $showEnergyOverlay) {
+                    Label("Energy / BUPA", systemImage: "flame")
+                }
+                .help("Overlay per-atom interaction energy halos (green/red) and buried unsatisfied polar atoms (BUPA)")
+            }
         }
         ToolbarItem {
             Menu {
@@ -118,8 +242,8 @@ struct InteractionDiagramView: View {
             } label: {
                 Label("Export", systemImage: "square.and.arrow.up")
             }
-            .disabled(scene == nil)
-            .help("Export the diagram with its legend (white background)")
+            .disabled(scene == nil || isLoading)
+            .help("Export the visible interaction types and their legend on white")
         }
     }
 
@@ -129,6 +253,9 @@ struct InteractionDiagramView: View {
             lastZoomScale = value
         }
     }
+
+    /// At the fit-to-window view: no user zoom and no pan.
+    private var isFitted: Bool { zoomScale == 1 && panOffset == .zero }
 
     private func resetView() {
         withAnimation(DS.Motion.respecting(reduceMotion)) {
@@ -152,13 +279,22 @@ struct InteractionDiagramView: View {
 
     private func diagramCanvas(_ scene: DiagramScene) -> some View {
         let palette = DiagramPalette.resolved(dark: colorScheme == .dark)
+        let pinned = selectedResidue.flatMap { key in scene.residues.firstIndex { $0.key == key } }
+        let activeOverlay: DiagramEnergyOverlay? = (showEnergyOverlay ? energyOverlay : nil).map { ov in
+            DiagramEnergyOverlay(atomEnergies: ov.atomEnergies, bupaAtoms: ov.bupaAtoms, selectedAtomIndex: selectedLigandAtom)
+        } ?? (selectedLigandAtom.map { DiagramEnergyOverlay(atomEnergies: [:], bupaAtoms: [], selectedAtomIndex: $0) })
+
         return GeometryReader { geo in
             let transform = viewTransform(scene, size: geo.size)
-            Canvas { context, _ in
-                let surface = CanvasDiagramSurface(context)
-                surface.concatenate(transform)
-                drawScene(scene, on: surface, palette: palette, emphasis: hoveredResidue)
-            }
+            RetinaDiagramCanvasView(
+                scene: scene,
+                palette: palette,
+                zoomScale: zoomScale,
+                panOffset: panOffset,
+                emphasis: hoveredResidue ?? pinned,
+                energyOverlay: activeOverlay
+            )
+            .allowsHitTesting(false)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(palette.paper)
             .contentShape(Rectangle())
@@ -179,26 +315,87 @@ struct InteractionDiagramView: View {
                     .onEnded { _ in lastPanOffset = panOffset }
             )
             .onTapGesture(count: 2) { resetView() }
-            .onTapGesture {
-                if let index = hoveredResidue { onSelectResidue?(scene.residues[index].key) }
+            .onTapGesture { location in
+                let p = location.applying(transform.inverted())
+                if let hitRes = scene.residues.last(where: { $0.contains(p) })?.key {
+                    selectedResidue = hitRes
+                    selectedLigandAtom = nil
+                    onSelectResidue?(hitRes)
+                } else {
+                    selectedResidue = nil
+                    // Check if a ligand heavy atom was clicked (for 1B exit-vector targeting)
+                    var bestAtom: Int? = nil
+                    var bestDist: CGFloat = 15.0
+                    for (i, pos) in scene.ligand.positions.enumerated() {
+                        let d = hypot(pos.x - p.x, pos.y - p.y)
+                        if d < bestDist {
+                            bestDist = d
+                            bestAtom = i
+                        }
+                    }
+                    selectedLigandAtom = bestAtom
+                }
             }
             .onContinuousHover { phase in
                 switch phase {
                 case .active(let location):
-                    hoverPoint = location
                     let p = location.applying(transform.inverted())
                     hoveredResidue = scene.residues.lastIndex { $0.contains(p) }
                 case .ended:
                     hoveredResidue = nil
                 }
             }
-            .overlay(alignment: .topLeading) {
-                if let index = hoveredResidue {
-                    residueTooltip(scene.residues[index])
+            .overlay {
+                if let index = hoveredResidue, scene.residues.indices.contains(index) {
+                    // Keep the contact and its distance visible. The label stays
+                    // put as the pointer moves along the same side chain.
+                    let residue = scene.residues[index]
+                    let point = residue.center.applying(transform)
+                    let corner = Alignment(horizontal: point.x < geo.size.width / 2 ? .trailing : .leading,
+                                           vertical: point.y < geo.size.height / 2 ? .bottom : .top)
+                    residueTooltip(residue)
                         .fixedSize()
-                        .offset(x: min(hoverPoint.x + 16, max(geo.size.width - 240, 0)),
-                                y: max(hoverPoint.y - 12, 0))
+                        .padding(DS.Space.m)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: corner)
                         .allowsHitTesting(false)
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if let atomIdx = selectedLigandAtom, atomIdx < ligandAtoms.count, let onTarget = onTargetAtomForLeadOpt {
+                    let atom = ligandAtoms[atomIdx]
+                    let atomEnergy = energyOverlay?.atomEnergies[atomIdx]
+                    let isBUPA = energyOverlay?.bupaAtoms.contains(atomIdx) ?? false
+                    HStack(spacing: DS.Space.m) {
+                        Text("Atom #\(atomIdx + 1) (\(atom.element.symbol))")
+                            .font(DS.Font.monoSmall.weight(.semibold))
+                        if let e = atomEnergy {
+                            Text(String(format: "%+.2f kcal/mol", e))
+                                .font(DS.Font.monoSmall)
+                                .foregroundStyle(e < 0 ? DS.Color.success : DS.Color.scorePoor)
+                        }
+                        if isBUPA {
+                            DSTag("BUPA", tone: .warning)
+                        }
+                        Button {
+                            onTarget(atomIdx)
+                        } label: {
+                            Label("Optimize from this vector", systemImage: "arrow.up.right.circle.fill")
+                        }
+                        .buttonStyle(DSPrimaryButtonStyle(fullWidth: false))
+                        .controlSize(.small)
+                        Button {
+                            selectedLigandAtom = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, DS.Space.m)
+                    .padding(.vertical, DS.Space.s)
+                    .background(.regularMaterial, in: Capsule())
+                    .shadow(radius: 4)
+                    .padding(.bottom, DS.Space.m)
                 }
             }
         }
@@ -245,7 +442,12 @@ struct InteractionDiagramView: View {
             }
         }
         .padding(DS.Space.m)
-        .dsFloating(cornerRadius: DS.Radius.m)
+        .background {
+            RoundedRectangle(cornerRadius: DS.Radius.m, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+                .strokeBorder(.separator, lineWidth: 0.5)
+                .shadow(color: .black.opacity(0.1), radius: 4, y: 1)
+        }
     }
 
     // MARK: - Contact list (no 2D layout)
@@ -253,7 +455,7 @@ struct InteractionDiagramView: View {
     /// Contacts grouped by residue, closest first: what the diagram would have shown.
     private var residueContacts: [(key: ResidueKey, types: [MolecularInteraction.InteractionType], closest: Float)] {
         var byResidue: [ResidueKey: [MolecularInteraction]] = [:]
-        for ixn in interactions where proteinAtoms.indices.contains(ixn.proteinAtomIndex) {
+        for ixn in visibleContacts {
             let atom = proteinAtoms[ixn.proteinAtomIndex]
             byResidue[ResidueKey(name: atom.residueName, seq: atom.residueSeq, chain: atom.chainID), default: []].append(ixn)
         }
@@ -391,12 +593,10 @@ struct InteractionDiagramView: View {
                 .tracking(0.6)
                 .foregroundStyle(.tertiary)
                 .frame(width: DS.Size.labelColumn, alignment: .leading)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: DS.Space.l) { content() }
-                    .font(DS.Font.secondary)
-                    .foregroundStyle(.secondary)
-                    .fixedSize()
-            }
+            FlowLayout(spacing: DS.Space.l, lineSpacing: DS.Space.xs) { content() }
+                .font(DS.Font.label)
+                .foregroundStyle(.primary)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -406,9 +606,6 @@ struct InteractionDiagramView: View {
     /// white paper, whatever the app appearance. PDF and SVG are vector.
     private func export(_ format: ExportFormat) {
         guard let s = scene else { return }
-        let palette = DiagramPalette.resolved(dark: false)
-        let layout = DiagramFigureLayout(scene: s)
-
         let panel = NSSavePanel()
         let baseName = "interaction_diagram_pose\(poseIndex + 1)"
         switch format {
@@ -424,11 +621,21 @@ struct InteractionDiagramView: View {
         }
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
+        do {
+            try Self.exportData(s, as: format).write(to: url, options: .atomic)
+        } catch {
+            exportError = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    static func exportData(_ s: DiagramScene, as format: ExportFormat) throws -> Data {
+        let palette = DiagramPalette.resolved(dark: false)
+        let layout = DiagramFigureLayout(scene: s)
         if format == .svg {
             let surface = SVGDiagramSurface(size: layout.size)
             drawFigure(s, layout: layout, on: surface, palette: palette)
-            try? surface.document.write(to: url, atomically: true, encoding: .utf8)
-            return
+            return Data(surface.document.utf8)
         }
 
         let renderer = ImageRenderer(content:
@@ -440,19 +647,112 @@ struct InteractionDiagramView: View {
         )
         if format == .png {
             renderer.scale = 3.0
-            if let cgImage = renderer.cgImage,
-               let pngData = NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]) {
-                try? pngData.write(to: url)
+            guard let cgImage = renderer.cgImage,
+                  let png = NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:])
+            else { throw CocoaError(.fileWriteUnknown) }
+            return png
+        }
+
+        let data = NSMutableData()
+        guard let consumer = CGDataConsumer(data: data) else { throw CocoaError(.fileWriteUnknown) }
+        renderer.render { renderSize, draw in
+            var box = CGRect(origin: .zero, size: renderSize)
+            guard let pdf = CGContext(consumer: consumer, mediaBox: &box, nil) else { return }
+            pdf.beginPDFPage(nil)
+            draw(pdf)
+            pdf.endPDFPage()
+            pdf.closePDF()
+        }
+        guard data.length > 0 else { throw CocoaError(.fileWriteUnknown) }
+        return data as Data
+    }
+}
+
+// MARK: - Native Retina Vector Canvas (CoreGraphics + CoreText)
+
+/// Renders `DiagramScene` via CoreGraphics directly onto a Retina-backed `NSView` so lines,
+/// dashes, and atom/residue glyphs are razor-sharp on the very first opening frame and at any zoom.
+private struct RetinaDiagramCanvasView: NSViewRepresentable {
+    let scene: DiagramScene
+    let palette: DiagramPalette
+    let zoomScale: CGFloat
+    let panOffset: CGSize
+    let emphasis: Int?
+    let energyOverlay: DiagramEnergyOverlay?
+
+    func makeNSView(context: Context) -> DiagramNSView {
+        let view = DiagramNSView()
+        view.wantsLayer = true
+        view.layer?.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+        view.layerContentsRedrawPolicy = .onSetNeedsDisplay
+        update(view)
+        return view
+    }
+
+    func updateNSView(_ nsView: DiagramNSView, context: Context) {
+        update(nsView)
+    }
+
+    private func update(_ view: DiagramNSView) {
+        view.scene = scene
+        view.palette = palette
+        view.zoomScale = zoomScale
+        view.panOffset = panOffset
+        view.emphasis = emphasis
+        view.energyOverlay = energyOverlay
+        view.needsDisplay = true
+    }
+
+    final class DiagramNSView: NSView {
+        var scene: DiagramScene?
+        var palette: DiagramPalette?
+        var zoomScale: CGFloat = 1.0
+        var panOffset: CGSize = .zero
+        var emphasis: Int?
+        var energyOverlay: DiagramEnergyOverlay?
+
+        override var isFlipped: Bool { true }
+        override var isOpaque: Bool { true }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let scale = window?.backingScaleFactor {
+                layer?.contentsScale = scale
             }
-        } else {
-            renderer.render { renderSize, draw in
-                var box = CGRect(origin: .zero, size: renderSize)
-                guard let pdf = CGContext(url as CFURL, mediaBox: &box, nil) else { return }
-                pdf.beginPDFPage(nil)
-                draw(pdf)
-                pdf.endPDFPage()
-                pdf.closePDF()
+            needsDisplay = true
+        }
+
+        override func viewDidChangeBackingProperties() {
+            super.viewDidChangeBackingProperties()
+            if let scale = window?.backingScaleFactor {
+                layer?.contentsScale = scale
             }
+            needsDisplay = true
+        }
+
+        override func setFrameSize(_ newSize: NSSize) {
+            super.setFrameSize(newSize)
+            needsDisplay = true
+        }
+
+        override func draw(_ dirtyRect: NSRect) {
+            guard let ctx = NSGraphicsContext.current?.cgContext,
+                  let scene, let palette,
+                  bounds.width > 1, bounds.height > 1
+            else { return }
+
+            ctx.setFillColor(NSColor(palette.paper).cgColor)
+            ctx.fill(bounds)
+
+            let c = CGPoint(x: bounds.width / 2, y: bounds.height / 2)
+            let transform = diagramFitTransform(bounds: scene.bounds, in: bounds.size)
+                .concatenating(CGAffineTransform(translationX: c.x + panOffset.width, y: c.y + panOffset.height)
+                    .scaledBy(x: zoomScale, y: zoomScale)
+                    .translatedBy(x: -c.x, y: -c.y))
+
+            let surface = CGDiagramSurface(ctx)
+            surface.concatenate(transform)
+            drawScene(scene, on: surface, palette: palette, emphasis: emphasis, energyOverlay: energyOverlay)
         }
     }
 }

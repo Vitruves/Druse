@@ -28,7 +28,7 @@ kernel void mcPerturb(
 
     if (which == 0u) {
         float3 delta = gaParams.translationStep * randomInsideUnitSphere(seed, 10);
-        dst.translation = clamp(src.translation + delta, gMin, gMax);
+        dst.translation = reflectIntoBox(src.translation + delta, gMin, gMax);
     } else if (which == 1u) {
         float radius = max(gaParams.ligandRadius, 1.0f);
         float rotSpread = max(gaParams.rotationStep, gaParams.translationStep / radius);
@@ -49,7 +49,9 @@ kernel void mcPerturb(
     } else {
         uint torsionIndex = which - 2u;
         if (torsionIndex < gaParams.numTorsions) {
-            float resetProbability = clamp(gaParams.torsionRandomResetProbability, 0.0f, 1.0f);
+            // Allow at least 50% full [-pi, pi] Vina-style torsion resets so walkers can
+            // cross rotamer barriers and relax via L-BFGS.
+            float resetProbability = max(clamp(gaParams.torsionRandomResetProbability, 0.0f, 1.0f), 0.5f);
             if (gpuRandom(seed, 29 + torsionIndex) < resetProbability) {
                 dst.torsions[torsionIndex] = gpuRandom(seed, 30 + torsionIndex) * 2.0f * M_PI_F - M_PI_F;
             } else {
@@ -69,15 +71,23 @@ kernel void mcPerturb(
     dst.hbondEnergy = 0.0f;
     dst.torsionPenalty = 0.0f;
     dst.clashPenalty = 0.0f;
+    dst.drusinaCorrection = 0.0f;
+    dst.constraintPenalty = 0.0f;
 }
 
 kernel void metropolisAccept(
     device DockPose            *current     [[buffer(0)]],
     device const DockPose      *candidate   [[buffer(1)]],
     device DockPose            *best        [[buffer(2)]],
-    constant GAParams          &gaParams    [[buffer(3)]],
-    uint                        tid         [[thread_position_in_grid]])
+    constant GAParams          *runs        [[buffer(3)]],
+    uint2                       gid         [[thread_position_in_grid]])
 {
+    // Each row owns an independent population. Keep ranks and random streams local to it.
+    constant GAParams &gaParams = runs[gid.y];
+    uint tid = gid.x;
+    current += gid.y * gaParams.populationSize;
+    candidate += gid.y * gaParams.populationSize;
+    best += gid.y * gaParams.populationSize;
     if (tid >= gaParams.populationSize) return;
 
     device DockPose &cur = current[tid];
@@ -93,7 +103,10 @@ kernel void metropolisAccept(
             accept = true;
         } else {
             float temperature = max(gaParams.mcTemperature, 1e-4f);
-            float acceptance = exp((cur.energy - cand.energy) / temperature);
+            // Undo N_rot normalization before Metropolis Boltzmann test so rotatable-bond
+            // count does not artificially inflate the effective sampling temperature.
+            float rotScale = 1.0f + wRotEntropy * float(min(gaParams.numTorsions, 32u));
+            float acceptance = exp((cur.energy - cand.energy) * rotScale / temperature);
             uint seed = tid * 92837111u + gaParams.generation * 689287499u + gaParams.runSeed * 1299827u + 17u;
             accept = gpuRandom(seed, 0) < min(acceptance, 1.0f);
         }
@@ -140,8 +153,10 @@ kernel void scorePosesBatched(
     uint nTor = min(info.torsionEdgeCount, 32u);
 
     float3 positions[128];
+    float3x3 rotMat = quatToMat3(pose.rotation);
+    float3 trans = pose.translation;
     for (uint a = 0; a < nA; a++)
-        positions[a] = quatRotate(pose.rotation, myAtoms[a].position) + pose.translation;
+        positions[a] = rotMat * myAtoms[a].position + trans;
     applyTorsions(positions, nA, pose, myEdges, myMoving, nTor);
 
     float3 boxMin = searchBoxMin(gridParams);
@@ -187,7 +202,7 @@ kernel void mcPerturbBatched(
     uint which = (2u + nTor) > 0u ? uint(gpuRandom(seed, 0) * float(2u + nTor)) % (2u + nTor) : 0u;
 
     if (which == 0u) {
-        dst.translation = clamp(src.translation + batchParams.translationStep * randomInsideUnitSphere(seed, 10), gMin, gMax);
+        dst.translation = reflectIntoBox(src.translation + batchParams.translationStep * randomInsideUnitSphere(seed, 10), gMin, gMax);
     } else if (which == 1u) {
         float radius = max(info.ligandRadius, 1.0f);
         float3 rv = max(batchParams.rotationStep, batchParams.translationStep / radius) * randomInsideUnitSphere(seed, 20);
@@ -202,7 +217,16 @@ kernel void mcPerturbBatched(
     } else if (which - 2u < nTor) {
         dst.torsions[which - 2u] = gpuRandom(seed, 30 + which - 2u) * 2.0f * M_PI_F - M_PI_F;
     }
-    dst.numTorsions = int(nTor); dst.generation = src.generation + 1; dst.energy = 1e10f;
+    dst.numTorsions = int(nTor);
+    dst.generation = src.generation + 1;
+    dst.energy = 1e10f;
+    dst.stericEnergy = 0.0f;
+    dst.hydrophobicEnergy = 0.0f;
+    dst.hbondEnergy = 0.0f;
+    dst.torsionPenalty = 0.0f;
+    dst.clashPenalty = 0.0f;
+    dst.drusinaCorrection = 0.0f;
+    dst.constraintPenalty = 0.0f;
 }
 
 /// Batched Metropolis acceptance for virtual screening.
@@ -224,8 +248,9 @@ kernel void metropolisAcceptBatched(
             accept = true;
         } else {
             float T = max(batchParams.mcTemperature, 0.01f);
+            float rotScale = 1.0f + wRotEntropy * float(clamp(cand.numTorsions, 0, 32));
             uint seed = tid * 1103515245u + batchParams.generation * 12345u;
-            accept = gpuRandom(seed, 0) < exp((cur.energy - cand.energy) / T);
+            accept = gpuRandom(seed, 0) < exp((cur.energy - cand.energy) * rotScale / T);
         }
     }
     if (accept) { cur = cand; if (cand.energy < bp.energy || !isfinite(bp.energy)) bp = cand; }
@@ -263,10 +288,10 @@ kernel void mcPerturbReplica(
         : 0u;
 
     if (which == 0u) {
-        // Translation perturbation — scaled by temperature
+        // Translation perturbation — scaled by temperature, reflected into box
         float step = gaParams.translationStep * tempScale;
         float3 delta = step * randomInsideUnitSphere(seed, 10);
-        dst.translation = clamp(src.translation + delta, gMin, gMax);
+        dst.translation = reflectIntoBox(src.translation + delta, gMin, gMax);
     } else if (which == 1u) {
         // Rotation perturbation — scaled by temperature
         float radius = max(gaParams.ligandRadius, 1.0f);
@@ -286,17 +311,18 @@ kernel void mcPerturbReplica(
             ));
         }
     } else {
-        // Torsion perturbation — full random resample at high T, small perturbation at low T
+        // Torsion perturbation — Vina-style full [-pi, pi] resets (100% at high T, 50% at low T)
+        // mixed with local jumps so cold walkers can cross rotamer barriers and relax via L-BFGS.
         uint torsionIndex = which - 2u;
         if (torsionIndex < gaParams.numTorsions) {
-            if (tempScale > 1.5f) {
-                // High temperature: random resample for broad exploration
+            float resetProb = (tempScale > 1.5f)
+                ? 1.0f
+                : max(clamp(gaParams.torsionRandomResetProbability, 0.0f, 1.0f), 0.5f);
+            if (gpuRandom(seed, 29 + torsionIndex) < resetProb) {
                 dst.torsions[torsionIndex] = gpuRandom(seed, 30 + torsionIndex) * 2.0f * M_PI_F - M_PI_F;
             } else {
-                // Low temperature: Gaussian-like perturbation
                 float perturbation = (gpuRandom(seed, 30 + torsionIndex) - 0.5f) * gaParams.torsionStep * tempScale;
                 float newVal = src.torsions[torsionIndex] + perturbation;
-                // Wrap to [-pi, pi]
                 newVal = newVal - 2.0f * M_PI_F * floor((newVal + M_PI_F) / (2.0f * M_PI_F));
                 dst.torsions[torsionIndex] = newVal;
             }
@@ -311,6 +337,8 @@ kernel void mcPerturbReplica(
     dst.hbondEnergy = 0.0f;
     dst.torsionPenalty = 0.0f;
     dst.clashPenalty = 0.0f;
+    dst.drusinaCorrection = 0.0f;
+    dst.constraintPenalty = 0.0f;
 }
 
 /// Temperature-aware Metropolis acceptance for replica exchange.
@@ -340,7 +368,9 @@ kernel void metropolisAcceptReplica(
         if (!curValid || cand.energy < cur.energy) {
             accept = true;
         } else {
-            float acceptance = exp((cur.energy - cand.energy) / T);
+            // Undo N_rot normalization before Boltzmann test so N_rot doesn't inflate T.
+            float rotScale = 1.0f + wRotEntropy * float(min(gaParams.numTorsions, 32u));
+            float acceptance = exp((cur.energy - cand.energy) * rotScale / T);
             uint seed = tid * 92837111u + gaParams.generation * 689287499u + gaParams.runSeed * 1299827u + 17u;
             accept = gpuRandom(seed, 0) < min(acceptance, 1.0f);
         }
@@ -385,8 +415,9 @@ kernel void replicaSwap(
     float betaI = 1.0f / Ti;
     float betaJ = 1.0f / Tj;
 
-    // Metropolis swap criterion: P = min(1, exp((βi - βj)(Ei - Ej)))
-    float delta = (betaI - betaJ) * (coldEnergy - hotEnergy);
+    // Metropolis swap criterion on unnormalized energy: P = min(1, exp((βi - βj)(Ei - Ej) * rotScale))
+    float rotScale = 1.0f + wRotEntropy * float(min(gaParams.numTorsions, 32u));
+    float delta = (betaI - betaJ) * (coldEnergy - hotEnergy) * rotScale;
     float P = min(1.0f, exp(delta));
 
     uint seed = tid * 482711u + gaParams.generation * 937373u + gaParams.runSeed * 1299827u + 777u;

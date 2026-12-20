@@ -9,17 +9,29 @@ extension AppViewModel {
 
     // MARK: - Batch Docking
 
+    private func preparedBatchEntries(_ entries: [LigandEntry]) -> [LigandEntry] {
+        var seen = Set<UUID>()
+        return entries.filter { $0.hasPreparedStructure && seen.insert($0.id).inserted }
+    }
+
     func queueLigandsForBatchDocking(_ entries: [LigandEntry]) {
-        let prepared = entries.filter { !$0.atoms.isEmpty }
-        guard !prepared.isEmpty else {
+        guard !docking.engineBusy, !leadOpt.isDocking else {
+            workspace.statusMessage = "Wait for the current run before changing the queue."
+            return
+        }
+        let additions = preparedBatchEntries(entries)
+        guard !additions.isEmpty else {
             log.warn("No prepared ligands in selection — prepare them first", category: .dock)
             return
         }
+        let wasEmpty = docking.batchQueue.isEmpty
+        let prepared = preparedBatchEntries(docking.batchQueue + additions)
         docking.batchQueue = prepared
-        let first = prepared[0]
-        let mol = Molecule(name: first.name, atoms: first.atoms, bonds: first.bonds,
-                           title: first.smiles, smiles: first.smiles)
-        setLigandForDocking(mol)
+        if wasEmpty, let first = prepared.first {
+            let mol = Molecule(name: first.name, atoms: first.atoms, bonds: first.bonds,
+                               title: first.smiles, smiles: first.smiles)
+            setLigandForDocking(mol, entryID: first.id)
+        }
         log.success("Queued \(prepared.count) ligands for batch docking", category: .dock)
         workspace.statusMessage = "\(prepared.count) ligands queued — run from Docking tab"
     }
@@ -28,7 +40,17 @@ extension AppViewModel {
     /// docked; otherwise the batch task (also stored in `docking.batchDockingTask`).
     @discardableResult
     func dockEntries(_ entries: [LigandEntry]) -> Task<Void, Never>? {
-        let prepared = entries.filter { !$0.atoms.isEmpty }
+        guard !docking.engineBusy else { return nil }
+        if let issue = constraintIssue ?? docking.drusML1SetupIssue {
+            workspace.statusMessage = issue
+            log.error(issue, category: .dock)
+            return nil
+        }
+        guard !leadOpt.isDocking else {
+            workspace.statusMessage = "Finish or stop analog docking in Lead Opt first"
+            return nil
+        }
+        let prepared = preparedBatchEntries(entries)
         guard !prepared.isEmpty else {
             log.warn("No prepared ligands in selection — prepare them first", category: .dock)
             return nil
@@ -38,37 +60,52 @@ extension AppViewModel {
             return nil
         }
 
+        let method = docking.scoringMethod
+        let config = docking.dockingConfig
+        let dockingPH = molecules.protonationPH
+        let chargeMethod = docking.chargeMethod
+        let constraints = docking.pharmacophoreConstraints.filter(\.isEnabled)
+        docking.batchScoringMethod = method
+        docking.batchProteinID = prot.id
+        docking.batchPocket = pocket
         docking.isBatchDocking = true
         docking.batchResults = []
         docking.dockingResults = []
         docking.dockingPosesEvaluated = 0
         docking.batchProgress = (0, prepared.count)
-        log.info("Starting batch docking: \(prepared.count) ligands, scoring=\(docking.scoringMethod.rawValue)", category: .dock)
+        log.info("Starting batch docking: \(prepared.count) ligands, scoring=\(method.rawValue)", category: .dock)
         workspace.statusMessage = "Batch docking 0/\(prepared.count)..."
 
         docking.batchDockingTask = Task {
+            defer {
+                docking.batchDockingTask = nil
+                docking.isBatchDocking = false
+                if docking.isDocking {
+                    docking.isDocking = false
+                    renderer?.clearGhostPose()
+                    pushToRenderer()
+                }
+            }
+            guard !Task.isCancelled, molecules.protein === prot else { return }
             if docking.dockingEngine == nil, let device = computeDevice {
                 docking.dockingEngine = DockingEngine(device: device)
             }
             guard let engine = docking.dockingEngine else {
                 log.error("Failed to initialize docking engine", category: .dock)
-                docking.isBatchDocking = false
                 return
             }
 
             // Prepare protein for scoring (uses cache — instant if protein/pH unchanged)
-            let dockingPH = molecules.protonationPH
-            let chargeMethod = docking.chargeMethod
             let (scoringProtein, _) = await preparedProteinForDocking(protein: prot, pH: dockingPH, chargeMethod: chargeMethod)
+            guard !Task.isCancelled, molecules.protein === prot else { return }
 
-            attachReceptor(scoringProtein, to: engine)
-
-            // Bind pharmacophore buffers (required by all scoring kernels, even if empty)
-            engine.prepareConstraintBuffers(
-                docking.pharmacophoreConstraints.filter(\.isEnabled),
-                atoms: scoringProtein.atoms,
-                residues: scoringProtein.residues
-            )
+            do {
+                try attachReceptor(scoringProtein, to: engine, constraints: constraints)
+            } catch {
+                workspace.statusMessage = error.localizedDescription
+                log.error(error.localizedDescription, category: .dock)
+                return
+            }
 
             for (i, entry) in prepared.enumerated() {
                 guard !Task.isCancelled, docking.isBatchDocking else {
@@ -96,32 +133,39 @@ extension AppViewModel {
                 let mol = Molecule(name: entry.name, atoms: entry.atoms, bonds: entry.bonds,
                                    title: entry.smiles, smiles: entry.smiles)
                 molecules.ligand = mol
+                activeLigandEntryID = entry.id
                 docking.originalDockingLigand = mol
                 docking.currentInteractions = []
                 renderer?.updateInteractionLines([])
-                pushToRenderer()
+                if !docking.isLiveVisualPaused {
+                    pushToRenderer()
+                }
 
-                engine.onPoseUpdate = { [weak self] result, interactions in
+                engine.liveVisualizationEnabled = !docking.isLiveVisualPaused
+                engine.onPoseUpdate = { [weak self = self] result, interactions in
                     Task { @MainActor [weak self] in
-                        guard let self else { return }
+                        guard let self, self.docking.isDocking, self.docking.isBatchDocking,
+                              !self.docking.isStoppingDocking, !self.docking.isLiveVisualPaused,
+                              self.molecules.protein === prot,
+                              self.docking.originalDockingLigand === mol else { return }
                         self.docking.dockingBestEnergy = result.energy
                         self.docking.currentInteractions = interactions
                         if let (newAtoms, newBonds) = self.buildTransformedLigand(result: result, originalLigand: mol) {
                             self.renderer?.updateGhostPose(atoms: newAtoms, bonds: newBonds)
                         }
-                        if !interactions.isEmpty {
-                            self.renderer?.updateInteractionLines(interactions)
-                        }
+                        self.renderer?.updateInteractionLines(interactions)
                     }
                 }
-                engine.onGenerationComplete = { [weak self] gen, energy in
+                engine.onGenerationComplete = { [weak self = self] gen, energy in
                     Task { @MainActor [weak self] in
-                        self?.docking.dockingGeneration = gen
+                        guard let self, self.docking.isDocking, self.docking.isBatchDocking,
+                              !self.docking.isStoppingDocking, self.docking.originalDockingLigand === mol else { return }
+                        self.docking.dockingGeneration = gen
                     }
                 }
 
                 // Auto-tune per ligand (protein features already computed once)
-                var batchConfig = docking.dockingConfig
+                var batchConfig = config
                 if batchConfig.autoMode {
                     let heavyAtoms = entry.atoms.filter { $0.element != .H }.count
                     let torsions = RDKitBridge.buildTorsionTree(smiles: entry.smiles)?.count ?? 0
@@ -132,15 +176,7 @@ extension AppViewModel {
                         ligandHeavyAtoms: heavyAtoms,
                         ligandRotatableBonds: torsions
                     )
-                    batchConfig.populationSize = tuned.populationSize
-                    batchConfig.generationsPerRun = tuned.generationsPerRun
-                    batchConfig.numRuns = tuned.numRuns
-                    batchConfig.gridSpacing = tuned.gridSpacing
-                    batchConfig.localSearchFrequency = tuned.localSearchFrequency
-                    batchConfig.localSearchSteps = tuned.localSearchSteps
-                    batchConfig.explorationPhaseRatio = tuned.explorationPhaseRatio
-                    batchConfig.explorationTranslationStep = tuned.explorationTranslationStep
-                    batchConfig.explorationMutationRate = tuned.explorationMutationRate
+                    batchConfig.applySearchBudget(tuned)
                     log.info("  Auto: pop=\(tuned.populationSize) gen=\(tuned.generationsPerRun) runs=\(tuned.numRuns) (heavy=\(heavyAtoms) torsions=\(torsions))", category: .dock)
                 }
 
@@ -155,26 +191,30 @@ extension AppViewModel {
                     guard !Task.isCancelled, docking.isBatchDocking else { break }
                     let startResults = await engine.runDocking(
                         ligand: mol, pocket: pocket,
-                        config: batchConfig, scoringMethod: docking.scoringMethod)
+                        config: batchConfig, scoringMethod: method)
 
+                    guard molecules.protein === prot, docking.originalDockingLigand === mol else { return }
                     entryResults.append(contentsOf: startResults)
                 }
-                entryResults.sort { $0.energy < $1.energy }
+                if entryResults.first?.siteRankDelta == nil { entryResults.sort { $0.energy < $1.energy } }
 
                 docking.isDocking = false
+                docking.batchProgress = (i + 1, prepared.count)
                 log.info("[Batch] \(entry.name): \(entryResults.count) poses returned", category: .dock)
 
-                docking.batchResults.append((ligandName: entry.name, results: entryResults))
+                if Task.isCancelled && entryResults.isEmpty { break }
+                docking.batchResults.append(.init(ligand: entry, results: entryResults))
 
                 if let best = entryResults.first {
-                    let sm = docking.scoringMethod
-                    log.info(String(format: "  %@ best: %.1f %@", entry.name, best.displayScore(method: sm), sm.unitLabel), category: .dock)
-                    applyDockingPose(best, originalLigand: mol)
+                    log.info(String(format: "  %@ best: %.1f %@", entry.name, best.energy, method.unitLabel), category: .dock)
+                    renderer?.clearGhostPose()
+                    if !docking.isLiveVisualPaused {
+                        applyLiveDockingPose(best, originalLigand: mol)
+                    }
                 }
             }
 
-            docking.batchProgress = (prepared.count, prepared.count)
-            docking.isBatchDocking = false
+            if !Task.isCancelled { docking.batchProgress = (prepared.count, prepared.count) }
 
             docking.batchResults.sort { a, b in
                 let bestA = a.results.first?.energy ?? .infinity
@@ -182,36 +222,56 @@ extension AppViewModel {
                 return bestA < bestB
             }
 
-            if let bestBatch = docking.batchResults.first, let bestResult = bestBatch.results.first {
-                if let bestEntry = prepared.first(where: { $0.name == bestBatch.ligandName }) {
-                    let mol = Molecule(name: bestEntry.name, atoms: bestEntry.atoms,
-                                       bonds: bestEntry.bonds, title: bestEntry.smiles, smiles: bestEntry.smiles)
-                    molecules.ligand = mol
-                    docking.originalDockingLigand = mol
-                    applyDockingPose(bestResult, originalLigand: mol)
-                }
-                docking.dockingResults = bestBatch.results
+            docking.isBatchDocking = false
+            if let bestBatch = docking.batchResults.first, !bestBatch.results.isEmpty {
+                showBatchLigand(id: bestBatch.id)
             }
 
             if let pocket = docking.selectedPocket {
                 showGridBoxForPocket(pocket)
             }
 
-            let sm = docking.scoringMethod
-            let bestScore = docking.batchResults.first?.results.first.map { $0.displayScore(method: sm) } ?? 0
-            log.success("Batch complete: \(docking.batchResults.count) ligands, best: \(docking.batchResults.first?.ligandName ?? "?") (\(String(format: "%.1f", bestScore)) \(sm.unitLabel))", category: .dock)
+            if Task.isCancelled {
+                renderer?.clearGhostPose()
+                workspace.statusMessage = "Batch stopped — kept \(docking.batchResults.count) ligands"
+                return
+            }
+            let bestScore = docking.batchResults.first?.results.first.map { $0.energy } ?? 0
+            log.success("Batch complete: \(docking.batchResults.count) ligands, best: \(docking.batchResults.first?.ligandName ?? "?") (\(String(format: "%.1f", bestScore)) \(method.unitLabel))", category: .dock)
             workspace.statusMessage = "Batch complete — \(docking.batchResults.count) ligands ranked"
         }
         return docking.batchDockingTask
     }
 
     func cancelBatchDocking() {
-        docking.batchDockingTask?.cancel()
+        guard let task = docking.batchDockingTask, !task.isCancelled else { return }
+        task.cancel()
         docking.dockingEngine?.stopDocking()
-        docking.isDocking = false
-        docking.isBatchDocking = false
+        renderer?.clearGhostPose()
         log.info("Batch docking cancelled", category: .dock)
         workspace.statusMessage = "Batch docking cancelled"
+    }
+
+    /// Select a saved batch row without resolving a name against the current database.
+    func showBatchLigand(id: UUID) {
+        guard !docking.engineBusy, !leadOpt.isDocking,
+              let row = docking.batchResults.first(where: { $0.id == id }) else { return }
+        guard let protein = molecules.protein, protein.id == docking.batchProteinID else {
+            workspace.statusMessage = "Restore the batch receptor to display these poses"
+            return
+        }
+        let ligand = row.ligand
+        let count = ligand.atoms.lazy.filter { $0.element != .H }.count
+        guard count > 0, row.results.allSatisfy({ $0.transformedAtomPositions.count == count }) else {
+            workspace.statusMessage = "Batch coordinates do not match the saved ligand"
+            return
+        }
+        let molecule = Molecule(name: ligand.name, atoms: ligand.atoms, bonds: ligand.bonds,
+                                title: ligand.smiles, smiles: ligand.smiles)
+        setLigandForDocking(molecule, entryID: ligand.id)
+        docking.originalDockingLigand = molecules.ligand
+        docking.replaceResults(row.results, scoredWith: docking.batchScoringMethod, pocket: docking.batchPocket)
+        showDockingPose(at: 0)
     }
 
     // MARK: - Virtual Screening
@@ -224,11 +284,21 @@ extension AppViewModel {
         library: [(name: String, smiles: String)],
         config: VirtualScreeningPipeline.ScreeningConfig = .init()
     ) -> Task<Void, Never>? {
+        guard !leadOpt.isDocking else {
+            workspace.statusMessage = "Finish or stop analog docking in Lead Opt first"
+            return nil
+        }
         guard let pocket = docking.selectedPocket, let prot = molecules.protein else {
             log.error("Need protein and pocket for virtual screening", category: .dock)
             return nil
         }
 
+        guard !docking.engineBusy, !library.isEmpty else { return nil }
+        if let issue = constraintIssue {
+            workspace.statusMessage = issue
+            return nil
+        }
+        let constraints = docking.pharmacophoreConstraints
         let pipeline = docking.screeningPipeline ?? VirtualScreeningPipeline()
         pipeline.config = config
         docking.screeningPipeline = pipeline
@@ -242,13 +312,18 @@ extension AppViewModel {
         let progressTask = Task {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
-                guard !Task.isCancelled else { break }
+                guard !Task.isCancelled, docking.screeningTask?.isCancelled == false else { break }
                 docking.screeningState = pipeline.state
                 docking.screeningProgress = pipeline.progress
             }
         }
 
         docking.screeningTask = Task {
+            defer {
+                progressTask.cancel()
+                docking.screeningTask = nil
+            }
+            guard !Task.isCancelled else { return }
             if docking.dockingEngine == nil, let device = computeDevice {
                 docking.dockingEngine = DockingEngine(device: device)
             }
@@ -259,17 +334,19 @@ extension AppViewModel {
                 return
             }
 
+            // The rigid screening pipeline reuses the previous docking engine.
+            engine.flexEngine = nil
+            engine.activeTemplateHardCoreAtoms = []
             await pipeline.screen(
                 smilesLibrary: library,
                 dockingEngine: engine,
                 protein: prot,
                 pocket: pocket,
                 admetPredictor: pipeline.config.admetFilter && admetPredictor.isAvailable ? admetPredictor : nil,
-                constraints: docking.pharmacophoreConstraints
+                constraints: constraints
             )
 
-            progressTask.cancel()
-
+            guard !Task.isCancelled, molecules.protein === prot else { return }
             docking.screeningState = pipeline.state
             docking.screeningProgress = pipeline.progress
             docking.screeningHits = pipeline.hits
@@ -333,45 +410,12 @@ extension AppViewModel {
     @discardableResult
     func writeDockingResultsSDF(to url: URL) throws -> Int {
         guard !docking.dockingResults.isEmpty else { throw DockingExportError.noResults }
-        guard let lig = molecules.ligand else { throw DockingExportError.noLigand }
-
-        let poses = docking.dockingResults.prefix(Self.exportedPoseLimit)
-        var molBlocks: [String] = []
-        molBlocks.reserveCapacity(poses.count)
-        for (i, result) in poses.enumerated() {
-            let heavyAtoms = lig.atoms.filter { $0.element != .H }
-            var poseAtoms: [Atom] = []
-            var idMap: [Int: Int] = [:]
-            for (j, atom) in heavyAtoms.enumerated() {
-                guard j < result.transformedAtomPositions.count else { break }
-                idMap[atom.id] = poseAtoms.count
-                poseAtoms.append(Atom(
-                    id: poseAtoms.count, element: atom.element,
-                    position: result.transformedAtomPositions[j],
-                    name: atom.name, residueName: atom.residueName,
-                    residueSeq: atom.residueSeq, chainID: atom.chainID,
-                    charge: atom.charge, formalCharge: atom.formalCharge,
-                    isHetAtom: atom.isHetAtom
-                ))
-            }
-            var poseBonds: [Bond] = []
-            for bond in lig.bonds {
-                if let a = idMap[bond.atomIndex1], let b = idMap[bond.atomIndex2] {
-                    poseBonds.append(Bond(id: poseBonds.count, atomIndex1: a, atomIndex2: b, order: bond.order))
-                }
-            }
-            let props: [String: String] = [
-                "Rank": "\(i + 1)",
-                "Energy": String(format: "%.3f", result.energy),
-                "VdW": String(format: "%.3f", result.stericEnergy),
-                "Hydrophobic": String(format: "%.3f", result.hydrophobicEnergy),
-                "HBond": String(format: "%.3f", result.hbondEnergy),
-                "Cluster": "\(result.clusterID)"
-            ]
-            molBlocks.append(SDFWriter.molBlock(name: "\(lig.name)_pose\(i + 1)", atoms: poseAtoms,
-                                       bonds: poseBonds, properties: props))
+        guard let ligand = docking.originalDockingLigand ?? molecules.ligand else { throw DockingExportError.noLigand }
+        let poses = docking.dockingResults.prefix(Self.exportedPoseLimit).enumerated().map {
+            (rank: $0.offset + 1, result: $0.element)
         }
-        try SDFWriter.save(molBlocks.joined(), to: url)
+        let sdf = try SDFWriter.writeDockingPoses(poses, ligand: ligand, method: docking.resultScoringMethod)
+        try SDFWriter.save(sdf, to: url)
         return poses.count
     }
 
@@ -416,8 +460,8 @@ extension AppViewModel {
         let title = String(
             format: "Druse pose %d  score=%.2f %@",
             index + 1,
-            result.displayScore(method: docking.scoringMethod),
-            docking.scoringMethod.unitLabel
+            result.energy,
+            docking.resultScoringMethod.unitLabel
         )
         let pdb = PDBWriter.combinedPose(
             protein: molecules.protein,

@@ -1,0 +1,607 @@
+{
+  "name": "redock100-v1",
+  "rdkit": "2026.09.1",
+  "targets": 1350,
+  "cases": [
+    {
+      "pdb": "3gta",
+      "uniprot": "Q6R308",
+      "heavy": 36,
+      "rotors": 7
+    },
+    {
+      "pdb": "1xkk",
+      "uniprot": "P00533",
+      "heavy": 40,
+      "rotors": 11
+    },
+    {
+      "pdb": "1g32",
+      "uniprot": "P00734",
+      "heavy": 32,
+      "rotors": 6
+    },
+    {
+      "pdb": "1e2k",
+      "uniprot": "P03176",
+      "heavy": 18,
+      "rotors": 2
+    },
+    {
+      "pdb": "2y8c",
+      "uniprot": "Q8II92",
+      "heavy": 38,
+      "rotors": 12
+    },
+    {
+      "pdb": "2y81",
+      "uniprot": "P00742",
+      "heavy": 33,
+      "rotors": 5
+    },
+    {
+      "pdb": "2v8w",
+      "uniprot": "P06730",
+      "heavy": 33,
+      "rotors": 8
+    },
+    {
+      "pdb": "5dit",
+      "uniprot": "Q13451",
+      "heavy": 49,
+      "rotors": 15
+    },
+    {
+      "pdb": "5cp9",
+      "uniprot": "P14210",
+      "heavy": 10,
+      "rotors": 3
+    },
+    {
+      "pdb": "5b5f",
+      "uniprot": "P22629",
+      "heavy": 21,
+      "rotors": 3
+    },
+    {
+      "pdb": "3cfn",
+      "uniprot": "P02766",
+      "heavy": 21,
+      "rotors": 3
+    },
+    {
+      "pdb": "5oa2",
+      "uniprot": "Q06135",
+      "heavy": 50,
+      "rotors": 13
+    },
+    {
+      "pdb": "1j01",
+      "uniprot": "P07986",
+      "heavy": 18,
+      "rotors": 2
+    },
+    {
+      "pdb": "3gs6",
+      "uniprot": "Q9KU37",
+      "heavy": 27,
+      "rotors": 6
+    },
+    {
+      "pdb": "2aod",
+      "uniprot": "P04587",
+      "heavy": 55,
+      "rotors": 30
+    },
+    {
+      "pdb": "2gl0",
+      "uniprot": "Q8ZVF7",
+      "heavy": 19,
+      "rotors": 2
+    },
+    {
+      "pdb": "3zsy",
+      "uniprot": "Q76353",
+      "heavy": 32,
+      "rotors": 8
+    },
+    {
+      "pdb": "4gzw",
+      "uniprot": "K7N5N3",
+      "heavy": 46,
+      "rotors": 12
+    },
+    {
+      "pdb": "3ng4",
+      "uniprot": "Q9GK12",
+      "heavy": 23,
+      "rotors": 4
+    },
+    {
+      "pdb": "4f6u",
+      "uniprot": "P49336",
+      "heavy": 29,
+      "rotors": 6
+    },
+    {
+      "pdb": "4pfu",
+      "uniprot": "G4FEC0",
+      "heavy": 23,
+      "rotors": 4
+    },
+    {
+      "pdb": "3u10",
+      "uniprot": "Q9UL51",
+      "heavy": 22,
+      "rotors": 1
+    },
+    {
+      "pdb": "4r59",
+      "uniprot": "P00918",
+      "heavy": 25,
+      "rotors": 5
+    },
+    {
+      "pdb": "5jss",
+      "uniprot": "P00800",
+      "heavy": 31,
+      "rotors": 11
+    },
+    {
+      "pdb": "3wtm",
+      "uniprot": "P58154",
+      "heavy": 17,
+      "rotors": 3
+    },
+    {
+      "pdb": "4c1y",
+      "uniprot": "Q4WW81",
+      "heavy": 12,
+      "rotors": 1
+    },
+    {
+      "pdb": "2vw1",
+      "uniprot": "Q54727",
+      "heavy": 20,
+      "rotors": 5
+    },
+    {
+      "pdb": "5ef7",
+      "uniprot": "A7YT55",
+      "heavy": 23,
+      "rotors": 6
+    },
+    {
+      "pdb": "3s0d",
+      "uniprot": "Q1W640",
+      "heavy": 11,
+      "rotors": 6
+    },
+    {
+      "pdb": "5egu",
+      "uniprot": "O60885",
+      "heavy": 34,
+      "rotors": 10
+    },
+    {
+      "pdb": "2gvv",
+      "uniprot": "Q7SIG4",
+      "heavy": 15,
+      "rotors": 4
+    },
+    {
+      "pdb": "3ok9",
+      "uniprot": "P03366",
+      "heavy": 42,
+      "rotors": 12
+    },
+    {
+      "pdb": "4ybk",
+      "uniprot": "P00523",
+      "heavy": 38,
+      "rotors": 9
+    },
+    {
+      "pdb": "5g1z",
+      "uniprot": "A5K1A2",
+      "heavy": 22,
+      "rotors": 6
+    },
+    {
+      "pdb": "2jf4",
+      "uniprot": "P13482",
+      "heavy": 23,
+      "rotors": 4
+    },
+    {
+      "pdb": "5dh5",
+      "uniprot": "Q9Y233",
+      "heavy": 28,
+      "rotors": 7
+    },
+    {
+      "pdb": "4jal",
+      "uniprot": "P0AGJ7",
+      "heavy": 26,
+      "rotors": 7
+    },
+    {
+      "pdb": "1lst",
+      "uniprot": "P02911",
+      "heavy": 10,
+      "rotors": 5
+    },
+    {
+      "pdb": "5eqy",
+      "uniprot": "P35790",
+      "heavy": 32,
+      "rotors": 5
+    },
+    {
+      "pdb": "2v2c",
+      "uniprot": "P04789",
+      "heavy": 9,
+      "rotors": 3
+    },
+    {
+      "pdb": "4i7l",
+      "uniprot": "P00720",
+      "heavy": 7,
+      "rotors": 0
+    },
+    {
+      "pdb": "4qfl",
+      "uniprot": "A7Y7W1",
+      "heavy": 17,
+      "rotors": 5
+    },
+    {
+      "pdb": "4n5d",
+      "uniprot": "P55212",
+      "heavy": 14,
+      "rotors": 0
+    },
+    {
+      "pdb": "3td4",
+      "uniprot": "Q6RYW5",
+      "heavy": 13,
+      "rotors": 6
+    },
+    {
+      "pdb": "5vij",
+      "uniprot": "P35439",
+      "heavy": 21,
+      "rotors": 5
+    },
+    {
+      "pdb": "1x39",
+      "uniprot": "Q9XEI3",
+      "heavy": 22,
+      "rotors": 4
+    },
+    {
+      "pdb": "5ovr",
+      "uniprot": "P54829",
+      "heavy": 28,
+      "rotors": 5
+    },
+    {
+      "pdb": "1ejn",
+      "uniprot": "P00749",
+      "heavy": 25,
+      "rotors": 4
+    },
+    {
+      "pdb": "6ssy",
+      "uniprot": "Q47537",
+      "heavy": 7,
+      "rotors": 2
+    },
+    {
+      "pdb": "5f8y",
+      "uniprot": "H2FH31",
+      "heavy": 12,
+      "rotors": 1
+    },
+    {
+      "pdb": "1ax0",
+      "uniprot": "P16404",
+      "heavy": 15,
+      "rotors": 2
+    },
+    {
+      "pdb": "6gl8",
+      "uniprot": "P10415",
+      "heavy": 53,
+      "rotors": 7
+    },
+    {
+      "pdb": "3w9k",
+      "uniprot": "Q973T5",
+      "heavy": 16,
+      "rotors": 12
+    },
+    {
+      "pdb": "3ao2",
+      "uniprot": "Q72498",
+      "heavy": 17,
+      "rotors": 1
+    },
+    {
+      "pdb": "4ql1",
+      "uniprot": "P61964",
+      "heavy": 36,
+      "rotors": 6
+    },
+    {
+      "pdb": "3d50",
+      "uniprot": "Q24451",
+      "heavy": 20,
+      "rotors": 9
+    },
+    {
+      "pdb": "1nhu",
+      "uniprot": "P26663",
+      "heavy": 33,
+      "rotors": 7
+    },
+    {
+      "pdb": "3zqe",
+      "uniprot": "P41784",
+      "heavy": 28,
+      "rotors": 4
+    },
+    {
+      "pdb": "2qm9",
+      "uniprot": "P04117",
+      "heavy": 31,
+      "rotors": 5
+    },
+    {
+      "pdb": "3e12",
+      "uniprot": "O66496",
+      "heavy": 20,
+      "rotors": 9
+    },
+    {
+      "pdb": "3hmp",
+      "uniprot": "P33981",
+      "heavy": 16,
+      "rotors": 3
+    },
+    {
+      "pdb": "5nz4",
+      "uniprot": "C6KQL9",
+      "heavy": 20,
+      "rotors": 6
+    },
+    {
+      "pdb": "3pe2",
+      "uniprot": "P68400",
+      "heavy": 26,
+      "rotors": 3
+    },
+    {
+      "pdb": "4ucc",
+      "uniprot": "P03418",
+      "heavy": 20,
+      "rotors": 4
+    },
+    {
+      "pdb": "3sw8",
+      "uniprot": "Q939R9",
+      "heavy": 17,
+      "rotors": 5
+    },
+    {
+      "pdb": "2zq2",
+      "uniprot": "P00760",
+      "heavy": 30,
+      "rotors": 7
+    },
+    {
+      "pdb": "3m3z",
+      "uniprot": "P11142",
+      "heavy": 25,
+      "rotors": 6
+    },
+    {
+      "pdb": "4daf",
+      "uniprot": "C3P9L8",
+      "heavy": 18,
+      "rotors": 2
+    },
+    {
+      "pdb": "1gyx",
+      "uniprot": "P31992",
+      "heavy": 9,
+      "rotors": 1
+    },
+    {
+      "pdb": "4l4z",
+      "uniprot": "P76141",
+      "heavy": 14,
+      "rotors": 5
+    },
+    {
+      "pdb": "2j77",
+      "uniprot": "Q08638",
+      "heavy": 11,
+      "rotors": 1
+    },
+    {
+      "pdb": "2hah",
+      "uniprot": "P16088",
+      "heavy": 33,
+      "rotors": 11
+    },
+    {
+      "pdb": "4o3c",
+      "uniprot": "P19491",
+      "heavy": 9,
+      "rotors": 3
+    },
+    {
+      "pdb": "3buh",
+      "uniprot": "P56817",
+      "heavy": 16,
+      "rotors": 3
+    },
+    {
+      "pdb": "2vt3",
+      "uniprot": "O05521",
+      "heavy": 31,
+      "rotors": 8
+    },
+    {
+      "pdb": "4y3y",
+      "uniprot": "P11838",
+      "heavy": 8,
+      "rotors": 3
+    },
+    {
+      "pdb": "5upf",
+      "uniprot": "P43490",
+      "heavy": 31,
+      "rotors": 3
+    },
+    {
+      "pdb": "4ara",
+      "uniprot": "P21836",
+      "heavy": 25,
+      "rotors": 7
+    },
+    {
+      "pdb": "3eko",
+      "uniprot": "P07900",
+      "heavy": 16,
+      "rotors": 1
+    },
+    {
+      "pdb": "3r24",
+      "uniprot": "P0C6X7",
+      "heavy": 27,
+      "rotors": 7
+    },
+    {
+      "pdb": "2cgr",
+      "uniprot": "A2P1G9",
+      "heavy": 29,
+      "rotors": 9
+    },
+    {
+      "pdb": "1ui0",
+      "uniprot": "Q7WYV4",
+      "heavy": 8,
+      "rotors": 0
+    },
+    {
+      "pdb": "1ols",
+      "uniprot": "P12694",
+      "heavy": 26,
+      "rotors": 8
+    },
+    {
+      "pdb": "6g2l",
+      "uniprot": "Q9NPB1",
+      "heavy": 34,
+      "rotors": 7
+    },
+    {
+      "pdb": "3vh9",
+      "uniprot": "Q01693",
+      "heavy": 11,
+      "rotors": 0
+    },
+    {
+      "pdb": "2vxn",
+      "uniprot": "P48499",
+      "heavy": 10,
+      "rotors": 3
+    },
+    {
+      "pdb": "4ahs",
+      "uniprot": "P12497",
+      "heavy": 12,
+      "rotors": 1
+    },
+    {
+      "pdb": "3dsz",
+      "uniprot": "P80188",
+      "heavy": 49,
+      "rotors": 22
+    },
+    {
+      "pdb": "1jn4",
+      "uniprot": "P61823",
+      "heavy": 42,
+      "rotors": 10
+    },
+    {
+      "pdb": "4ynl",
+      "uniprot": "P27709",
+      "heavy": 46,
+      "rotors": 23
+    },
+    {
+      "pdb": "1b3h",
+      "uniprot": "P06202",
+      "heavy": 30,
+      "rotors": 15
+    },
+    {
+      "pdb": "6qge",
+      "uniprot": "P17931",
+      "heavy": 39,
+      "rotors": 9
+    },
+    {
+      "pdb": "6of5",
+      "uniprot": "P80366",
+      "heavy": 28,
+      "rotors": 13
+    },
+    {
+      "pdb": "3pcn",
+      "uniprot": "P00436",
+      "heavy": 12,
+      "rotors": 2
+    },
+    {
+      "pdb": "5j3l",
+      "uniprot": "P9WMC0",
+      "heavy": 15,
+      "rotors": 4
+    },
+    {
+      "pdb": "1zp8",
+      "uniprot": "P03368",
+      "heavy": 47,
+      "rotors": 14
+    },
+    {
+      "pdb": "3f80",
+      "uniprot": "P05089",
+      "heavy": 12,
+      "rotors": 6
+    },
+    {
+      "pdb": "3s5y",
+      "uniprot": "P06280",
+      "heavy": 11,
+      "rotors": 1
+    },
+    {
+      "pdb": "3agl",
+      "uniprot": "P17612",
+      "heavy": 63,
+      "rotors": 28
+    },
+    {
+      "pdb": "3pju",
+      "uniprot": "Q3KK31",
+      "heavy": 46,
+      "rotors": 2
+    }
+  ]
+}

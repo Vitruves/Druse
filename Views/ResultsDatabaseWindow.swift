@@ -22,18 +22,32 @@ struct ResultsDatabaseWindow: View {
     private static let columnStoreKey = "ui.resultsTable.columns"
     @State private var clusterLeadersOnly = false
     @State private var validPosesOnly = false
-    @State private var selectedBatchLigand: String? = nil
     @State private var showCorrelation: Bool = false
     @State private var showMultiPoseAnalysis: Bool = false
-    @State private var showInspector: Bool = true
-    @State private var showSidebar: Bool = true
+    @State private var showEnergyBreakdown: Bool = false
+    @State private var showStabilitySheet: Bool = false
+    @State private var screeningTab: ScreeningSheetTab = .correlation
+    @State private var activePKiThreshold: Float = 6.0
+    @State private var consensusMode: ConsensusMode = .zScore
+    @State private var diverseTopK: Int = 20
+
+    private enum ScreeningSheetTab: String, CaseIterable, Identifiable {
+        case correlation = "Correlation"
+        case enrichment = "ROC & BEDROC"
+        case consensus = "Consensus"
+        case diversity = "Diversity"
+        case states = "States / Ensemble"
+        var id: String { rawValue }
+    }
+    @AppStorage("ui.resultsShowInspector") private var showInspector: Bool = true
+    @AppStorage("ui.resultsShowSidebar") private var showSidebar: Bool = true
     @AppStorage("ui.resultsSidebarWidth") private var sidebarWidth = 240.0
     @AppStorage("ui.resultsInspectorWidth") private var inspectorWidth = 320.0
     @State private var filterText: String = ""
 
-    private var method: ScoringMethod { viewModel.docking.scoringMethod }
+    private var method: ScoringMethod { viewModel.docking.resultScoringMethod }
     private var results: [DockingResult] { viewModel.docking.dockingResults }
-    private var batch: [(ligandName: String, results: [DockingResult])] { viewModel.docking.batchResults }
+    private var batch: [DockingCoordinator.BatchResult] { viewModel.docking.batchResults }
 
     private var isFiltered: Bool {
         clusterLeadersOnly || validPosesOnly || (batch.isEmpty && !filterText.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -55,7 +69,7 @@ struct ResultsDatabaseWindow: View {
             if validPosesOnly && result.validity?.passed != true { return nil }
             if batch.isEmpty, !query.isEmpty,
                !("#\(index + 1)".hasPrefix(query) || "c\(result.clusterID)" == query) { return nil }
-            let score = result.displayScore(method: method)
+            let score = result.energy
             return PoseTableRow(
                 id: index,
                 result: result,
@@ -107,13 +121,12 @@ struct ResultsDatabaseWindow: View {
                         Divider()
                         inspector
                             .frame(width: Self.clamped(inspectorWidth, to: Self.inspectorRange))
-                            .background(.background)
+                            .background(.ultraThinMaterial)
                             .overlay(alignment: .leading) {
                                 PaneResizeHandle(width: $inspectorWidth, range: Self.inspectorRange, edge: .leading)
                             }
                     }
                 }
-                .overlay(alignment: .top) { Divider() }
                 .clipped()
                 .searchable(text: $filterText, placement: .toolbar,
                             prompt: batch.isEmpty ? "Filter poses (#3, C2)" : "Filter ligands")
@@ -130,15 +143,27 @@ struct ResultsDatabaseWindow: View {
         }
         .sheet(isPresented: $showCorrelation) {
             correlationAnalysisSheet
-                .frame(minWidth: 640, idealWidth: 720, minHeight: 540, idealHeight: 700)
+                .frame(minWidth: 680, idealWidth: 780, minHeight: 540, idealHeight: 700)
+        }
+        .sheet(isPresented: $showEnergyBreakdown) {
+            PoseEnergyAnalysisSheet()
+                .environment(viewModel)
+        }
+        .sheet(isPresented: $showStabilitySheet) {
+            PoseStabilitySheet()
+                .environment(viewModel)
         }
     }
 
     private var windowSubtitle: String {
         if results.isEmpty && batch.isEmpty { return "" }
-        if !batch.isEmpty { return "\(batch.count) ligands · \(results.count) poses" }
-        if let name = viewModel.molecules.ligand?.name, !name.isEmpty { return "\(name) · \(results.count) poses" }
-        return "\(results.count) poses"
+        let poseWord = results.count == 1 ? "pose" : "poses"
+        if !batch.isEmpty {
+            let ligWord = batch.count == 1 ? "ligand" : "ligands"
+            return "\(batch.count) \(ligWord) · \(results.count) \(poseWord)"
+        }
+        if let name = viewModel.molecules.ligand?.name, !name.isEmpty { return "\(name) · \(results.count) \(poseWord)" }
+        return "\(results.count) \(poseWord)"
     }
 
     // MARK: - Toolbar
@@ -153,7 +178,7 @@ struct ResultsDatabaseWindow: View {
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         ToolbarItem(placement: .navigation) {
-            Button { showSidebar.toggle() } label: {
+            Toggle(isOn: $showSidebar) {
                 Label("Sidebar", systemImage: "sidebar.leading")
             }
             .disabled(results.isEmpty && batch.isEmpty)
@@ -161,11 +186,31 @@ struct ResultsDatabaseWindow: View {
         }
         ToolbarItemGroup(placement: .primaryAction) {
             Button { showCorrelation = true } label: {
-                Label("Correlation…", systemImage: "chart.line.uptrend.xyaxis")
+                Label("Enrichment & Consensus…", systemImage: "chart.line.uptrend.xyaxis")
             }
             .labelStyle(.titleAndIcon)
-            .disabled(batch.isEmpty)
-            .help("Correlate docking scores with experimental affinity (batch results)")
+            .disabled(batch.isEmpty && results.isEmpty)
+            .help("Correlation, ROC/BEDROC enrichment, multi-scorer consensus, diversity and multi-state analysis")
+
+            Button {
+                if let idx = inspectedIndex { viewModel.showDockingPose(at: idx) }
+                showEnergyBreakdown = true
+            } label: {
+                Label("Energy & BUPA", systemImage: "flame")
+            }
+            .labelStyle(.titleAndIcon)
+            .disabled(results.isEmpty || viewModel.molecules.protein == nil)
+            .help("Per-residue energy hotspots, ligand atom map, BUPA and ΔSASA pocket fit")
+
+            Button {
+                if let idx = inspectedIndex { viewModel.showDockingPose(at: idx) }
+                showStabilitySheet = true
+            } label: {
+                Label("Stability MD", systemImage: "waveform.path.ecg")
+            }
+            .labelStyle(.titleAndIcon)
+            .disabled(results.isEmpty || viewModel.molecules.protein == nil || !PoseStabilityAnalyzer.isAvailable)
+            .help("Run OpenMM Langevin mini-MD to check pose stability and PLIF persistence")
 
             Button {
                 if let idx = inspectedIndex { openDiagram(idx) }
@@ -173,7 +218,7 @@ struct ResultsDatabaseWindow: View {
                 Label("Diagram", systemImage: "point.3.connected.trianglepath.dotted")
             }
             .labelStyle(.titleAndIcon)
-            .disabled(inspectedIndex == nil)
+            .disabled(inspectedIndex == nil || viewModel.molecules.protein == nil)
             .help("Open the 2D interaction diagram for the selected pose")
 
             Menu {
@@ -198,7 +243,7 @@ struct ResultsDatabaseWindow: View {
             .disabled(results.isEmpty)
             .help("Export poses (SDF) or the results table (CSV)")
 
-            Button { showInspector.toggle() } label: {
+            Toggle(isOn: $showInspector) {
                 Label("Inspector", systemImage: "sidebar.trailing")
             }
             .disabled(results.isEmpty && batch.isEmpty)
@@ -209,7 +254,10 @@ struct ResultsDatabaseWindow: View {
     // MARK: - Sidebar
 
     private var sidebar: some View {
-        List(selection: $selectedBatchLigand) {
+        List(selection: Binding<UUID?>(
+            get: { viewModel.activeLigandEntryID },
+            set: { id in if let id { viewModel.showBatchLigand(id: id) } }
+        )) {
             if batch.isEmpty {
                 Section("Current Run") {
                     HStack(spacing: DS.Space.s) {
@@ -222,32 +270,32 @@ struct ResultsDatabaseWindow: View {
                     }
                 }
             } else {
+                let rankByID = Dictionary(uniqueKeysWithValues: batch.enumerated().map { ($0.element.id, $0.offset + 1) })
+                let entryByID = Dictionary(viewModel.ligandDB.entries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 Section("Batch Ligands") {
-                    ForEach(Array(filteredBatch.enumerated()), id: \.element.ligandName) { _, entry in
-                        batchLigandRow(entry: entry)
-                            .tag(entry.ligandName)
+                    ForEach(filteredBatch) { entry in
+                        batchLigandRow(entry: entry, rank: rankByID[entry.id] ?? 1, affinity: entryByID[entry.id])
+                            .tag(entry.id)
                     }
                 }
             }
         }
         .listStyle(.sidebar)
-        .onChange(of: selectedBatchLigand) { _, name in
-            guard let name, let entry = batch.first(where: { $0.ligandName == name }) else { return }
-            viewModel.docking.selectedPoseIndices = []
-            ResultsActions.loadBatchLigand(named: name, results: entry.results, viewModel: viewModel)
-        }
     }
 
-    private var filteredBatch: [(ligandName: String, results: [DockingResult])] {
+    private var filteredBatch: [DockingCoordinator.BatchResult] {
         let query = filterText.trimmingCharacters(in: .whitespaces)
         guard !query.isEmpty else { return batch }
         return batch.filter { $0.ligandName.localizedCaseInsensitiveContains(query) }
     }
 
-    private func batchLigandRow(entry: (ligandName: String, results: [DockingResult])) -> some View {
-        let rank = (batch.firstIndex(where: { $0.ligandName == entry.ligandName }) ?? 0) + 1
+    private func batchLigandRow(
+        entry: DockingCoordinator.BatchResult,
+        rank: Int,
+        affinity: LigandEntry?
+    ) -> some View {
         let best = entry.results.first
-        let affinity = ligandAffinityData(for: entry.ligandName)
+        let method = viewModel.docking.batchScoringMethod
         return HStack(spacing: DS.Space.s) {
             Text(verbatim: "#\(rank)")
                 .font(DS.Font.monoSmall.weight(.semibold))
@@ -261,8 +309,8 @@ struct ResultsDatabaseWindow: View {
                     .truncationMode(.middle)
                 HStack(spacing: DS.Space.s) {
                     if let best {
-                        DSScoreBadge(best.displayScore(method: method), method: method)
-                        if let le = LigandMetrics.ligandEfficiency(score: best.displayScore(method: method), method: method,
+                        DSScoreBadge(best.energy, method: method)
+                        if let le = LigandMetrics.ligandEfficiency(score: best.energy, method: method,
                                                                    heavyAtoms: best.transformedAtomPositions.count) {
                             Text("LE \(TableFormat.ligandEfficiency(le))")
                                 .font(DS.Font.caption)
@@ -275,7 +323,7 @@ struct ResultsDatabaseWindow: View {
                         .font(DS.Font.caption)
                         .monospacedDigit()
                         .foregroundStyle(.tertiary)
-                    if let ki = affinity?.ki {
+                    if method != .drusML1, let ki = affinity?.ki {
                         Text(String(format: "Ki %.1f nM", ki))
                             .font(DS.Font.caption)
                             .monospacedDigit()
@@ -378,21 +426,21 @@ struct ResultsDatabaseWindow: View {
                 }
             }
 
-            if method.isAffinityScore {
-                TableColumn("Confidence", sortUsing: TableSort<PoseTableRow>("confidence") { .number($0.result.afConfidence) }) { row in
-                    TableNumberCell(text: String(format: "%.2f", row.result.afConfidence),
-                                    help: "Druse Affinity model confidence (0–1)")
+            if method == .drusML1 {
+                TableColumn("Pose Δ", sortUsing: TableSort<PoseTableRow>("poseDelta") { .number($0.result.siteRankDelta) }) { row in
+                    TableNumberCell(text: row.result.siteRankDelta.map { String(format: "%.3f", $0) } ?? "—",
+                                    help: "Relative pose quality cost within this ligand, unitless")
                 }
                 .width(min: 56, ideal: 76, max: 100)
                 .alignment(.trailing)
-                .customizationID("confidence")
+                .customizationID("poseDelta")
             } else {
                 Group {
-                    energyTermColumn("vdW", id: "vdw", help: "Steric (gauss + repulsion), kcal/mol") { $0.stericEnergy }
-                    energyTermColumn("Hydrophobic", id: "hydrophobic", help: "Hydrophobic contact term, kcal/mol") { $0.hydrophobicEnergy }
-                    energyTermColumn("H-bond", id: "hbond", help: "Hydrogen-bond term, kcal/mol") { $0.hbondEnergy }
-                    energyTermColumn("Torsion", id: "torsion", help: "Torsional entropy penalty, kcal/mol") { $0.torsionPenalty }
-                    energyTermColumn("Intra+", id: "intra",
+                    energyTermColumn("vdW", id: "vdw", minWidth: 48, idealWidth: 60, help: "Steric (gauss + repulsion), kcal/mol") { $0.stericEnergy }
+                    energyTermColumn("Hydrophobic", id: "hydrophobic", minWidth: 68, idealWidth: 88, help: "Hydrophobic contact term, kcal/mol") { $0.hydrophobicEnergy }
+                    energyTermColumn("H-bond", id: "hbond", minWidth: 52, idealWidth: 66, help: "Hydrogen-bond term, kcal/mol") { $0.hbondEnergy }
+                    energyTermColumn("Torsion", id: "torsion", minWidth: 54, idealWidth: 68, help: "Torsional entropy penalty, kcal/mol") { $0.torsionPenalty }
+                    energyTermColumn("Intra+", id: "intra", minWidth: 48, idealWidth: 60,
                                      help: "Ligand intramolecular energy, box and constraint penalties and scoring corrections, kcal/mol") { $0.intraAndOtherEnergy }
                         .defaultVisibility(.hidden)
                 }
@@ -486,13 +534,13 @@ struct ResultsDatabaseWindow: View {
     }
 
     private func energyTermColumn(
-        _ title: String, id: String, help: String,
+        _ title: String, id: String, minWidth: CGFloat = 44, idealWidth: CGFloat = 60, help: String,
         value: @escaping @Sendable (DockingResult) -> Float
     ) -> some TableColumnContent<PoseTableRow, TableSort<PoseTableRow>> {
         TableColumn(title, sortUsing: TableSort<PoseTableRow>(id) { .number(value($0.result)) }) { row in
             TableNumberCell(text: TableFormat.energyTerm(value(row.result)), help: help)
         }
-        .width(min: 44, ideal: 60, max: 90)
+        .width(min: minWidth, ideal: idealWidth, max: max(idealWidth + 24, 96))
         .alignment(.trailing)
         .customizationID(id)
     }
@@ -537,9 +585,10 @@ struct ResultsDatabaseWindow: View {
             Divider()
             Button("Save Pose as PDB…") { viewModel.exportDockingPosePDB(at: idx) }
                 .disabled(results[idx].transformedAtomPositions.isEmpty)
-            if let ligand = viewModel.docking.originalDockingLigand ?? viewModel.molecules.ligand {
-                Button("Use as Lead-Opt Reference") {
-                    viewModel.selectReferenceForOptimization(result: results[idx], ligand: ligand)
+            if (viewModel.docking.originalDockingLigand ?? viewModel.molecules.ligand) != nil {
+                Button("Optimize Ligand from Best Pose (#1)") {
+                    viewModel.optimizeBestPose()
+                    bringMainViewportToFront()
                 }
             }
         } else if indices.count > 1 {
@@ -566,7 +615,7 @@ struct ResultsDatabaseWindow: View {
 
     private func openDiagram(_ index: Int) {
         select(index)
-        viewModel.docking.interactionDiagramPoseIndex = index
+        guard viewModel.docking.activePoseIndex == index else { return }
         openWindow(id: "interaction-diagram")
     }
 
@@ -576,15 +625,16 @@ struct ResultsDatabaseWindow: View {
         let shown = tableRows.count
         let clusters = Set(results.map(\.clusterID).filter { $0 >= 0 }).count
         let selected = viewModel.docking.selectedPoseIndices.filter { $0 < results.count }
+        let poseWord = results.count == 1 ? "pose" : "poses"
         return DSWindowStatusBar {
-            Text(isFiltered ? "\(shown) of \(results.count) poses" : "\(results.count) poses")
+            Text(isFiltered ? "\(shown) of \(results.count) \(poseWord)" : "\(results.count) \(poseWord)")
             if clusters > 0 {
                 StatusSeparator()
                 Text(clusters == 1 ? "1 cluster" : "\(clusters) clusters")
             }
             if let best = results.first {
                 StatusSeparator()
-                Text("Best \(TableFormat.score(best.displayScore(method: method))) \(method.unitLabel)")
+                Text("Best \(TableFormat.score(best.energy)) \(method.unitLabel)")
             }
             if !batch.isEmpty {
                 StatusSeparator()
@@ -592,7 +642,7 @@ struct ResultsDatabaseWindow: View {
             }
         } trailing: {
             if let idx = inspectedIndex {
-                Text("Pose #\(idx + 1) · \(TableFormat.score(results[idx].displayScore(method: method))) \(method.unitLabel)")
+                Text("Pose #\(idx + 1) · \(TableFormat.score(results[idx].energy)) \(method.unitLabel)")
             } else if selected.count > 1 {
                 Text("\(selected.count) selected")
                     .foregroundStyle(DS.Color.accent)
@@ -615,17 +665,22 @@ struct ResultsDatabaseWindow: View {
                             DSTag("C\(result.clusterID)", monospaced: true)
                         }
                         Spacer(minLength: DS.Space.xs)
-                        DSScoreBadge(result.displayScore(method: method), method: method)
+                        DSScoreBadge(result.energy, method: method)
+                    }
+                    Button { openDiagram(idx) } label: {
+                        Label("Interaction Diagram", systemImage: "point.3.connected.trianglepath.dotted")
+                    }
+                    .buttonStyle(.dsPrimary)
+                    .disabled(viewModel.molecules.protein == nil)
+                    .help("Open the 2D interaction diagram for this pose")
+                    if viewModel.docking.activePoseIndex == idx, viewModel.molecules.protein != nil {
+                        miniInteractionDiagram
+                        interactionsSummary
+                    } else {
+                        PanelHint(text: "Show this pose in 3D with its receptor to inspect contacts.", icon: "info.circle")
                     }
                     energyBreakdownSection(result: result)
-                    interactionsSummary
-                    miniInteractionDiagram
                     VStack(spacing: DS.Space.s) {
-                        Button { openDiagram(idx) } label: {
-                            Label("2D Interaction Diagram", systemImage: "point.3.connected.trianglepath.dotted")
-                        }
-                        .buttonStyle(.dsSecondary)
-                        .help("Open the 2D interaction diagram for this pose")
                         Button {
                             viewModel.showDockingPose(at: idx)
                             bringMainViewportToFront()
@@ -638,25 +693,15 @@ struct ResultsDatabaseWindow: View {
                 }
                 .padding(DS.Space.l)
             }
+            .scrollEdgeEffectStyle(.soft, for: .top)
         } else if viewModel.sortedSelectedPoseIndices.count > 1 {
             multiSelectionPanel
         } else {
-            // Inspector-sized placeholder (the large step empty state overflows a 240 pt column).
-            VStack(spacing: DS.Space.s) {
-                Image(systemName: "cube")
-                    .font(.system(size: 28, weight: .light))
-                    .foregroundStyle(.tertiary)
-                Text("No Selection")
-                    .font(DS.Font.sectionTitle)
-                    .foregroundStyle(.secondary)
-                Text("Click a pose to show it in 3D and inspect its energy terms and contacts. ⌘-click several to overlay or compare them.")
-                    .font(DS.Font.secondary)
-                    .foregroundStyle(.tertiary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(DS.Space.l)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            DSCompactEmptyState(
+                icon: "cube",
+                title: "No Selection",
+                message: "Click a pose to show it in 3D and inspect its energy terms and contacts. ⌘-click several to overlay or compare them."
+            )
         }
     }
 
@@ -681,7 +726,7 @@ struct ResultsDatabaseWindow: View {
                                     .font(DS.Font.monoSmall.weight(.semibold))
                                     .foregroundStyle(.secondary)
                                     .frame(minWidth: 36, alignment: .leading)
-                                DSScoreBadge(results[idx].displayScore(method: method), method: method)
+                                DSScoreBadge(results[idx].energy, method: method)
                                 Spacer(minLength: DS.Space.xs)
                                 if results[idx].clusterID >= 0 {
                                     Text(verbatim: "C\(results[idx].clusterID)")
@@ -722,28 +767,29 @@ struct ResultsDatabaseWindow: View {
             }
             .padding(DS.Space.l)
         }
+        .scrollEdgeEffectStyle(.soft, for: .top)
     }
 
     private func energyBreakdownSection(result: DockingResult) -> some View {
-        let score = result.displayScore(method: method)
+        let score = result.energy
         let le = LigandMetrics.ligandEfficiency(score: score, method: method, heavyAtoms: heavyAtomCount)
         let rmsd = LigandMetrics.rmsd(result.transformedAtomPositions, results.first?.transformedAtomPositions ?? [])
         return VStack(alignment: .leading, spacing: DS.Space.s) {
-            DSSectionHeader(method.isAffinityScore ? "Score" : "Energy Breakdown")
+            DSSectionHeader(method == .drusML1 ? "Predicted interaction" : "Energy Breakdown")
             Grid(alignment: .leading, horizontalSpacing: DS.Space.l, verticalSpacing: DS.Space.xs) {
                 GridRow {
-                    Text(method.isAffinityScore ? "pKi" : "Total")
+                    Text("Total")
                         .font(DS.Font.label.weight(.medium))
                     DSScoreBadge(score, method: method)
                         .gridColumnAlignment(.trailing)
                 }
-                if method.isAffinityScore {
-                    GridRow {
-                        Text("Confidence").foregroundStyle(.secondary)
-                        Text(String(format: "%.2f", result.afConfidence))
+                if method == .drusML1 {
+                    if let delta = result.siteRankDelta {
+                        GridRow {
+                            Text("Pose Δ").foregroundStyle(.secondary)
+                            Text(String(format: "%.3f", delta)).monospacedDigit()
+                        }
                     }
-                    .font(DS.Font.label)
-                    .monospacedDigit()
                 } else {
                     breakdownRow("Steric (vdW)", result.stericEnergy)
                     breakdownRow("Hydrophobic", result.hydrophobicEnergy)
@@ -753,7 +799,7 @@ struct ResultsDatabaseWindow: View {
                 }
                 if let refine = result.refinementEnergy {
                     GridRow {
-                        Text("Refined (OpenMM)").foregroundStyle(DS.Color.pocket)
+                        Text("Pocket interaction").foregroundStyle(DS.Color.pocket)
                         Text(String(format: "%.2f", refine)).foregroundStyle(DS.Color.pocket)
                     }
                     .font(DS.Font.label)
@@ -837,7 +883,7 @@ struct ResultsDatabaseWindow: View {
                 Canvas { context, size in
                     drawMiniDiagram(context: context, size: size,
                                     interactions: interactions,
-                                    proteinAtoms: protein.atoms)
+                                    proteinAtoms: protein.atoms.filter { $0.element != .H })
                 }
                 .frame(height: 220)
                 .background(
@@ -860,9 +906,9 @@ struct ResultsDatabaseWindow: View {
         var residueInteractions: [String: [MolecularInteraction]] = [:]
         var residueClasses: [String: DiagramResidueClass] = [:]
         for inter in interactions {
-            guard inter.proteinAtomIndex < proteinAtoms.count else { continue }
+            guard proteinAtoms.indices.contains(inter.proteinAtomIndex) else { continue }
             let pa = proteinAtoms[inter.proteinAtomIndex]
-            let key = "\(pa.residueName)\(pa.residueSeq)"
+            let key = ResidueKey(name: pa.residueName, seq: pa.residueSeq, chain: pa.chainID).displayLabel(withChain: true)
             residueInteractions[key, default: []].append(inter)
             residueClasses[key] = DiagramResidueClass(residueName: pa.residueName)
         }
@@ -916,34 +962,385 @@ struct ResultsDatabaseWindow: View {
         }
     }
 
-    // MARK: - Correlation Analysis Sheet
+    // MARK: - Screening, Enrichment & Correlation Sheet (Post-Analysis 2E)
 
     private var correlationAnalysisSheet: some View {
         let pairs = affinityDockingPairs()
         return DSSheetScaffold(
-            title: "Docking vs. Experimental Affinity",
-            subtitle: "Rank agreement between each ligand's best docking score and its measured affinity.",
+            title: "Screening, Enrichment & Consensus",
+            subtitle: "Correlation, ROC/BEDROC enrichment, multi-scorer consensus and Murcko scaffold diversity.",
             systemImage: "chart.line.uptrend.xyaxis"
         ) {
-            if pairs.isEmpty {
-                DSEmptyState("No Affinity Data",
-                             systemImage: "chart.line.uptrend.xyaxis",
-                             description: "Import Ki, pKi or IC50 values in the Ligand Database to compute rank correlation with docking scores.")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: DS.Space.xl) {
-                        correlationStatistics(pairs: pairs)
-                        correlationScatter(pairs: pairs)
-                        rankComparisonTable(pairs: pairs)
-                        clusterConsensusSection
+            VStack(spacing: 0) {
+                Picker("Analysis", selection: $screeningTab) {
+                    ForEach(ScreeningSheetTab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
                     }
-                    .padding(DS.Space.xl)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .padding(.horizontal, DS.Space.xl)
+                .padding(.bottom, DS.Space.m)
+
+                Divider()
+
+                switch screeningTab {
+                case .correlation:
+                    if pairs.isEmpty {
+                        DSEmptyState("No Affinity Data",
+                                     systemImage: "chart.line.uptrend.xyaxis",
+                                     description: "Import Ki, pKi or IC50 values in the Ligand Database to compute rank correlation with docking scores.")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: DS.Space.xl) {
+                                correlationStatistics(pairs: pairs)
+                                correlationScatter(pairs: pairs)
+                                rankComparisonTable(pairs: pairs)
+                                clusterConsensusSection
+                            }
+                            .padding(DS.Space.xl)
+                        }
+                    }
+                case .enrichment:
+                    enrichmentView(pairs: pairs)
+                case .consensus:
+                    consensusView
+                case .diversity:
+                    diversityAndEfficiencyView
+                case .states:
+                    statesAndEnsembleView
                 }
             }
         } footer: {
-            Button("Done") { showCorrelation = false }
-                .keyboardShortcut(.defaultAction)
+            DSDoneButton(shortcut: .defaultAction) { showCorrelation = false }
+        }
+    }
+
+    @ViewBuilder
+    private func enrichmentView(pairs: [(ligand: String, dockingEnergy: Float, pKi: Float)]) -> some View {
+        let items = pairs.map { (name: $0.ligand, score: $0.dockingEnergy, isActive: $0.pKi >= activePKiThreshold) }
+        let metrics = ScreeningPostAnalyzer.computeEnrichment(items: items)
+        ScrollView {
+            VStack(alignment: .leading, spacing: DS.Space.l) {
+                PanelSliderRow(
+                    label: "Active cutoff (pKi ≥)",
+                    value: $activePKiThreshold,
+                    range: 4.0...9.0, step: 0.25,
+                    format: { String(format: "%.2f", $0) }
+                )
+                if let m = metrics {
+                    DSMetricGrid(columns: 4) {
+                        DSMetric("ROC-AUC", value: String(format: "%.3f", m.rocAUC),
+                                 tone: m.rocAUC >= 0.75 ? .success : m.rocAUC >= 0.6 ? .warning : .danger)
+                        DSMetric("PR-AUC", value: String(format: "%.3f", m.prAUC))
+                        DSMetric("BEDROC (α=20)", value: String(format: "%.3f", m.bedroc20),
+                                 tone: m.bedroc20 >= 0.5 ? .success : .neutral)
+                        DSMetric("BEDROC (α=80.5)", value: String(format: "%.3f", m.bedroc80))
+                    }
+                    DSMetricGrid(columns: 4) {
+                        DSMetric("EF 1%", value: String(format: "%.1f×", m.ef1), tone: .accent)
+                        DSMetric("EF 5%", value: String(format: "%.1f×", m.ef5), tone: .accent)
+                        DSMetric("EF 10%", value: String(format: "%.1f×", m.ef10))
+                        DSMetric("Actives", value: "\(m.activeCount)/\(m.totalCount)")
+                    }
+                    VStack(alignment: .leading, spacing: DS.Space.s) {
+                        DSSectionHeader("ROC Curve")
+                        Chart {
+                            LineMark(x: .value("FPR", 0.0), y: .value("TPR", 0.0))
+                                .foregroundStyle(.tertiary)
+                                .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                            LineMark(x: .value("FPR", 1.0), y: .value("TPR", 1.0))
+                                .foregroundStyle(.tertiary)
+                                .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                            ForEach(m.rocCurve) { pt in
+                                LineMark(x: .value("FPR", pt.fpr), y: .value("TPR", pt.tpr))
+                                    .foregroundStyle(DS.Color.accent)
+                                    .lineStyle(StrokeStyle(lineWidth: 2))
+                            }
+                        }
+                        .chartXScale(domain: 0...1)
+                        .chartYScale(domain: 0...1)
+                        .chartXAxisLabel("False Positive Rate")
+                        .chartYAxisLabel("True Positive Rate")
+                        .frame(height: 220)
+                        .dsCard()
+                    }
+                } else {
+                    PanelHint(
+                        text: "Need at least 1 active (pKi ≥ \(String(format: "%.2f", activePKiThreshold))) and 1 inactive ligand with experimental affinity data.",
+                        icon: "info.circle"
+                    )
+                }
+            }
+            .padding(DS.Space.xl)
+        }
+    }
+
+    private var consensusView: some View {
+        let (ligands, methods) = batchMultiScorerInputs()
+        let ranked = ScreeningPostAnalyzer.computeConsensus(ligands: ligands, methods: methods, mode: consensusMode)
+        return ScrollView {
+            VStack(alignment: .leading, spacing: DS.Space.l) {
+                PanelLabeledRow("Combination") {
+                    Picker("Combination", selection: $consensusMode) {
+                        ForEach(ConsensusMode.allCases, id: \.self) { m in Text(m.rawValue).tag(m) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                }
+                PanelHint(
+                    text: "Active score terms detected: \(methods.isEmpty ? "none" : methods.joined(separator: ", ")). Rescore with GBVI/WSA, GFN2 or DrusML1 to add orthogonal terms.",
+                    icon: "sparkles"
+                )
+                if !ranked.isEmpty {
+                    VStack(spacing: 0) {
+                        HStack(spacing: 0) {
+                            rankHeader("Rank", width: 52)
+                            rankHeader("Ligand", width: 170)
+                            rankHeader("Consensus", width: 84)
+                            ForEach(methods.prefix(4), id: \.self) { m in
+                                rankHeader(m, width: 76)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, DS.Space.s)
+                        .padding(.vertical, DS.Space.xs)
+                        Divider()
+                        ForEach(Array(ranked.prefix(50).enumerated()), id: \.element.id) { idx, row in
+                            HStack(spacing: 0) {
+                                Text("#\(row.consensusRank)").fontWeight(.semibold).frame(width: 52, alignment: .leading)
+                                Text(row.ligandName).lineLimit(1).truncationMode(.middle).frame(width: 170, alignment: .leading)
+                                Text(String(format: "%.3f", row.consensusScore)).foregroundStyle(DS.Color.accent).frame(width: 84, alignment: .leading)
+                                ForEach(methods.prefix(4), id: \.self) { m in
+                                    Text(row.methodScores[m].map { String(format: "%.2f", $0) } ?? "—")
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 76, alignment: .leading)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .font(DS.Font.monoSmall)
+                            .monospacedDigit()
+                            .padding(.horizontal, DS.Space.s)
+                            .padding(.vertical, DS.Space.xxs)
+                            .background(idx % 2 == 1 ? DS.Color.cardFill : Color.clear)
+                        }
+                    }
+                    .dsCard(padding: DS.Space.xs)
+                }
+            }
+            .padding(DS.Space.xl)
+        }
+    }
+
+    private var diversityAndEfficiencyView: some View {
+        let candidates = batchDiversityInputs()
+        let diverse = ScreeningPostAnalyzer.selectDiverseHits(candidates: candidates, topK: diverseTopK, maxPerBucket: 1, useScaffold: true, usePLIF: false)
+        return ScrollView {
+            VStack(alignment: .leading, spacing: DS.Space.l) {
+                PanelLabeledRow("Diverse Top-K") {
+                    Picker("Top-K", selection: $diverseTopK) {
+                        ForEach([10, 20, 30, 50], id: \.self) { Text("\($0)").tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 220)
+                }
+                if diverse.isEmpty {
+                    PanelHint(text: "Run a batch docking to inspect Murcko scaffold diversity, LE, LLE and apparent affinity.", icon: "info.circle")
+                } else {
+                    VStack(spacing: 0) {
+                        HStack(spacing: 0) {
+                            rankHeader("#", width: 42)
+                            rankHeader("Ligand", width: 150)
+                            rankHeader("Score", width: 64)
+                            rankHeader("LE", width: 54)
+                            rankHeader("LLE", width: 58)
+                            rankHeader("LELP", width: 58)
+                            rankHeader("E_app", width: 68)
+                            rankHeader("Scaffold", width: 110)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, DS.Space.s)
+                        .padding(.vertical, DS.Space.xs)
+                        Divider()
+                        ForEach(Array(diverse.enumerated()), id: \.element.id) { idx, hit in
+                            HStack(spacing: 0) {
+                                Text("\(hit.originalRank)").foregroundStyle(.secondary).frame(width: 42, alignment: .leading)
+                                Text(hit.ligandName).lineLimit(1).truncationMode(.middle).frame(width: 150, alignment: .leading)
+                                Text(String(format: "%.2f", hit.score)).frame(width: 64, alignment: .leading)
+                                Text(String(format: "%.2f", hit.efficiency.ligandEfficiency)).frame(width: 54, alignment: .leading)
+                                Text(hit.efficiency.lipophilicEfficiency.map { String(format: "%.1f", $0) } ?? "—").frame(width: 58, alignment: .leading)
+                                Text(hit.efficiency.lelp.map { String(format: "%.1f", $0) } ?? "—").frame(width: 58, alignment: .leading)
+                                Text(hit.efficiency.apparentAffinity.map { String(format: "%.2f", $0) } ?? "—").frame(width: 68, alignment: .leading)
+                                Text(hit.scaffoldKey).foregroundStyle(.secondary).lineLimit(1).frame(width: 110, alignment: .leading)
+                                Spacer(minLength: 0)
+                            }
+                            .font(DS.Font.monoSmall)
+                            .monospacedDigit()
+                            .padding(.horizontal, DS.Space.s)
+                            .padding(.vertical, DS.Space.xxs)
+                            .background(idx % 2 == 1 ? DS.Color.cardFill : Color.clear)
+                        }
+                    }
+                    .dsCard(padding: DS.Space.xs)
+                }
+            }
+            .padding(DS.Space.xl)
+        }
+    }
+
+    private var statesAndEnsembleView: some View {
+        // Group poses by chemical form (protomer/tautomer) and compute apparent affinity E_app = E_dock - RT ln(p)
+        var byForm: [String: (bestEnergy: Float, pop: Float?, count: Int)] = [:]
+        for r in results {
+            let label = r.formLabel ?? "Default form"
+            if let existing = byForm[label] {
+                byForm[label] = (min(existing.bestEnergy, r.energy), existing.pop ?? r.formPopulation, existing.count + 1)
+            } else {
+                byForm[label] = (r.energy, r.formPopulation, 1)
+            }
+        }
+        let formRows = byForm.map { label, info -> (label: String, dock: Float, pop: Float?, penalty: Float?, apparent: Float, count: Int) in
+            let eff = ScreeningPostAnalyzer.efficiencyMetrics(score: info.bestEnergy, heavyAtoms: max(heavyAtomCount, 1), logP: nil, formPopulation: info.pop)
+            return (label, info.bestEnergy, info.pop, eff.statePenalty, eff.apparentAffinity ?? info.bestEnergy, info.count)
+        }.sorted { $0.apparent < $1.apparent }
+
+        // Cross-docking / multi-form matrix across batch ligands (grouped by formLabel or clusterID)
+        var scoresByGroup: [String: [String: Float]] = [:]
+        for b in batch {
+            for r in b.results {
+                let targetKey = r.formLabel ?? (r.clusterID >= 0 ? "Cluster C\(r.clusterID)" : "Site")
+                if let prev = scoresByGroup[targetKey]?[b.ligandName] {
+                    scoresByGroup[targetKey]?[b.ligandName] = min(prev, r.energy)
+                } else {
+                    scoresByGroup[targetKey, default: [:]][b.ligandName] = r.energy
+                }
+            }
+        }
+        let crossRows = ScreeningPostAnalyzer.buildCrossDockingMatrix(scoresByTarget: scoresByGroup)
+
+        return ScrollView {
+            VStack(alignment: .leading, spacing: DS.Space.l) {
+                DSSectionHeader("Protomer / Tautomer Apparent Affinity (E_app = E_dock − RT ln p)", count: formRows.count)
+                if formRows.isEmpty {
+                    PanelHint(text: "No docking poses available.", icon: "info.circle")
+                } else {
+                    VStack(spacing: 0) {
+                        HStack(spacing: 0) {
+                            rankHeader("Chemical Form", width: 200)
+                            rankHeader("Poses", width: 52)
+                            rankHeader("E_dock", width: 72)
+                            rankHeader("Pop %", width: 64)
+                            rankHeader("ΔG_state", width: 76)
+                            rankHeader("E_app", width: 76)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, DS.Space.s)
+                        .padding(.vertical, DS.Space.xs)
+                        Divider()
+                        ForEach(Array(formRows.enumerated()), id: \.offset) { idx, row in
+                            HStack(spacing: 0) {
+                                Text(row.label).lineLimit(1).truncationMode(.middle).frame(width: 200, alignment: .leading)
+                                Text("\(row.count)").foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
+                                Text(String(format: "%.2f", row.dock)).frame(width: 72, alignment: .leading)
+                                Text(row.pop.map { String(format: "%.1f%%", $0 * 100) } ?? "—").foregroundStyle(.secondary).frame(width: 64, alignment: .leading)
+                                Text(row.penalty.map { String(format: "+%.2f", $0) } ?? "—").foregroundStyle(DS.Color.warning).frame(width: 76, alignment: .leading)
+                                Text(String(format: "%.2f", row.apparent)).fontWeight(.semibold).foregroundStyle(DS.Color.accent).frame(width: 76, alignment: .leading)
+                                Spacer(minLength: 0)
+                            }
+                            .font(DS.Font.monoSmall)
+                            .monospacedDigit()
+                            .padding(.horizontal, DS.Space.s)
+                            .padding(.vertical, DS.Space.xxs)
+                            .background(idx % 2 == 1 ? DS.Color.cardFill : Color.clear)
+                        }
+                    }
+                    .dsCard(padding: DS.Space.xs)
+                }
+
+                if !crossRows.isEmpty {
+                    DSSectionHeader("Multi-State / Cross-Mode Selectivity Matrix", count: crossRows.count)
+                    VStack(spacing: 0) {
+                        HStack(spacing: 0) {
+                            rankHeader("Ligand", width: 170)
+                            rankHeader("Preferred State/Mode", width: 170)
+                            rankHeader("Best", width: 72)
+                            rankHeader("Selectivity Δ", width: 96)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, DS.Space.s)
+                        .padding(.vertical, DS.Space.xs)
+                        Divider()
+                        ForEach(Array(crossRows.prefix(40).enumerated()), id: \.element.id) { idx, row in
+                            HStack(spacing: 0) {
+                                Text(row.ligandName).lineLimit(1).truncationMode(.middle).frame(width: 170, alignment: .leading)
+                                Text(row.bestTarget).lineLimit(1).truncationMode(.middle).frame(width: 170, alignment: .leading)
+                                Text(String(format: "%.2f", row.bestScore)).frame(width: 72, alignment: .leading)
+                                Text(String(format: "+%.2f kcal/mol", row.selectivityMargin))
+                                    .foregroundStyle(row.selectivityMargin >= 1.0 ? DS.Color.success : .secondary)
+                                    .frame(width: 96, alignment: .leading)
+                                Spacer(minLength: 0)
+                            }
+                            .font(DS.Font.monoSmall)
+                            .monospacedDigit()
+                            .padding(.horizontal, DS.Space.s)
+                            .padding(.vertical, DS.Space.xxs)
+                            .background(idx % 2 == 1 ? DS.Color.cardFill : Color.clear)
+                        }
+                    }
+                    .dsCard(padding: DS.Space.xs)
+                }
+            }
+            .padding(DS.Space.xl)
+        }
+    }
+
+    private func batchMultiScorerInputs() -> ([(id: String, name: String, scores: [String: Float])], [String]) {
+        var methods: [String] = []
+        var rows: [(id: String, name: String, scores: [String: Float])] = []
+        if !batch.isEmpty {
+            let primaryLabel = viewModel.docking.batchScoringMethod.shortLabel
+            for b in batch {
+                guard let best = b.results.first else { continue }
+                var map: [String: Float] = [primaryLabel: best.energy]
+                if let gb = best.gbwsaEnergy { map["GBVI/WSA"] = gb }
+                if let ref = best.refinementEnergy { map["PocketRef"] = ref }
+                if let gfn = best.gfn2Energy { map["GFN2"] = gfn }
+                for k in map.keys where !methods.contains(k) { methods.append(k) }
+                rows.append((id: b.id.uuidString, name: b.ligandName, scores: map))
+            }
+        } else {
+            let primaryLabel = method.shortLabel
+            for (i, r) in results.enumerated() {
+                var map: [String: Float] = [primaryLabel: r.energy]
+                if let gb = r.gbwsaEnergy { map["GBVI/WSA"] = gb }
+                if let ref = r.refinementEnergy { map["PocketRef"] = ref }
+                if let gfn = r.gfn2Energy { map["GFN2"] = gfn }
+                for k in map.keys where !methods.contains(k) { methods.append(k) }
+                rows.append((id: "\(i)", name: "Pose #\(i + 1)", scores: map))
+            }
+        }
+        return (rows, methods)
+    }
+
+    private func batchDiversityInputs() -> [(id: String, name: String, score: Float, smiles: String, heavyAtoms: Int, logP: Float?, formPop: Float?, plifClusterID: Int?)] {
+        viewModel.docking.batchResults.compactMap { b in
+            guard let best = b.results.first else { return nil }
+            let entry = viewModel.ligandDB.entries.first { $0.id == b.id }
+            let ha = max(best.transformedAtomPositions.count, entry?.descriptors?.heavyAtomCount ?? 20)
+            return (
+                id: b.id.uuidString,
+                name: b.ligandName,
+                score: best.energy,
+                smiles: entry?.smiles ?? "",
+                heavyAtoms: ha,
+                logP: entry?.descriptors?.logP,
+                formPop: best.formPopulation,
+                plifClusterID: best.clusterID >= 0 ? best.clusterID : nil
+            )
         }
     }
 
@@ -1119,25 +1516,14 @@ struct ResultsDatabaseWindow: View {
 
     // MARK: - Data Helpers
 
-    private struct AffinityData {
-        var ki: Float?      // nM
-        var pKi: Float?
-        var ic50: Float?    // nM
-    }
-
-    private func ligandAffinityData(for name: String) -> AffinityData? {
-        guard let entry = viewModel.ligandDB.entries.first(where: { $0.name == name }) else { return nil }
-        if entry.ki == nil && entry.pKi == nil && entry.ic50 == nil { return nil }
-        return AffinityData(ki: entry.ki, pKi: entry.pKi, ic50: entry.ic50)
-    }
-
     /// Build pairs of (ligand, docking energy, pKi) for correlation analysis.
     private func affinityDockingPairs() -> [(ligand: String, dockingEnergy: Float, pKi: Float)] {
+        guard viewModel.docking.batchScoringMethod != .drusML1 else { return [] }
         var pairs: [(ligand: String, dockingEnergy: Float, pKi: Float)] = []
 
         for batch in viewModel.docking.batchResults {
             guard let bestEnergy = batch.results.first?.energy else { continue }
-            if let entry = viewModel.ligandDB.entries.first(where: { $0.name == batch.ligandName }) {
+            if let entry = viewModel.ligandDB.entries.first(where: { $0.id == batch.id }) {
                 let pKi: Float?
                 if let pk = entry.pKi {
                     pKi = pk

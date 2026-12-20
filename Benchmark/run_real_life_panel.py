@@ -66,7 +66,7 @@ def parse_args():
     run_group = parser.add_argument_group("Run options (forwarded to run_benchmark.py)")
     run_group.add_argument(
         "--scoring", dest="_scoring_hint", default=None,
-        help="Scoring method(s): vina, drusina, druseaf, pignet2 (comma-separated)",
+        help="Scoring method(s): vina, drusina, drusml1, pignet2 (comma-separated)",
     )
     run_group.add_argument(
         "--preset", dest="_preset_hint", default=None,
@@ -602,7 +602,7 @@ def generate_debug_report(panel: dict, selected_cases: list[dict], result_paths:
                     "Review scoring function weights (VDW vs electrostatics vs H-bond)",
                     "Add explicit metal coordination scoring terms",
                     "Improve strain penalty calibration",
-                    "Consider ML rescoring of top poses (DruseAF, PIGNet2)",
+                    "Consider ML rescoring of top poses (DrusML1, PIGNet2)",
                 ],
             ))
 

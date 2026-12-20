@@ -1,8 +1,8 @@
 # Installation
 
-Installing Druse from the release DMG, clearing Gatekeeper on an unsigned build, and building the whole stack from source.
+Installing Druse via Homebrew, from the release DMG, or building the whole stack from source.
 
-Contents: [System requirements](#system-requirements) · [Install from the DMG](#install-from-the-dmg) · [Gatekeeper](#gatekeeper) · [Build from source](#build-from-source) · [Running the app you built](#running-the-app-you-built) · [Packaging a portable DMG](#packaging-a-portable-dmg) · [Version convention](#version-convention)
+Contents: [System requirements](#system-requirements) · [Install with Homebrew](#install-with-homebrew) · [Install from the DMG](#install-from-the-dmg) · [Gatekeeper](#gatekeeper) · [Build from source](#build-from-source) · [Running the app you built](#running-the-app-you-built) · [Packaging a portable DMG](#packaging-a-portable-dmg) · [Version convention](#version-convention)
 
 ## System requirements
 
@@ -14,28 +14,39 @@ Contents: [System requirements](#system-requirements) · [Install from the DMG](
 | XcodeGen (to build) | 2.35 or later (`options.minimumXcodeGenVersion: "2.35"`) |
 | Swift (to build) | 5.9 language mode, with `SWIFT_STRICT_CONCURRENCY: complete` |
 
-A release DMG built by `scripts/bundle_dmg.sh` carries its own copies of every non-system dynamic library, so an installed app needs no Homebrew packages. Homebrew is only required to build from source.
+A release DMG built by `scripts/bundle_dmg.sh` carries its own copies of every non-system dynamic library, so an installed app needs no Homebrew runtime libraries.
+
+## Install with Homebrew
+
+```bash
+brew install --cask vitruves/druse/druse
+```
+
+This installs both `/Applications/Druse.app` and the `druse` CLI / interactive REPL in your `PATH`. To add shell tab-completions (`zsh`, `bash`, `fish`):
+
+```bash
+druse --eval "cli completions install"
+```
+
+Upgrade later with `brew upgrade --cask druse`.
 
 ## Install from the DMG
 
 1. Download `Druse-<version>.dmg` from the [releases page](https://github.com/Vitruves/Druse/releases).
 2. Open the DMG and drag `Druse.app` onto the `Applications` symlink inside it.
-3. Launch Druse from Applications (see [Gatekeeper](#gatekeeper) for the first launch).
+3. Launch Druse directly from Applications.
 
 The DMG contains the app and an `/Applications` symlink; nothing else is installed, and the app writes only under your home folder (`~/.druse` for the PDB cache, logs and the terminal history — see [Settings](Settings.md)).
 
 ## Gatekeeper
 
-Druse is distributed unsigned (the bundle is ad-hoc signed, not Developer ID signed and not notarized), so macOS blocks it on first launch. Two ways around it:
+Official releases (v1.0.0+) are **signed with an Apple Developer ID certificate and notarized by Apple**, so macOS launches them directly with no Gatekeeper warning.
 
-- **Right-click to open.** Control-click `Druse.app` in Finder, choose **Open**, then **Open** again in the confirmation dialog. macOS remembers the decision for that copy of the app.
-- **Strip the quarantine attribute.** In Terminal:
+If you package an ad-hoc / unsigned build yourself from source, macOS blocks it on first launch until you strip the quarantine attribute:
 
 ```bash
 xattr -cr /Applications/Druse.app
 ```
-
-Both are needed only once per copy of the app. Moving or replacing the bundle re-applies the quarantine flag to the new copy.
 
 ## Build from source
 

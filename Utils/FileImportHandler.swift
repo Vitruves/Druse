@@ -27,8 +27,12 @@ enum FileImportHandler {
         panel.allowedContentTypes = [
             UTType(filenameExtension: "pdb"),
             UTType(filenameExtension: "ent"),
+            UTType(filenameExtension: "cif"),
+            UTType(filenameExtension: "mmcif"),
             UTType(filenameExtension: "sdf"),
+            UTType(filenameExtension: "sd"),
             UTType(filenameExtension: "mol"),
+            UTType(filenameExtension: "mol2"),
             UTType(filenameExtension: "smi"),
             UTType(filenameExtension: "csv"),
             UTType(filenameExtension: "tsv"),

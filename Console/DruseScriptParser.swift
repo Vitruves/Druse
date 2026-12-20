@@ -56,6 +56,12 @@ enum DruseScriptParser {
             case .quotedOption(let key, _, let value):
                 options[key.lowercased()] = value
             case .word(let word):
+                // Keep a separated equals sign for the binder's option-specific “key=value” hint.
+                if word.text == "=", !word.isQuoted, let previous = arguments.last,
+                   !previous.isQuoted, isOptionName(previous.text) {
+                    arguments.append(word)
+                    continue
+                }
                 // A word whose text before `=` cannot be an option name (an unquoted SMILES such as
                 // `CC(=O)O`) stays a positional argument.
                 guard !word.isQuoted, let split = try splitOption(word), isOptionName(split.key) else {
@@ -147,7 +153,7 @@ enum DruseScriptParser {
         guard let equals = word.text.firstIndex(of: "=") else { return nil }
         let key = String(word.text[..<equals])
         guard !key.isEmpty else {
-            throw ScriptSyntaxError(message: "'=' without an option name before it", location: word.location)
+            throw ScriptSyntaxError(message: "'=' without an option name before it (don't put spaces around '=', write key=value)", location: word.location)
         }
         let valueLocation = ScriptLocation(line: word.location.line, column: word.location.column + key.count + 1)
         let value = ScriptWord(text: String(word.text[word.text.index(after: equals)...]), isQuoted: false, location: valueLocation)

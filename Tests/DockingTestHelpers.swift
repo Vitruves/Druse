@@ -50,7 +50,7 @@ class DockingTestCase: XCTestCase {
     /// Call at the start of slow integration tests that download PDB files.
     /// Tests are skipped unless DRUSE_INTEGRATION_TESTS=1 is set in the environment.
     func requireIntegrationEnvironment() throws {
-        guard ProcessInfo.processInfo.environment["DRUSE_INTEGRATION_TESTS"] != nil else {
+        guard ProcessInfo.processInfo.environment["DRUSE_INTEGRATION_TESTS"] == "1" else {
             throw XCTSkip("Slow integration test — set DRUSE_INTEGRATION_TESTS=1 to run")
         }
     }
@@ -406,7 +406,7 @@ class DockingTestCase: XCTestCase {
 
         // Pocket detection
         print("  [\(pdbID)] Detecting pocket from crystal ligand...")
-        let pocket = await BindingSiteDetector.ligandGuidedPocket(
+        let pocket = BindingSiteDetector.ligandGuidedPocket(
             protein: protein, ligand: crystalLigand, distance: 6.0)
         guard let pocket else { throw XCTSkip("\(pdbID) pocket detection failed") }
         printPocketDebug(pocket, label: "\(pdbID)-Pocket")

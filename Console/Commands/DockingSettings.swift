@@ -12,14 +12,14 @@ import Foundation
 // settable, validated, documented and completable everywhere at once.
 //
 // Fields of `DockingConfig` that no engine code reads (clash overlap/scale, ensemble
-// multi-start, flex refinement steps, diffusion parallel poses, fragment anchor local-search
-// steps, GFN2 freezeProtein, useAFv4Rescore, FlexibleResidueConfig.rotamerResolution) are
+// multi-start, flex refinement steps, fragment anchor local-search
+// steps, GFN2 freezeProtein, FlexibleResidueConfig.rotamerResolution) are
 // deliberately absent: a setting that changes nothing would mislead.
 
 /// Group of related docking settings, in the order `dock config` prints them.
 enum DockingSettingSection: String, CaseIterable {
     case method, budget, grid, operators, local, exploration, torsions, rerank, strain
-    case fragment, remc, diffusion, gfn2, receptor
+    case ensemble, fragment, remc, gfn2, receptor
 
     /// Heading printed by `dock config`.
     var title: String {
@@ -33,9 +33,9 @@ enum DockingSettingSection: String, CaseIterable {
         case .torsions: "Ligand torsions"
         case .rerank: "Explicit rerank of top clusters"
         case .strain: "MMFF94 ligand strain penalty"
+        case .ensemble: "Ensemble multi-start (forms × conformers)"
         case .fragment: "Fragment-based search (search=fragment)"
         case .remc: "Replica exchange (search=remc)"
-        case .diffusion: "Diffusion-guided search (search=diffusion)"
         case .gfn2: "GFN2-xTB post-docking refinement"
         case .receptor: "Receptor flexibility"
         }
@@ -86,7 +86,7 @@ enum DockingSettings {
     @discardableResult
     static func apply(_ inv: ConsoleInvocation, keys: [String]? = nil) throws -> [String] {
         let vm = inv.viewModel
-        var draft = vm.docking
+        var draft = vm.docking.settingsDraft()
         var applied: [String] = []
         for setting in all where keys?.contains(setting.key) ?? true {
             guard let value = inv.values[setting.key] else { continue }
@@ -94,13 +94,18 @@ enum DockingSettings {
             applied.append(setting.key)
         }
         guard !applied.isEmpty else { return [] }
+        if draft.scoringMethod == .drusML1 {
+            guard draft.dockingConfig.explicitRerankTopClusters > 0 else {
+                throw ConsoleError("DrusML1 requires rerank-clusters greater than zero.")
+            }
+        }
         commit(draft, to: vm)
         return applied
     }
 
     /// Restores every setting (or one section) to its default.
     static func reset(_ vm: AppViewModel, section: DockingSettingSection?) {
-        var draft = vm.docking
+        var draft = vm.docking.settingsDraft()
         let fresh = defaults
         for setting in all where section == nil || setting.section == section {
             setting.restore(&draft, fresh)
@@ -157,10 +162,14 @@ enum DockingSettings {
     static let all: [DockingSetting] = [
         // Method
         choice("search", .method, "Search algorithm", \.dockingConfig.searchMethod, ConsoleNames.searchMethods),
+        choice("placement", .method, "Initial pose placement strategy (alpha-sphere Triangle Matcher / hybrid / random)",
+               \.dockingConfig.placementMethod, DockingNames.placementMethods),
         choice("scoring", .method, "Scoring function used during search and for ranking", \.scoringMethod,
                ConsoleNames.scoringMethods) { draft in
-            if draft.scoringMethod == .pignet2, Bundle.main.url(forResource: "PIGNet2", withExtension: "weights") == nil {
-                throw ConsoleError("PIGNet2 weights are not bundled with this build — use vina, drusina or druseaf")
+            let method = draft.scoringMethod
+            if (method == .pignet2 || method == .drusML1),
+               Bundle.main.url(forResource: method.rawValue, withExtension: "weights") == nil {
+                throw ConsoleError("\(method.rawValue) weights are not bundled with this build")
             }
         },
         choice("charges", .method, "Partial-charge model for the receptor and ligand", \.chargeMethod, ConsoleNames.chargeMethods),
@@ -242,6 +251,8 @@ enum DockingSettings {
               \.dockingConfig.torsionPerturbationScale, 0...3, then: manualTorsions),
 
         // Rerank
+        choice("vina-ranking", .rerank, "Vina pose order (site uses contacts and consensus for a known, rigid site)",
+               \.dockingConfig.vinaRanking, [("energy", .energy), ("site", .site)]),
         int("rerank-clusters", .rerank, "Top cluster representatives rescored against explicit receptor atoms (0 = off)",
             \.dockingConfig.explicitRerankTopClusters, 0...100),
         int("rerank-variants", .rerank, "Seeded variants refined around each reranked representative",
@@ -249,13 +260,42 @@ enum DockingSettings {
         int("rerank-steps", .rerank, "Local-search steps of the rerank refinement",
             \.dockingConfig.explicitRerankLocalSearchSteps, 0...200),
 
+        choice("pocket-refine", .method, "Post-docking pocket relaxation of the top three poses (ranking unchanged)",
+               \.dockingConfig.pocketRefinement, [("metal", .metal), ("openmm", .openmm), ("off", .off)]),
+        bool("complex-refine", .method, "Run joint Metal ligand+pocket OBC-II GBSA refinement after docking",
+             \.dockingConfig.complexRefinementEnabled),
+        choice("complex-mode", .method, "Complex force-field refinement mode (rigid ligand-only or induced-fit joint pocket)",
+               \.dockingConfig.complexRefinement.mode, [("rigid", .rigid), ("induced-fit", .inducedFit)]),
+
         // Strain
-        bool("strain", .strain, "Add an MMFF94 strain penalty after docking (not applied with scoring=vina)",
+        bool("strain", .strain, "Add an MMFF94 strain penalty after docking (skipped for Vina and DrusML1)",
              \.dockingConfig.strainPenaltyEnabled),
         float("strain-threshold", .strain, "Strain tolerated before penalizing (docked − relaxed MMFF94 energy)",
               \.dockingConfig.strainPenaltyThreshold, 0...100, unit: "kcal/mol"),
         float("strain-weight", .strain, "Penalty = weight × (strain − threshold)",
               \.dockingConfig.strainPenaltyWeight, 0...10),
+
+        // Ensemble multi-start
+        bool("ensemble", .ensemble, "Dock all qualifying protomer × tautomer × conformer forms in one run",
+             \.dockingConfig.ensemble.enabled),
+        DockingSetting(
+            key: "ensemble-cutoff", section: .ensemble,
+            summary: "Minimum Boltzmann population fraction to include a chemical form",
+            type: .float, rangeText: "0–1",
+            read: { format(Float($0.dockingConfig.ensemble.populationCutoff)) },
+            write: { draft, value in
+                guard case .float(let number) = value else { return }
+                guard (0.0...1.0).contains(number) else {
+                    throw ConsoleError("ensemble-cutoff must be between 0 and 1, got \(number)")
+                }
+                draft.dockingConfig.ensemble.populationCutoff = number
+            },
+            restore: { draft, fresh in draft.dockingConfig.ensemble.populationCutoff = fresh.dockingConfig.ensemble.populationCutoff }
+        ),
+        int("ensemble-conformers", .ensemble, "Maximum conformers per qualifying chemical form (0 = all)",
+            \.dockingConfig.ensemble.maxConformersPerForm, 0...50),
+        bool("ensemble-boltzmann", .ensemble, "Add -RT·ln(population) free-energy offset when ranking forms",
+             \.dockingConfig.ensemble.populationWeighting),
 
         // Fragment
         int("fragment-beam", .fragment, "Partial poses kept at each fragment growth step",
@@ -297,15 +337,6 @@ enum DockingSettings {
         int("remc-swap", .remc, "Attempt replica swaps every N steps", \.dockingConfig.replicaExchange.swapInterval, 1...1000),
         int("remc-steps", .remc, "Monte Carlo steps per replica", \.dockingConfig.replicaExchange.stepsPerReplica, 1...100_000),
 
-        // Diffusion
-        int("diffusion-steps", .diffusion, "Reverse-diffusion denoising steps", \.dockingConfig.diffusion.numDenoisingSteps, 1...1000),
-        choice("diffusion-schedule", .diffusion, "Noise variance schedule", \.dockingConfig.diffusion.noiseSchedule,
-               DockingNames.noiseSchedules),
-        float("diffusion-guidance", .diffusion, "Scale of the DruseAF attention-gradient guidance",
-              \.dockingConfig.diffusion.guidanceScale, 0...10),
-        int("diffusion-refine", .diffusion, "Vina gradient local-search steps after denoising",
-            \.dockingConfig.diffusion.refinementSteps, 0...1000),
-
         // GFN2
         bool("gfn2", .gfn2, "Refine the top poses with GFN2-xTB after every docking run", \.dockingConfig.gfn2Refinement.enabled),
         int("gfn2-top", .gfn2, "Top poses optimized", \.dockingConfig.gfn2Refinement.topPosesToRefine, 1...500),
@@ -324,6 +355,8 @@ enum DockingSettings {
               \.dockingConfig.gfn2Refinement.maxRMSD, 0...10, unit: "Å"),
 
         // Receptor
+        choice("water", .receptor, "Crystallographic water policy during docking (fixed, strip, or displaceable with bridging/cost)",
+               \.dockingConfig.waterDockingMode, [("fixed", .fixed), ("strip", .strip), ("displaceable", .displaceable)]),
         DockingSetting(
             key: "flex-auto", section: .receptor,
             summary: "Soft flexibility of up to 6 pocket-lining sidechains chosen at launch (replaces manual 'flex add' residues)",
@@ -453,11 +486,14 @@ enum DockingSettings {
 
 /// Lower-case option values for the docking enums `ConsoleNames` does not cover.
 enum DockingNames {
+    static let placementMethods: [(String, PlacementMethod)] = [
+        ("hybrid", .hybrid), ("triangle", .triangle), ("random", .random)
+    ]
+    static let templateModes: [(String, TemplateDockingMode)] = [
+        ("off", .off), ("tethered", .tethered), ("hard", .hard)
+    ]
     static let torsionPresets: [(String, TorsionSearchPreset)] = [
         ("balanced", .balanced), ("redocking", .redocking), ("exploratory", .exploratory), ("manual", .manual)
-    ]
-    static let noiseSchedules: [(String, DiffusionDockingConfig.NoiseSchedule)] = [
-        ("linear", .linear), ("cosine", .cosine), ("quadratic", .quadratic)
     ]
     static let gfn2Solvation: [(String, GFN2SolvationMode)] = [("none", .none), ("alpb", .water), ("gbsa", .gbsa)]
     static let gfn2Levels: [(String, GFN2OptLevel)] = [("crude", .crude), ("normal", .normal), ("tight", .tight)]

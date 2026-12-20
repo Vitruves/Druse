@@ -66,7 +66,8 @@ extension DruseInterpreter {
                 return true
             }
             guard !hits.isEmpty else {
-                throw ConsoleError("no residue matches '\(spec)'")
+                let chains = protein.chains.map(\.id).joined(separator: ", ")
+                throw ConsoleError("no residue matches '\(spec)' in \(protein.name) (chains: \(chains); use 'residue list' to see residues)")
             }
             matched.formUnion(hits)
         }
@@ -135,7 +136,8 @@ extension DruseInterpreter {
             category: .selection,
             forms: [
                 ConsoleForm(path: ["residue"], summary: "Select residues by specification",
-                            arguments: [ConsoleParameter(name: "residues", type: .string, summary: residueSpecSummary, isVariadic: true)],
+                            arguments: [ConsoleParameter(name: "residues", type: .string, summary: residueSpecSummary,
+                                                         isVariadic: true, completion: .residue(.all))],
                             options: [add]) { inv in
                     let vm = inv.viewModel
                     let protein = try loadedProtein(vm)
@@ -145,7 +147,7 @@ extension DruseInterpreter {
                     reportSelection(inv, "Selected \(compactResidueList(indices, in: protein))")
                 },
                 ConsoleForm(path: ["chain"], summary: "Select every residue of a chain (and ligand atoms carrying that chain ID)",
-                            arguments: [ConsoleParameter(name: "id", type: .string, summary: "Chain ID (case-sensitive)")]) { inv in
+                            arguments: [ConsoleParameter(name: "id", type: .string, summary: "Chain ID (case-sensitive)", completion: .chain())]) { inv in
                     let vm = inv.viewModel
                     let protein = try loadedProtein(vm)
                     let id = inv.requiredString("id")
@@ -164,13 +166,14 @@ extension DruseInterpreter {
                             ],
                             options: [
                                 add,
-                                ConsoleParameter(name: "pose", type: .int, summary: "With 'of ligand': measure from docked pose N instead of the displayed ligand")
+                                ConsoleParameter(name: "pose", type: .int, summary: "With 'of ligand': measure from docked pose N instead of the displayed ligand",
+                                                 completion: .pose())
                             ]) { inv in
                     try selectWithin(inv)
                 },
                 ConsoleForm(path: ["ss"], summary: "Select residues by secondary structure (assigned from backbone H-bonds when the file has none)",
                             arguments: [ConsoleParameter(name: "type", type: .choice(["helix", "sheet", "turn", "loop"]), summary: "Secondary-structure class; loop = coil")],
-                            options: [ConsoleParameter(name: "chain", type: .string, summary: "Only this chain")]) { inv in
+                            options: [ConsoleParameter(name: "chain", type: .string, summary: "Only this chain", completion: .chain())]) { inv in
                     let vm = inv.viewModel
                     let protein = try loadedProtein(vm)
                     let chain = inv.string("chain")
@@ -366,6 +369,7 @@ extension DruseInterpreter {
     /// `subset`: named residue sets, the console side of the Sequence step's subsets.
     private static func subsetCommand() -> ConsoleCommand {
         let name = ConsoleParameter(name: "name", type: .string, summary: "Subset name (quote names with spaces)")
+        let existingSubset = ConsoleParameter(name: "name", type: .string, summary: "Subset name (quote names with spaces)", completion: .subset)
         return ConsoleCommand(
             name: "subset",
             summary: "Named residue sets: save the selection, recall it, show or hide it",
@@ -398,21 +402,21 @@ extension DruseInterpreter {
                     }
                     inv.emit(.output, ConsoleTable.render(["Name", "Residues", "Shown", "Members"], rows, rightAligned: [1]))
                 },
-                ConsoleForm(path: ["select"], summary: "Make a subset the current selection", arguments: [name]) { inv in
+                ConsoleForm(path: ["select"], summary: "Make a subset the current selection", arguments: [existingSubset]) { inv in
                     let vm = inv.viewModel
                     _ = try loadedProtein(vm)
                     vm.selectSubset(id: try subset(named: inv.requiredString("name"), in: vm).id)
                     reportSelection(inv, "Selected subset '\(inv.requiredString("name"))'")
                 },
-                ConsoleForm(path: ["remove"], summary: "Delete a subset (the residues stay)", arguments: [name]) { inv in
+                ConsoleForm(path: ["remove"], summary: "Delete a subset (the residues stay)", arguments: [existingSubset]) { inv in
                     let vm = inv.viewModel
                     vm.deleteSubset(id: try subset(named: inv.requiredString("name"), in: vm).id)
                     inv.emit(.success, "Removed subset '\(inv.requiredString("name"))'")
                 },
-                ConsoleForm(path: ["show"], summary: "Highlight a subset in the 3D view", arguments: [name], isGUIOnly: true) { inv in
+                ConsoleForm(path: ["show"], summary: "Highlight a subset in the 3D view", arguments: [existingSubset], isGUIOnly: true) { inv in
                     try setSubsetVisibility(inv, visible: true)
                 },
-                ConsoleForm(path: ["hide"], summary: "Stop highlighting a subset in the 3D view", arguments: [name], isGUIOnly: true) { inv in
+                ConsoleForm(path: ["hide"], summary: "Stop highlighting a subset in the 3D view", arguments: [existingSubset], isGUIOnly: true) { inv in
                     try setSubsetVisibility(inv, visible: false)
                 }
             ],
@@ -430,7 +434,9 @@ extension DruseInterpreter {
         if let hint = ConsoleSuggest.closest(name, in: subsets.map(\.name)) {
             message += " — did you mean '\(hint)'?"
         } else if subsets.isEmpty {
-            message += " — there are no subsets yet"
+            message += " — there are no subsets yet (select residues and run 'subset save <name>')"
+        } else {
+            message += " — available: \(subsets.map(\.name).prefix(8).joined(separator: ", "))"
         }
         throw ConsoleError(message)
     }
@@ -448,7 +454,7 @@ extension DruseInterpreter {
 
     /// The `<id>` chain argument shared by the hide/show chain forms.
     private static func chainArgument() -> ConsoleParameter {
-        ConsoleParameter(name: "id", type: .string, summary: "Chain ID (case-sensitive)")
+        ConsoleParameter(name: "id", type: .string, summary: "Chain ID (case-sensitive)", completion: .chain())
     }
 
     /// The `id` argument, checked against the protein's chains.

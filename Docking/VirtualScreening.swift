@@ -24,6 +24,7 @@ final class VirtualScreeningPipeline: @unchecked Sendable {
         var gaRefinementMaxLigands: Int = 4_096
         var admetFilter: Bool = true
         var openMMRefineTopN: Int = 25
+        var pocketRefinement: PocketRefinement = .metal
         var gfn2RefineTopN: Int = 0  // 0 = disabled; >0 = refine top N hits with GFN2-xTB (D4 + solvation)
         var applyStrainPenalty: Bool = false
         var maxRotatableBonds: Int = 15 // skip very flexible molecules
@@ -34,7 +35,6 @@ final class VirtualScreeningPipeline: @unchecked Sendable {
         var name: String
         var smiles: String
         var bestEnergy: Float
-        var mlScore: Float?          // pKd from DruseScore
         var compositeScore: Float    // combined ranking score
         var bestPoseAtoms: [SIMD3<Float>]
         var ligandAtoms: [Atom]
@@ -96,6 +96,7 @@ final class VirtualScreeningPipeline: @unchecked Sendable {
         var molecule: MoleculeData
         var descriptors: LigandDescriptors?
         var prescreen: BatchedDockingMetalAccelerator.PrescoreResult?
+        var preparedGeometry: PreparedDockingLigand?
     }
 
     /// Run virtual screening on a SMILES library.
@@ -142,31 +143,39 @@ final class VirtualScreeningPipeline: @unchecked Sendable {
             let nameArray = batch.map(\.name)
 
             let cancelPtr = cancelToken.unsafePointer
-            let results = await Task.detached {
-                RDKitBridge.batchProcess(
-                    entries: zip(smilesArray, nameArray).map { ($0, $1) },
+            let maxRotBonds = config.maxRotatableBonds
+            let batchPrepared = await Task.detached(priority: .userInitiated) {
+                let entries = zip(smilesArray, nameArray).map { ($0, $1) }
+                let processed = RDKitBridge.batchProcess(
+                    entries: entries,
                     addHydrogens: true, minimize: true, computeCharges: true,
                     cancelFlag: cancelPtr
                 )
+                var valid: [(offset: Int, molecule: MoleculeData, descriptors: LigandDescriptors)] = []
+                valid.reserveCapacity(processed.count)
+                var parseFailures = 0
+                var rotFailures = 0
+                for (i, result) in processed.enumerated() {
+                    guard let mol = result.molecule else {
+                        parseFailures += 1
+                        continue
+                    }
+                    if let d = RDKitBridge.computeDescriptors(smiles: smilesArray[i]),
+                       d.rotatableBonds <= maxRotBonds {
+                        valid.append((i, mol, d))
+                    } else {
+                        rotFailures += 1
+                    }
+                }
+                return (valid, parseFailures, rotFailures)
             }.value
 
-            var batchRejectedParse = 0
-            var batchRejectedRotBonds = 0
-            for (i, result) in results.enumerated() {
-                if let mol = result.molecule {
-                    let idx = batchStart + i
-                    let desc = RDKitBridge.computeDescriptors(smiles: library[idx].smiles)
-                    if let d = desc, d.rotatableBonds <= config.maxRotatableBonds {
-                        prepared.append((idx, library[idx].name, library[idx].smiles, mol, desc))
-                    } else {
-                        batchRejectedRotBonds += 1
-                    }
-                } else {
-                    batchRejectedParse += 1
-                }
+            for item in batchPrepared.0 {
+                let idx = batchStart + item.offset
+                prepared.append((idx, library[idx].name, library[idx].smiles, item.molecule, item.descriptors))
             }
-            if batchRejectedParse > 0 || batchRejectedRotBonds > 0 {
-                ActivityLog.shared.debug("Batch \(batchStart/batchSize): rejected \(batchRejectedParse) parse failures, \(batchRejectedRotBonds) exceeded \(config.maxRotatableBonds) rotatable bonds", category: .dock)
+            if batchPrepared.1 > 0 || batchPrepared.2 > 0 {
+                ActivityLog.shared.debug("Batch \(batchStart/batchSize): rejected \(batchPrepared.1) parse failures, \(batchPrepared.2) exceeded \(config.maxRotatableBonds) rotatable bonds", category: .dock)
             }
 
             state = .preparing(current: batchEnd, total: total)
@@ -183,10 +192,27 @@ final class VirtualScreeningPipeline: @unchecked Sendable {
             return
         }
 
-        // Phase 2: Dock each prepared molecule
+        // Phase 2: Build all 15+ standard drug-like Vina affinity maps ONCE upfront (no legacy
+        // maps and no double grid build unless the shortlist contains an exotic atom type).
         state = .docking(current: 0, total: prepared.count)
 
-        dockingEngine.computeGridMaps(protein: protein, pocket: pocket, spacing: config.gridSpacing)
+        let standardDrugVinaTypes: [Int32] = [
+            Int32(VINA_C_H.rawValue), Int32(VINA_C_P.rawValue),
+            Int32(VINA_N_P.rawValue), Int32(VINA_N_D.rawValue),
+            Int32(VINA_N_A.rawValue), Int32(VINA_N_DA.rawValue),
+            Int32(VINA_O_P.rawValue), Int32(VINA_O_D.rawValue),
+            Int32(VINA_O_A.rawValue), Int32(VINA_O_DA.rawValue),
+            Int32(VINA_S_P.rawValue), Int32(VINA_P_P.rawValue),
+            Int32(VINA_F_H.rawValue), Int32(VINA_Cl_H.rawValue),
+            Int32(VINA_Br_H.rawValue), Int32(VINA_I_H.rawValue),
+        ]
+        let builtTypeSet = Set(standardDrugVinaTypes)
+        dockingEngine.computeGridMaps(
+            protein: protein,
+            pocket: pocket,
+            spacing: config.gridSpacing,
+            requiredVinaTypes: standardDrugVinaTypes
+        )
 
         let savedPoseUpdate = dockingEngine.onPoseUpdate
         let savedGenerationComplete = dockingEngine.onGenerationComplete
@@ -201,7 +227,7 @@ final class VirtualScreeningPipeline: @unchecked Sendable {
         }
 
         let gridSnapshot = dockingEngine.gridSnapshot()
-        let prescreenAccelerator = gridSnapshot.flatMap { BatchedDockingMetalAccelerator(device: $0.stericGridBuffer.device) }
+        let prescreenAccelerator = gridSnapshot.flatMap { BatchedDockingMetalAccelerator(device: $0.gridParamsBuffer.device) }
 
         var prescoredEntries = prepared.map {
             PrescoredEntry(
@@ -231,65 +257,54 @@ final class VirtualScreeningPipeline: @unchecked Sendable {
 
         var allHits: [ScreeningHit] = []
 
-        // Docking geometry (charges, Vina typing, heavy-atom indexing) for the shortlist,
-        // prepared once and reused by the GA and for hit coordinates/bonds.
+        // Reuse geometry prepared during prescreening (avoiding a full duplicate RDKit pass).
         let shortlistGeometry = shortlisted.map {
-            dockingEngine.prepareLigandGeometry(
+            $0.preparedGeometry ?? dockingEngine.prepareLigandGeometry(
                 Molecule(name: $0.name, atoms: $0.molecule.atoms, bonds: $0.molecule.bonds, title: $0.smiles, smiles: $0.smiles)
             )
         }
 
-        // The grid above was built without ligand types, so its Vina affinity maps are empty
-        // (every type lookup misses → intermolecular energy 0). Rebuild them for the atom
-        // types present in the shortlist before running the Vina-scored batched GA.
+        // Only rebuild grids if the shortlist contains an exotic atom type outside the
+        // standard drug-like set already computed upfront.
         let maxVinaType = dockingEngine.maxSupportedVinaType
         let requiredVinaTypes = Array(Set(
             shortlistGeometry.flatMap { $0.gpuAtoms.map(\.vinaType) }.filter { $0 >= 0 && $0 <= maxVinaType }
         )).sorted()
         var gaGridSnapshot = gridSnapshot
-        if !requiredVinaTypes.isEmpty {
+        if !requiredVinaTypes.isEmpty && !Set(requiredVinaTypes).isSubset(of: builtTypeSet) {
+            let unionTypes = Array(builtTypeSet.union(requiredVinaTypes)).sorted()
             dockingEngine.computeGridMaps(
                 protein: protein, pocket: pocket, spacing: config.gridSpacing,
-                requiredVinaTypes: requiredVinaTypes
+                requiredVinaTypes: unionTypes
             )
             gaGridSnapshot = dockingEngine.gridSnapshot()
         }
 
-        // Phase 2: Batched GA docking — process multiple ligands simultaneously on GPU
+        // Phase 2: Batched GA docking — 256 ligands/batch with double-buffered CPU/GPU overlap
         let batchedGA = gaGridSnapshot.flatMap { snap in
             snap.vinaAffinityGridBuffer != nil && !requiredVinaTypes.isEmpty
-                ? BatchedGAAccelerator(device: snap.stericGridBuffer.device) : nil
+                ? BatchedGAAccelerator(device: snap.gridParamsBuffer.device) : nil
         }
 
         if let batchedGA, let snap = gaGridSnapshot {
-            // Prepare all ligands for batched GA
-            let batchSize = 32  // ligands per GPU batch
-            for batchStart in stride(from: 0, to: shortlisted.count, by: batchSize) {
-                if isCancelled { state = .idle; return }
-                let batchEnd = min(batchStart + batchSize, shortlisted.count)
-                let batch = Array(shortlisted[batchStart..<batchEnd])
+            let gaBatchSize = 256
+            let gaPopSize = max(20, config.populationSize)
+            let gaGens = max(10, config.numGenerations)
 
-                var gaData = [LigandGAData?]()
-                for (localIdx, entry) in batch.enumerated() {
-                    let mol = Molecule(name: entry.name, atoms: entry.molecule.atoms, bonds: entry.molecule.bonds, title: entry.smiles)
-                    gaData.append(dockingEngine.prepareLigandGA(mol, prepared: shortlistGeometry[batchStart + localIdx]))
-                }
+            struct PendingGABatch {
+                var batchStart: Int
+                var batchEnd: Int
+                var batch: [PrescoredEntry]
+                var validData: [LigandGAData]
+                var validIndices: [Int]
+                var submitted: BatchedGAAccelerator.SubmittedBatch?
+            }
 
-                let validData = gaData.compactMap { $0 }
-                let validIndices = gaData.enumerated().compactMap { $0.element != nil ? $0.offset : nil }
-
-                let gaResults = batchedGA.runBatchedGA(
-                    ligands: validData, gridSnapshot: snap,
-                    populationSize: max(20, config.populationSize),
-                    generations: max(10, config.numGenerations),
-                    localSearchSteps: 8
-                )
-
-                for (resultIdx, localIdx) in validIndices.enumerated() {
-                    let entry = batch[localIdx]
+            func appendCompletedBatch(_ pending: PendingGABatch, gaResults: [BatchedGAAccelerator.BatchGAResult?]) {
+                for (resultIdx, localIdx) in pending.validIndices.enumerated() {
+                    let entry = pending.batch[localIdx]
                     if let gaResult = gaResults[resultIdx] {
-                        // Rebuild the scored pose: rigid body, then the GA's torsion angles.
-                        let data = validData[resultIdx]
+                        let data = pending.validData[resultIdx]
                         var positions = data.gpuAtoms.map { atom in
                             gaResult.rotation.act(atom.position) + gaResult.translation
                         }
@@ -300,17 +315,17 @@ final class VirtualScreeningPipeline: @unchecked Sendable {
                         }
                         allHits.append(ScreeningHit(
                             id: allHits.count, name: entry.name, smiles: entry.smiles,
-                            bestEnergy: gaResult.energy, mlScore: nil, compositeScore: gaResult.energy,
+                            bestEnergy: gaResult.energy, compositeScore: gaResult.energy,
                             bestPoseAtoms: positions,
                             ligandAtoms: data.heavyAtoms, ligandBonds: data.heavyBonds,
                             descriptors: entry.descriptors, prescreenEnergy: entry.prescreen?.energy,
                             openMMEnergy: nil, admet: nil
                         ))
                     } else if let prescore = entry.prescreen {
-                        let prepLig = shortlistGeometry[batchStart + localIdx]
+                        let prepLig = shortlistGeometry[pending.batchStart + localIdx]
                         allHits.append(ScreeningHit(
                             id: allHits.count, name: entry.name, smiles: entry.smiles,
-                            bestEnergy: prescore.energy, mlScore: nil, compositeScore: prescore.energy,
+                            bestEnergy: prescore.energy, compositeScore: prescore.energy,
                             bestPoseAtoms: transformedPositions(for: prepLig.heavyAtoms, centroid: prepLig.centroid, prescore: prescore),
                             ligandAtoms: prepLig.heavyAtoms, ligandBonds: prepLig.heavyBonds,
                             descriptors: entry.descriptors, prescreenEnergy: prescore.energy,
@@ -318,9 +333,64 @@ final class VirtualScreeningPipeline: @unchecked Sendable {
                         ))
                     }
                 }
+                state = .docking(current: min(pending.batchEnd, shortlisted.count), total: shortlisted.count)
+                progress = 0.3 + Float(pending.batchEnd) / Float(max(shortlisted.count, 1)) * 0.5
+            }
 
-                state = .docking(current: min(batchEnd, shortlisted.count), total: shortlisted.count)
-                progress = 0.3 + Float(batchEnd) / Float(max(shortlisted.count, 1)) * 0.5
+            var batchIndex = 0
+            var inFlight: PendingGABatch? = nil
+
+            for batchStart in stride(from: 0, to: shortlisted.count, by: gaBatchSize) {
+                if isCancelled {
+                    if let prev = inFlight?.submitted { await prev.completion.wait() }
+                    state = .idle
+                    return
+                }
+                let batchEnd = min(batchStart + gaBatchSize, shortlisted.count)
+                let batch = Array(shortlisted[batchStart..<batchEnd])
+
+                // Prepare CPU LigandGAData for batch k while GPU executes batch k-1!
+                var gaData = [LigandGAData?]()
+                gaData.reserveCapacity(batch.count)
+                for (localIdx, entry) in batch.enumerated() {
+                    let mol = Molecule(name: entry.name, atoms: entry.molecule.atoms, bonds: entry.molecule.bonds, title: entry.smiles)
+                    gaData.append(dockingEngine.prepareLigandGA(mol, prepared: shortlistGeometry[batchStart + localIdx]))
+                }
+                let validData = gaData.compactMap { $0 }
+                let validIndices = gaData.enumerated().compactMap { $0.element != nil ? $0.offset : nil }
+
+                // Submit batch k on alternating double-buffer slot (0 / 1)
+                let slot = batchIndex & 1
+                let submitted = batchedGA.submitBatchedGA(
+                    slot: slot,
+                    ligands: validData,
+                    gridSnapshot: snap,
+                    populationSize: gaPopSize,
+                    generations: gaGens,
+                    localSearchSteps: 8
+                )
+
+                // Now collect batch k-1 (which ran on the other slot concurrently with CPU prep above)
+                if let prev = inFlight {
+                    let prevResults = await batchedGA.collectBatchedGA(prev.submitted, ligandCount: prev.validData.count)
+                    appendCompletedBatch(prev, gaResults: prevResults)
+                }
+
+                inFlight = PendingGABatch(
+                    batchStart: batchStart,
+                    batchEnd: batchEnd,
+                    batch: batch,
+                    validData: validData,
+                    validIndices: validIndices,
+                    submitted: submitted
+                )
+                batchIndex += 1
+                await Task.yield()
+            }
+
+            if let last = inFlight {
+                let lastResults = await batchedGA.collectBatchedGA(last.submitted, ligandCount: last.validData.count)
+                appendCompletedBatch(last, gaResults: lastResults)
             }
         } else {
             // Fallback: sequential GA docking per ligand
@@ -334,7 +404,7 @@ final class VirtualScreeningPipeline: @unchecked Sendable {
                 if let best = result {
                     allHits.append(ScreeningHit(
                         id: allHits.count, name: entry.name, smiles: entry.smiles,
-                        bestEnergy: best.energy, mlScore: nil, compositeScore: best.energy,
+                        bestEnergy: best.energy, compositeScore: best.energy,
                         bestPoseAtoms: best.transformedAtomPositions,
                         ligandAtoms: prepLig.heavyAtoms,
                         ligandBonds: prepLig.heavyBonds, descriptors: entry.descriptors,
@@ -343,7 +413,7 @@ final class VirtualScreeningPipeline: @unchecked Sendable {
                 } else if let prescore = entry.prescreen {
                     allHits.append(ScreeningHit(
                         id: allHits.count, name: entry.name, smiles: entry.smiles,
-                        bestEnergy: prescore.energy, mlScore: nil, compositeScore: prescore.energy,
+                        bestEnergy: prescore.energy, compositeScore: prescore.energy,
                         bestPoseAtoms: transformedPositions(for: prepLig.heavyAtoms, centroid: prepLig.centroid, prescore: prescore),
                         ligandAtoms: prepLig.heavyAtoms, ligandBonds: prepLig.heavyBonds,
                         descriptors: entry.descriptors, prescreenEnergy: prescore.energy,
@@ -377,8 +447,8 @@ final class VirtualScreeningPipeline: @unchecked Sendable {
 
         allHits.sort { $0.bestEnergy < $1.bestEnergy }
 
-        if config.openMMRefineTopN > 0 {
-            allHits = await refineTopHitsWithOpenMM(
+        if config.openMMRefineTopN > 0, config.pocketRefinement != .off {
+            allHits = await refineTopHits(
                 hits: allHits,
                 protein: protein,
                 pocket: pocket
@@ -398,7 +468,7 @@ final class VirtualScreeningPipeline: @unchecked Sendable {
                 let charge = atoms.reduce(0) { $0 + $1.formalCharge }
                 if let result = try? await GFN2Refiner.computeEnergy(
                     atoms: dockedAtoms, totalCharge: charge, solvation: .water
-                ) {
+                ), result.converged {
                     allHits[i].gfn2Energy = result.totalEnergy_kcal
                 }
             }
@@ -450,7 +520,7 @@ final class VirtualScreeningPipeline: @unchecked Sendable {
                 )
             }
 
-            let results = accelerator.prescore(
+            let results = await accelerator.prescore(
                 ligands: preparedLigands,
                 gridSnapshot: gridSnapshot,
                 posesPerLigand: max(config.batchedPosesPerLigand, 16)
@@ -458,6 +528,7 @@ final class VirtualScreeningPipeline: @unchecked Sendable {
 
             for (offset, result) in results.enumerated() {
                 output[batchStart + offset].prescreen = result
+                output[batchStart + offset].preparedGeometry = preparedLigands[offset]
             }
 
             let completed = Float(batchEnd) / Float(entries.count)
@@ -486,7 +557,7 @@ final class VirtualScreeningPipeline: @unchecked Sendable {
         return Array(sorted.prefix(capped))
     }
 
-    private func refineTopHitsWithOpenMM(
+    private func refineTopHits(
         hits: [ScreeningHit],
         protein: Molecule,
         pocket: BindingPocket
@@ -494,32 +565,30 @@ final class VirtualScreeningPipeline: @unchecked Sendable {
         guard !hits.isEmpty else { return hits }
 
         let refiner = OpenMMPocketRefiner.shared
-        guard refiner.isAvailable else {
+        let backend = config.pocketRefinement
+        guard backend == .metal || refiner.isAvailable else {
             ActivityLog.shared.info("OpenMM refinement skipped: \(refiner.availabilitySummary)", category: .dock)
             return hits
         }
 
         var refinedHits = hits
         let topN = min(config.openMMRefineTopN, refinedHits.count)
-        ActivityLog.shared.info("Refining top \(topN) screening hits with OpenMM pocket minimization", category: .dock)
-
-        for i in 0..<topN {
+        ActivityLog.shared.info("Refining top \(topN) screening hits with \(backend.title) pocket minimization", category: .dock)
+        let receptor = refiner.prepareReceptor(protein.atoms, center: pocket.center, halfExtent: pocket.size)
+        // Keep GPU workspaces bounded and cancellation responsive, even for large libraries.
+        let batchSize = backend == .metal ? 8 : 1
+        for start in stride(from: 0, to: topN, by: batchSize) {
             if isCancelled { break }
-
-            var ligandAtoms = refinedHits[i].ligandAtoms
-            for j in 0..<min(ligandAtoms.count, refinedHits[i].bestPoseAtoms.count) {
-                ligandAtoms[j].position = refinedHits[i].bestPoseAtoms[j]
+            let poses = hits[start..<min(topN, start + batchSize)].map { hit in
+                OpenMMPocketRefiner.ligandSites(
+                    heavyAtoms: OpenMMPocketRefiner.unitedAtomHeavyAtoms(hit.ligandAtoms),
+                    positions: hit.bestPoseAtoms
+                )
             }
-
-            if let result = await refiner.refine(
-                proteinAtoms: protein.atoms,
-                ligandAtoms: ligandAtoms,
-                pocketCenter: pocket.center,
-                pocketHalfExtent: pocket.size
-            ) {
-                // Annotation only: the OpenMM force-field interaction energy is on a different
-                // scale than the docking score, so it must not feed the ranking score.
-                refinedHits[i].openMMEnergy = result.interactionEnergyKcal
+            let results = await refiner.refine(receptor: receptor, poses: poses, backend: backend)
+            for (offset, result) in results.enumerated() {
+                // Interaction energies are annotations only. Keep the docking ranking unchanged.
+                refinedHits[start + offset].openMMEnergy = result?.interactionEnergyKcal
             }
         }
 
@@ -548,7 +617,7 @@ final class VirtualScreeningPipeline: @unchecked Sendable {
 
     /// Export screening results as CSV.
     func exportCSV() -> String {
-        var rows: [String] = ["Rank,Name,SMILES,Energy,StrainEnergy,PrescreenEnergy,OpenMMEnergy,ML_Score,Composite,MW,LogP,HBD,HBA,TPSA,RotBonds,Lipinski,DrugLikeness"]
+        var rows: [String] = ["Rank,Name,SMILES,Energy,StrainEnergy,PrescreenEnergy,OpenMMEnergy,Composite,MW,LogP,HBD,HBA,TPSA,RotBonds,Lipinski,DrugLikeness"]
         rows.reserveCapacity(hits.count + 1)
         for (i, hit) in hits.enumerated() {
             let desc = hit.descriptors
@@ -560,7 +629,6 @@ final class VirtualScreeningPipeline: @unchecked Sendable {
                 hit.strainEnergy.map { String(format: "%.2f", $0) } ?? "N/A",
                 hit.prescreenEnergy.map { String(format: "%.2f", $0) } ?? "N/A",
                 hit.openMMEnergy.map { String(format: "%.2f", $0) } ?? "N/A",
-                hit.mlScore.map { String(format: "%.2f", $0) } ?? "N/A",
                 String(format: "%.2f", hit.compositeScore),
                 desc.map { String(format: "%.1f", $0.molecularWeight) } ?? "N/A",
                 desc.map { String(format: "%.2f", $0.logP) } ?? "N/A",
@@ -596,9 +664,6 @@ final class VirtualScreeningPipeline: @unchecked Sendable {
             if let openMMEnergy = hit.openMMEnergy {
                 properties["OpenMMEnergy"] = String(format: "%.3f", openMMEnergy)
             }
-            if let ml = hit.mlScore {
-                properties["ML_Score"] = String(format: "%.3f", ml)
-            }
             return (hit.name, dockedAtoms, hit.ligandBonds, properties)
         }
         return SDFWriter.write(molecules: molecules)
@@ -613,20 +678,6 @@ private func transformedPositions(
     heavyAtoms.map { atom in
         prescore.rotation.act(atom.position - centroid) + prescore.translation
     }
-}
-
-func applyingRefinedHeavyAtomPositions(
-    _ refinedPositions: [SIMD3<Float>],
-    to proteinAtoms: [Atom]
-) -> [Atom]? {
-    var updated = proteinAtoms
-    var heavyIndex = 0
-    for index in updated.indices where updated[index].element != .H {
-        guard heavyIndex < refinedPositions.count else { break }
-        updated[index].position = refinedPositions[heavyIndex]
-        heavyIndex += 1
-    }
-    return heavyIndex == refinedPositions.count ? updated : nil
 }
 
 final class BatchedDockingMetalAccelerator {
@@ -644,6 +695,13 @@ final class BatchedDockingMetalAccelerator {
     private let commandQueue: MTLCommandQueue
     private let initializePipeline: MTLComputePipelineState
     private let scorePipeline: MTLComputePipelineState
+    private let reducePipeline: MTLComputePipelineState?
+
+    // Persistent reusable buffers across prescreen batches
+    private var ligandInfoBuf: MTLBuffer?
+    private var ligandAtomBuf: MTLBuffer?
+    private var poseBuf: MTLBuffer?
+    private var bestOutBuf: MTLBuffer?
 
     init?(device: MTLDevice) {
         self.device = device
@@ -659,17 +717,34 @@ final class BatchedDockingMetalAccelerator {
         do {
             initializePipeline = try device.makeComputePipelineState(function: initializeFunction)
             scorePipeline = try device.makeComputePipelineState(function: scoreFunction)
+            if let reduceFunc = library.makeFunction(name: "reduceBatchScreenBest") {
+                reducePipeline = try device.makeComputePipelineState(function: reduceFunc)
+            } else {
+                reducePipeline = nil
+            }
         } catch {
             return nil
         }
+    }
+
+    private func ensureBuffer(_ buf: inout MTLBuffer?, minBytes: Int) -> MTLBuffer? {
+        let needed = max(minBytes, 64)
+        if let existing = buf, existing.length >= needed { return existing }
+        let grown = max(needed, (buf?.length ?? 0) * 2)
+        buf = device.makeBuffer(length: grown, options: .storageModeShared)
+        return buf
     }
 
     func prescore(
         ligands: [PreparedDockingLigand],
         gridSnapshot: DockingGridSnapshot,
         posesPerLigand: Int
-    ) -> [PrescoreResult?] {
-        guard !ligands.isEmpty else { return [] }
+    ) async -> [PrescoreResult?] {
+        guard !ligands.isEmpty,
+              let affinityBuf = gridSnapshot.vinaAffinityGridBuffer,
+              let typeIdxBuf = gridSnapshot.vinaTypeIndexBuffer else {
+            return Array(repeating: nil, count: ligands.count)
+        }
 
         let clampedPosesPerLigand = max(posesPerLigand, 8)
         var ligandInfos: [BatchLigandInfo] = []
@@ -692,23 +767,30 @@ final class BatchedDockingMetalAccelerator {
             poseStart += UInt32(clampedPosesPerLigand)
         }
 
-        guard !ligandInfos.isEmpty,
-              let ligandInfoBuffer = device.makeBuffer(
-                bytes: ligandInfos,
-                length: ligandInfos.count * MemoryLayout<BatchLigandInfo>.stride,
-                options: .storageModeShared
-              ),
-              let ligandAtomBuffer = device.makeBuffer(
-                bytes: atomStorage,
-                length: atomStorage.count * MemoryLayout<DockLigandAtom>.stride,
-                options: .storageModeShared
-              )
+        let totalPoses = Int(poseStart)
+        guard !ligandInfos.isEmpty, totalPoses > 0 else { return results }
+
+        let infoBytes = ligandInfos.count * MemoryLayout<BatchLigandInfo>.stride
+        let atomBytes = atomStorage.count * MemoryLayout<DockLigandAtom>.stride
+        let poseBytes = totalPoses * MemoryLayout<BatchScreenPose>.stride
+        let bestBytes = ligandInfos.count * MemoryLayout<BatchScreenPose>.stride
+
+        guard let ligandInfoBuffer = ensureBuffer(&ligandInfoBuf, minBytes: infoBytes),
+              let ligandAtomBuffer = ensureBuffer(&ligandAtomBuf, minBytes: atomBytes),
+              let poseBuffer = ensureBuffer(&poseBuf, minBytes: poseBytes),
+              let bestBuffer = ensureBuffer(&bestOutBuf, minBytes: bestBytes),
+              let commandBuffer = commandQueue.makeCommandBuffer(),
+              let encoder = commandBuffer.makeComputeCommandEncoder()
         else {
             return results
         }
 
-        let totalPoses = Int(poseStart)
-        guard totalPoses > 0 else { return results }
+        ligandInfos.withUnsafeBytes { raw in
+            if let base = raw.baseAddress { ligandInfoBuffer.contents().copyMemory(from: base, byteCount: raw.count) }
+        }
+        atomStorage.withUnsafeBytes { raw in
+            if let base = raw.baseAddress { ligandAtomBuffer.contents().copyMemory(from: base, byteCount: raw.count) }
+        }
 
         var params = BatchScreenParams(
             totalPoses: UInt32(totalPoses),
@@ -716,56 +798,86 @@ final class BatchedDockingMetalAccelerator {
             numLigands: UInt32(ligandInfos.count),
             seed: UInt32(Date().timeIntervalSinceReferenceDate.bitPattern & 0xffff_ffff)
         )
-
-        guard let paramsBuffer = device.makeBuffer(
-                bytes: &params,
-                length: MemoryLayout<BatchScreenParams>.stride,
-                options: .storageModeShared
-              ),
-              let poseBuffer = device.makeBuffer(
-                length: totalPoses * MemoryLayout<BatchScreenPose>.stride,
-                options: .storageModeShared
-              ),
-              let commandBuffer = commandQueue.makeCommandBuffer()
-        else {
-            return results
-        }
+        let paramsLength = MemoryLayout<BatchScreenParams>.stride
 
         let threadWidth = 256
         let threadgroups = MTLSize(width: (totalPoses + threadWidth - 1) / threadWidth, height: 1, depth: 1)
         let threadsPerGroup = MTLSize(width: threadWidth, height: 1, depth: 1)
 
-        guard let initializeEncoder = commandBuffer.makeComputeCommandEncoder() else {
-            return results
-        }
-        initializeEncoder.setComputePipelineState(initializePipeline)
-        initializeEncoder.setBuffer(poseBuffer, offset: 0, index: 0)
-        initializeEncoder.setBuffer(ligandInfoBuffer, offset: 0, index: 1)
-        initializeEncoder.setBuffer(gridSnapshot.gridParamsBuffer, offset: 0, index: 2)
-        initializeEncoder.setBuffer(paramsBuffer, offset: 0, index: 3)
-        initializeEncoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
-        initializeEncoder.endEncoding()
+        // Single command buffer + single compute encoder: init → typed Vina score → GPU per-ligand argmin
+        encoder.setComputePipelineState(initializePipeline)
+        encoder.setBuffer(poseBuffer, offset: 0, index: 0)
+        encoder.setBuffer(ligandInfoBuffer, offset: 0, index: 1)
+        encoder.setBuffer(gridSnapshot.gridParamsBuffer, offset: 0, index: 2)
+        encoder.setBytes(&params, length: paramsLength, index: 3)
+        encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
 
-        guard let scoreEncoder = commandBuffer.makeComputeCommandEncoder() else {
-            return results
+        encoder.setComputePipelineState(scorePipeline)
+        encoder.setBuffer(poseBuffer, offset: 0, index: 0)
+        encoder.setBuffer(ligandInfoBuffer, offset: 0, index: 1)
+        encoder.setBuffer(ligandAtomBuffer, offset: 0, index: 2)
+        encoder.setBuffer(affinityBuf, offset: 0, index: 3)
+        encoder.setBuffer(typeIdxBuf, offset: 0, index: 4)
+        encoder.setBuffer(gridSnapshot.gridParamsBuffer, offset: 0, index: 5)
+        encoder.setBytes(&params, length: paramsLength, index: 6)
+        encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
+
+        if let reducePipe = reducePipeline {
+            encoder.setComputePipelineState(reducePipe)
+            encoder.setBuffer(poseBuffer, offset: 0, index: 0)
+            encoder.setBuffer(ligandInfoBuffer, offset: 0, index: 1)
+            encoder.setBuffer(bestBuffer, offset: 0, index: 2)
+            encoder.setBytes(&params, length: paramsLength, index: 3)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: ligandInfos.count, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+            )
         }
-        scoreEncoder.setComputePipelineState(scorePipeline)
-        scoreEncoder.setBuffer(poseBuffer, offset: 0, index: 0)
-        scoreEncoder.setBuffer(ligandInfoBuffer, offset: 0, index: 1)
-        scoreEncoder.setBuffer(ligandAtomBuffer, offset: 0, index: 2)
-        scoreEncoder.setBuffer(gridSnapshot.stericGridBuffer, offset: 0, index: 3)
-        scoreEncoder.setBuffer(gridSnapshot.hydrophobicGridBuffer, offset: 0, index: 4)
-        scoreEncoder.setBuffer(gridSnapshot.hbondGridBuffer, offset: 0, index: 5)
-        scoreEncoder.setBuffer(gridSnapshot.gridParamsBuffer, offset: 0, index: 6)
-        scoreEncoder.setBuffer(paramsBuffer, offset: 0, index: 7)
-        scoreEncoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
-        scoreEncoder.endEncoding()
+        encoder.endEncoding()
 
         commandBuffer.commit()
-        commandBuffer.waitUntilCompleted()
+        await commandBuffer.completed()
         // A faulted command buffer leaves poseBuffer undefined; report no prescore rather
         // than ranking ligands on garbage energies.
         guard commandBuffer.status == .completed else { return results }
+
+        // Grid nodes span origin ... origin + (dims - 1) * spacing (gridUpperBound in DockingCommon.h).
+        let dims = gridSnapshot.gridParams.dims
+        let gridSize = SIMD3<Float>(
+            Float(max(dims.x, 1) - 1),
+            Float(max(dims.y, 1) - 1),
+            Float(max(dims.z, 1) - 1)
+        ) * gridSnapshot.gridParams.spacing
+        let fallbackTranslation = gridSnapshot.gridParams.origin + gridSize * 0.5
+
+        if reducePipeline != nil {
+            let bestPtr = bestBuffer.contents().bindMemory(to: BatchScreenPose.self, capacity: ligandInfos.count)
+            for (compressedIndex, sourceIndex) in sourceIndices.enumerated() {
+                let best = bestPtr[compressedIndex]
+                if best.energy.isFinite && best.energy < 1e9 {
+                    results[sourceIndex] = PrescoreResult(
+                        energy: best.energy,
+                        translation: best.translation,
+                        rotation: simd_quatf(ix: best.rotation.x, iy: best.rotation.y, iz: best.rotation.z, r: best.rotation.w),
+                        stericEnergy: best.stericEnergy,
+                        hydrophobicEnergy: best.hydrophobicEnergy,
+                        hbondEnergy: best.hbondEnergy,
+                        clashPenalty: best.clashPenalty
+                    )
+                } else {
+                    results[sourceIndex] = PrescoreResult(
+                        energy: 1_000_000,
+                        translation: fallbackTranslation,
+                        rotation: simd_quatf(angle: 0, axis: SIMD3<Float>(0, 0, 1)),
+                        stericEnergy: 0,
+                        hydrophobicEnergy: 0,
+                        hbondEnergy: 0,
+                        clashPenalty: 1_000_000
+                    )
+                }
+            }
+            return results
+        }
 
         let poses = poseBuffer.contents().bindMemory(to: BatchScreenPose.self, capacity: totalPoses)
         var bestByLigand = [BatchScreenPose?](repeating: nil, count: ligandInfos.count)
@@ -778,15 +890,6 @@ final class BatchedDockingMetalAccelerator {
             }
             bestByLigand[ligandIndex] = pose
         }
-
-        // Grid nodes span origin ... origin + (dims - 1) * spacing (gridUpperBound in DockingCommon.h).
-        let dims = gridSnapshot.gridParams.dims
-        let gridSize = SIMD3<Float>(
-            Float(max(dims.x, 1) - 1),
-            Float(max(dims.y, 1) - 1),
-            Float(max(dims.z, 1) - 1)
-        ) * gridSnapshot.gridParams.spacing
-        let fallbackTranslation = gridSnapshot.gridParams.origin + gridSize * 0.5
 
         for (compressedIndex, sourceIndex) in sourceIndices.enumerated() {
             if let best = bestByLigand[compressedIndex] {
@@ -817,14 +920,62 @@ final class BatchedDockingMetalAccelerator {
 }
 
 /// GPU-batched GA docking: runs the full genetic algorithm for multiple ligands simultaneously.
-/// Uses batched Metal kernels (mcPerturbBatched, scorePosesBatched, metropolisAcceptBatched)
-/// to process K ligands × populationSize poses in a single GPU dispatch.
-final class BatchedGAAccelerator {
+/// Uses persistent double-buffered Metal storage and encodes all generations into a single
+/// MTLCommandBuffer + single MTLComputeCommandEncoder for maximum throughput.
+final class BatchedGAAccelerator: @unchecked Sendable {
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let scorePipeline: MTLComputePipelineState
     private let perturbPipeline: MTLComputePipelineState
     private let acceptPipeline: MTLComputePipelineState
+
+    private struct BufferSlot {
+        var atomBuf: MTLBuffer?
+        var edgeBuf: MTLBuffer?
+        var movBuf: MTLBuffer?
+        var pairBuf: MTLBuffer?
+        var infoBuf: MTLBuffer?
+        var popBuf: MTLBuffer?
+        var offBuf: MTLBuffer?
+        var bestBuf: MTLBuffer?
+    }
+    private var slots: [BufferSlot] = [BufferSlot(), BufferSlot()]
+
+    final class CommandBufferCompletion: @unchecked Sendable {
+        private let lock = NSLock()
+        private var finished = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        func signal() {
+            lock.lock()
+            finished = true
+            let pending = waiters
+            waiters.removeAll()
+            lock.unlock()
+            for cont in pending { cont.resume() }
+        }
+
+        func wait() async {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                lock.lock()
+                if finished {
+                    lock.unlock()
+                    cont.resume()
+                } else {
+                    waiters.append(cont)
+                    lock.unlock()
+                }
+            }
+        }
+    }
+
+    struct SubmittedBatch: @unchecked Sendable {
+        let commandBuffer: MTLCommandBuffer
+        let bestBuf: MTLBuffer
+        let ligandCount: Int
+        let popSize: Int
+        let completion: CommandBufferCompletion
+    }
 
     init?(device: MTLDevice) {
         self.device = device
@@ -849,24 +1000,33 @@ final class BatchedGAAccelerator {
         var torsions: [Float]
     }
 
-    /// Run batched GA for multiple ligands simultaneously.
-    /// Returns per-ligand best pose or nil on failure.
-    func runBatchedGA(
+    private func ensureBuffer(_ buf: inout MTLBuffer?, minBytes: Int) -> MTLBuffer? {
+        let needed = max(minBytes, 64)
+        if let existing = buf, existing.length >= needed { return existing }
+        let grown = max(needed, (buf?.length ?? 0) * 2)
+        buf = device.makeBuffer(length: grown, options: .storageModeShared)
+        return buf
+    }
+
+    /// Asynchronously submit a batched GA job onto persistent double-buffer `slot` (0 or 1),
+    /// encoding all generations into ONE MTLCommandBuffer + ONE MTLComputeCommandEncoder.
+    func submitBatchedGA(
+        slot rawSlot: Int,
         ligands: [LigandGAData],
         gridSnapshot: DockingGridSnapshot,
         populationSize: Int = 32,
         generations: Int = 40,
         localSearchSteps: Int = 8,
         temperature: Float = 1.2
-    ) -> [BatchGAResult?] {
+    ) -> SubmittedBatch? {
         guard !ligands.isEmpty,
               let affinityBuf = gridSnapshot.vinaAffinityGridBuffer,
               let typeIdxBuf = gridSnapshot.vinaTypeIndexBuffer
-        else { return Array(repeating: nil, count: ligands.count) }
+        else { return nil }
 
+        let slotIdx = rawSlot & 1
         let popSize = max(populationSize, 8)
         let totalPoses = ligands.count * popSize
-        var results = [BatchGAResult?](repeating: nil, count: ligands.count)
 
         // Flatten per-ligand data into contiguous GPU buffers
         var allAtoms = [DockLigandAtom]()
@@ -874,14 +1034,12 @@ final class BatchedGAAccelerator {
         var allMoving = [Int32]()
         var allPairs = [UInt32]()
         var infos = [BatchedGALigandInfo]()
+        infos.reserveCapacity(ligands.count)
 
         for lig in ligands {
-            // Remap torsion edge movingStart to global offset
-            var edges = lig.torsionEdges
-            let movingBase = Int32(allMoving.count)
-            for i in 0..<edges.count {
-                edges[i].movingStart += movingBase
-            }
+            // Keep edge.movingStart ligand-relative: scorePosesBatched offsets allMovingIndices by
+            // info.movingIndicesStart before calling applyTorsions.
+            let edges = lig.torsionEdges
 
             infos.append(BatchedGALigandInfo(
                 atomStart: UInt32(allAtoms.count),
@@ -902,23 +1060,31 @@ final class BatchedGAAccelerator {
             allPairs.append(contentsOf: lig.pairList)
         }
 
-        // Ensure non-empty arrays for buffer creation
         if allEdges.isEmpty { allEdges.append(TorsionEdge(atom1: 0, atom2: 0, movingStart: 0, movingCount: 0)) }
         if allMoving.isEmpty { allMoving.append(0) }
         if allPairs.isEmpty { allPairs.append(0) }
 
-        guard let atomBuf = device.makeBuffer(bytes: allAtoms, length: allAtoms.count * MemoryLayout<DockLigandAtom>.stride, options: .storageModeShared),
-              let edgeBuf = device.makeBuffer(bytes: allEdges, length: allEdges.count * MemoryLayout<TorsionEdge>.stride, options: .storageModeShared),
-              let movBuf = device.makeBuffer(bytes: allMoving, length: allMoving.count * MemoryLayout<Int32>.stride, options: .storageModeShared),
-              let pairBuf = device.makeBuffer(bytes: allPairs, length: allPairs.count * MemoryLayout<UInt32>.stride, options: .storageModeShared),
-              let infoBuf = device.makeBuffer(bytes: infos, length: infos.count * MemoryLayout<BatchedGALigandInfo>.stride, options: .storageModeShared),
-              let popBuf = device.makeBuffer(length: totalPoses * MemoryLayout<DockPose>.stride, options: .storageModeShared),
-              let offBuf = device.makeBuffer(length: totalPoses * MemoryLayout<DockPose>.stride, options: .storageModeShared),
-              let bestBuf = device.makeBuffer(length: totalPoses * MemoryLayout<DockPose>.stride, options: .storageModeShared)
-        else { return results }
+        let poseStride = MemoryLayout<DockPose>.stride
+        let poseBytes = totalPoses * poseStride
+
+        guard let atomBuf = ensureBuffer(&slots[slotIdx].atomBuf, minBytes: allAtoms.count * MemoryLayout<DockLigandAtom>.stride),
+              let edgeBuf = ensureBuffer(&slots[slotIdx].edgeBuf, minBytes: allEdges.count * MemoryLayout<TorsionEdge>.stride),
+              let movBuf = ensureBuffer(&slots[slotIdx].movBuf, minBytes: allMoving.count * MemoryLayout<Int32>.stride),
+              let pairBuf = ensureBuffer(&slots[slotIdx].pairBuf, minBytes: allPairs.count * MemoryLayout<UInt32>.stride),
+              let infoBuf = ensureBuffer(&slots[slotIdx].infoBuf, minBytes: infos.count * MemoryLayout<BatchedGALigandInfo>.stride),
+              let popBuf = ensureBuffer(&slots[slotIdx].popBuf, minBytes: poseBytes),
+              let offBuf = ensureBuffer(&slots[slotIdx].offBuf, minBytes: poseBytes),
+              let bestBuf = ensureBuffer(&slots[slotIdx].bestBuf, minBytes: poseBytes)
+        else { return nil }
+
+        allAtoms.withUnsafeBytes { if let p = $0.baseAddress { atomBuf.contents().copyMemory(from: p, byteCount: $0.count) } }
+        allEdges.withUnsafeBytes { if let p = $0.baseAddress { edgeBuf.contents().copyMemory(from: p, byteCount: $0.count) } }
+        allMoving.withUnsafeBytes { if let p = $0.baseAddress { movBuf.contents().copyMemory(from: p, byteCount: $0.count) } }
+        allPairs.withUnsafeBytes { if let p = $0.baseAddress { pairBuf.contents().copyMemory(from: p, byteCount: $0.count) } }
+        infos.withUnsafeBytes { if let p = $0.baseAddress { infoBuf.contents().copyMemory(from: p, byteCount: $0.count) } }
 
         // Initialize best buffer to infinity
-        memset(bestBuf.contents(), 0, totalPoses * MemoryLayout<DockPose>.stride)
+        memset(bestBuf.contents(), 0, poseBytes)
         let bestPoses = bestBuf.contents().bindMemory(to: DockPose.self, capacity: totalPoses)
         for i in 0..<totalPoses { bestPoses[i].energy = .infinity }
 
@@ -942,11 +1108,8 @@ final class BatchedGAAccelerator {
         let tgSize = MTLSize(width: tgWidth, height: 1, depth: 1)
         let tgCount = MTLSize(width: (totalPoses + tgWidth - 1) / tgWidth, height: 1, depth: 1)
 
-        // Random initial population: uniform translation in the search box, uniform random
-        // orientation (Shoemake), input-conformer torsions. mcPerturbBatched changes a single
-        // degree of freedom per call, so it cannot be used to randomise a population that
-        // starts at the box centre with identity rotation.
-        memset(popBuf.contents(), 0, totalPoses * MemoryLayout<DockPose>.stride)
+        // Random initial population: uniform translation in the search box, uniform random orientation (Shoemake)
+        memset(popBuf.contents(), 0, poseBytes)
         let poses = popBuf.contents().bindMemory(to: DockPose.self, capacity: totalPoses)
         let center = gridSnapshot.gridParams.searchCenter
         let halfExtent = gridSnapshot.gridParams.searchHalfExtent
@@ -966,72 +1129,61 @@ final class BatchedGAAccelerator {
             poses[i].energy = .infinity
         }
 
-        // === GA loop ===
-        // Command buffers are only waited on every 10 generations, so per-generation params
-        // are passed with setBytes (copied at encode time); a shared MTLBuffer would be
-        // overwritten by later generations before earlier ones execute, repeating RNG seeds.
-        var pendingCommandBuffers: [MTLCommandBuffer] = []
+        // Encode ALL generations into ONE MTLCommandBuffer + ONE MTLComputeCommandEncoder
+        guard let cb = commandQueue.makeCommandBuffer(),
+              let enc = cb.makeComputeCommandEncoder() else { return nil }
+
         for gen in 0..<generations {
             batchParams.generation = UInt32(gen)
 
-            guard let cb = commandQueue.makeCommandBuffer() else { continue }
-
             // 1. Perturb
-            if let enc = cb.makeComputeCommandEncoder() {
-                enc.setComputePipelineState(perturbPipeline)
-                enc.setBuffer(offBuf, offset: 0, index: 0)
-                enc.setBuffer(popBuf, offset: 0, index: 1)
-                enc.setBytes(&batchParams, length: paramsLength, index: 2)
-                enc.setBuffer(gridSnapshot.gridParamsBuffer, offset: 0, index: 3)
-                enc.setBuffer(infoBuf, offset: 0, index: 4)
-                enc.dispatchThreadgroups(tgCount, threadsPerThreadgroup: tgSize)
-                enc.endEncoding()
-            }
+            enc.setComputePipelineState(perturbPipeline)
+            enc.setBuffer(offBuf, offset: 0, index: 0)
+            enc.setBuffer(popBuf, offset: 0, index: 1)
+            enc.setBytes(&batchParams, length: paramsLength, index: 2)
+            enc.setBuffer(gridSnapshot.gridParamsBuffer, offset: 0, index: 3)
+            enc.setBuffer(infoBuf, offset: 0, index: 4)
+            enc.dispatchThreadgroups(tgCount, threadsPerThreadgroup: tgSize)
 
             // 2. Score
-            if let enc = cb.makeComputeCommandEncoder() {
-                enc.setComputePipelineState(scorePipeline)
-                enc.setBuffer(offBuf, offset: 0, index: 0)
-                enc.setBuffer(atomBuf, offset: 0, index: 1)
-                enc.setBuffer(affinityBuf, offset: 0, index: 2)
-                enc.setBuffer(typeIdxBuf, offset: 0, index: 3)
-                enc.setBuffer(gridSnapshot.gridParamsBuffer, offset: 0, index: 4)
-                enc.setBytes(&batchParams, length: paramsLength, index: 5)
-                enc.setBuffer(edgeBuf, offset: 0, index: 6)
-                enc.setBuffer(movBuf, offset: 0, index: 7)
-                enc.setBuffer(pairBuf, offset: 0, index: 8)
-                enc.setBuffer(infoBuf, offset: 0, index: 9)
-                enc.dispatchThreadgroups(tgCount, threadsPerThreadgroup: tgSize)
-                enc.endEncoding()
-            }
+            enc.setComputePipelineState(scorePipeline)
+            enc.setBuffer(offBuf, offset: 0, index: 0)
+            enc.setBuffer(atomBuf, offset: 0, index: 1)
+            enc.setBuffer(affinityBuf, offset: 0, index: 2)
+            enc.setBuffer(typeIdxBuf, offset: 0, index: 3)
+            enc.setBuffer(gridSnapshot.gridParamsBuffer, offset: 0, index: 4)
+            enc.setBytes(&batchParams, length: paramsLength, index: 5)
+            enc.setBuffer(edgeBuf, offset: 0, index: 6)
+            enc.setBuffer(movBuf, offset: 0, index: 7)
+            enc.setBuffer(pairBuf, offset: 0, index: 8)
+            enc.setBuffer(infoBuf, offset: 0, index: 9)
+            enc.dispatchThreadgroups(tgCount, threadsPerThreadgroup: tgSize)
 
             // 3. Accept
-            if let enc = cb.makeComputeCommandEncoder() {
-                enc.setComputePipelineState(acceptPipeline)
-                enc.setBuffer(popBuf, offset: 0, index: 0)
-                enc.setBuffer(offBuf, offset: 0, index: 1)
-                enc.setBuffer(bestBuf, offset: 0, index: 2)
-                enc.setBytes(&batchParams, length: paramsLength, index: 3)
-                enc.dispatchThreadgroups(tgCount, threadsPerThreadgroup: tgSize)
-                enc.endEncoding()
-            }
-
-            cb.commit()
-            pendingCommandBuffers.append(cb)
-            // Don't wait every generation — batch submit and wait periodically
-            if gen == generations - 1 || gen % 10 == 9 {
-                cb.waitUntilCompleted()
-                // Same queue → earlier buffers completed too; any fault invalidates bestBuf.
-                if pendingCommandBuffers.contains(where: { $0.status == .error }) {
-                    return Array(repeating: nil, count: ligands.count)
-                }
-                pendingCommandBuffers.removeAll(keepingCapacity: true)
-            }
+            enc.setComputePipelineState(acceptPipeline)
+            enc.setBuffer(popBuf, offset: 0, index: 0)
+            enc.setBuffer(offBuf, offset: 0, index: 1)
+            enc.setBuffer(bestBuf, offset: 0, index: 2)
+            enc.setBytes(&batchParams, length: paramsLength, index: 3)
+            enc.dispatchThreadgroups(tgCount, threadsPerThreadgroup: tgSize)
         }
 
-        // Extract best poses per ligand
-        let bestResults = bestBuf.contents().bindMemory(to: DockPose.self, capacity: totalPoses)
-        for ligIdx in 0..<ligands.count {
+        enc.endEncoding()
+        let completion = CommandBufferCompletion()
+        cb.addCompletedHandler { _ in completion.signal() }
+        cb.commit()
+        return SubmittedBatch(commandBuffer: cb, bestBuf: bestBuf, ligandCount: ligands.count, popSize: popSize, completion: completion)
+    }
+
+    private func extractBestPoses(from submitted: SubmittedBatch) -> [BatchGAResult?] {
+        let ligandCount = submitted.ligandCount
+        let popSize = submitted.popSize
+        let totalPoses = ligandCount * popSize
+        var results = [BatchGAResult?](repeating: nil, count: ligandCount)
+        guard submitted.commandBuffer.status == .completed else { return results }
+
+        let bestResults = submitted.bestBuf.contents().bindMemory(to: DockPose.self, capacity: totalPoses)
+        for ligIdx in 0..<ligandCount {
             var bestE: Float = .infinity
             var bestPoseIdx = -1
             let start = ligIdx * popSize
@@ -1054,18 +1206,30 @@ final class BatchedGAAccelerator {
                 torsions: torsions
             )
         }
-
         return results
+    }
+
+    func collectBatchedGA(_ submitted: SubmittedBatch?, ligandCount: Int) async -> [BatchGAResult?] {
+        guard let submitted else { return Array(repeating: nil, count: ligandCount) }
+        await submitted.completion.wait()
+        return extractBestPoses(from: submitted)
     }
 }
 
-final class OpenMMPocketRefiner {
+final class OpenMMPocketRefiner: Sendable {
     struct RefinementResult: Sendable {
         var interactionEnergyKcal: Float
         var refinedHeavyAtomPositions: [SIMD3<Float>]
+        var backend: PocketRefinement
     }
 
-    nonisolated(unsafe) static let shared = OpenMMPocketRefiner()
+    static let shared = OpenMMPocketRefiner()
+
+    // Positional restraints in kJ/(mol nm²). DrusML1 uses the same stiffness
+    // to estimate the initial response of a receptor atom to the ligand.
+    static let pocketK: Float = 600
+    static let backboneK: Float = 8000
+    private static let backboneAtomNames: Set<String> = ["N", "CA", "C", "O", "OXT"]
 
     var isAvailable: Bool { druse_openmm_available() }
     var availabilitySummary: String {
@@ -1073,16 +1237,6 @@ final class OpenMMPocketRefiner {
     }
 
     private init() {}
-
-    func refine(
-        proteinAtoms: [Atom],
-        ligandAtoms: [Atom],
-        pocketCenter: SIMD3<Float>,
-        pocketHalfExtent: SIMD3<Float>
-    ) async -> RefinementResult? {
-        let receptor = prepareReceptor(proteinAtoms, center: pocketCenter, halfExtent: pocketHalfExtent)
-        return await refine(receptor: receptor, heavyLigandAtoms: Self.unitedAtomHeavyAtoms(ligandAtoms))
-    }
 
     /// The heavy atoms of `atoms`, in order, as united atoms: each carries the partial charges of the
     /// hydrogens bonded to it (the nearest heavy atom of the same residue within 1.3 Å), and each residue's
@@ -1092,22 +1246,22 @@ final class OpenMMPocketRefiner {
     /// unscreened Coulomb term then dominated the interaction energy (+5000 kcal/mol) and distorted the pocket.
     static func unitedAtomHeavyAtoms(_ atoms: [Atom]) -> [Atom] {
         var heavy: [Atom] = []
-        var heavyByResidue: [String: [Int]] = [:]
+        var heavyByResidue: [Atom.ResidueKey: [Int]] = [:]
         for atom in atoms where atom.element != .H {
-            heavyByResidue["\(atom.chainID):\(atom.residueSeq)", default: []].append(heavy.count)
+            heavyByResidue[Atom.ResidueKey(atom), default: []].append(heavy.count)
             heavy.append(atom)
         }
         let bondCutoffSq: Float = 1.3 * 1.3
         for hydrogen in atoms where hydrogen.element == .H && hydrogen.charge.isFinite {
-            let candidates = heavyByResidue["\(hydrogen.chainID):\(hydrogen.residueSeq)"] ?? []
+            let candidates = heavyByResidue[Atom.ResidueKey(hydrogen)] ?? []
             let nearest = candidates.min {
                 simd_distance_squared(heavy[$0].position, hydrogen.position) < simd_distance_squared(heavy[$1].position, hydrogen.position)
             }
             guard let nearest, simd_distance_squared(heavy[nearest].position, hydrogen.position) <= bondCutoffSq else { continue }
             heavy[nearest].charge += hydrogen.charge
         }
-        var formalChargeOfResidue: [String: Int] = [:]
-        for atom in atoms { formalChargeOfResidue["\(atom.chainID):\(atom.residueSeq)", default: 0] += atom.formalCharge }
+        var formalChargeOfResidue: [Atom.ResidueKey: Int] = [:]
+        for atom in atoms { formalChargeOfResidue[Atom.ResidueKey(atom), default: 0] += atom.formalCharge }
         for (residue, members) in heavyByResidue {
             let partial = members.reduce(Float(0)) { $0 + (heavy[$1].charge.isFinite ? heavy[$1].charge : 0) }
             let shift = (Float(formalChargeOfResidue[residue] ?? 0) - partial) / Float(members.count)
@@ -1120,9 +1274,26 @@ final class OpenMMPocketRefiner {
 
     // MARK: - Native C++ OpenMM Refinement
 
-    struct PreparedReceptor {
+    struct PreparedReceptor: Sendable {
         let atoms: [DruseOpenMMAtom]
         let bonds: [DruseOpenMMBond]
+    }
+
+    // Consecutive DrusML1 scoring and minimization share the same fixed
+    // receptor. Its parameters depend only on the source atoms and the box.
+    @MainActor private var lastReceptor: (source: [Atom], center: SIMD3<Float>,
+                                         size: SIMD3<Float>, parameters: PreparedReceptor)?
+
+    @MainActor
+    private func receptor(for protein: Molecule, pocket: BindingPocket) -> PreparedReceptor {
+        if let cached = lastReceptor,
+           cached.center == pocket.center, cached.size == pocket.size,
+           cached.source.isTriviallyIdentical(to: protein.atoms) {
+            return cached.parameters
+        }
+        let parameters = prepareReceptor(protein.atoms, center: pocket.center, halfExtent: pocket.size)
+        lastReceptor = (protein.atoms, pocket.center, pocket.size, parameters)
+        return parameters
     }
 
     func prepareReceptor(_ atoms: [Atom], center pocketCenter: SIMD3<Float>,
@@ -1134,11 +1305,14 @@ final class OpenMMPocketRefiner {
         // Build protein atom array
         var cAtoms: [DruseOpenMMAtom] = []
         for atom in heavyProteinAtoms {
-            // Determine if atom is in pocket (within pocketRadius of pocketCenter)
+            // Only mobile sidechains inside the pocket use pocketK; backbone atoms
+            // always keep backboneK so ligand forces cannot hinge carbonyl O into N.
             let dx = atom.position.x - pocketCenter.x
             let dy = atom.position.y - pocketCenter.y
             let dz = atom.position.z - pocketCenter.z
-            let isPocket = (dx * dx + dy * dy + dz * dz) <= pocketRadiusSq
+            let nameUpper = atom.name.trimmingCharacters(in: .whitespaces).uppercased()
+            let isBackbone = !atom.isHetAtom && Self.backboneAtomNames.contains(nameUpper)
+            let isPocket = !isBackbone && (dx * dx + dy * dy + dz * dz) <= pocketRadiusSq
 
             cAtoms.append(DruseOpenMMAtom(
                 x: atom.position.x,
@@ -1180,76 +1354,105 @@ final class OpenMMPocketRefiner {
         return PreparedReceptor(atoms: cAtoms, bonds: cBonds)
     }
 
-    func refine(receptor: PreparedReceptor, heavyLigandAtoms: [Atom]) async -> RefinementResult? {
-        guard !receptor.atoms.isEmpty, !heavyLigandAtoms.isEmpty else { return nil }
-
-        // Build ligand site array (positions already in nm for OpenMM)
-        var cLigands: [DruseOpenMMLigandSite] = []
-        for atom in heavyLigandAtoms {
-            cLigands.append(DruseOpenMMLigandSite(
-                x: atom.position.x / 10.0,
-                y: atom.position.y / 10.0,
-                z: atom.position.z / 10.0,
+    /// Never splice input coordinates into a truncated pose. The position and
+    /// parameter arrays must describe the same heavy atoms in the same order.
+    static func ligandSites(heavyAtoms: [Atom], positions: [SIMD3<Float>]) -> [DruseOpenMMLigandSite] {
+        guard positions.count == heavyAtoms.count,
+              positions.allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.z.isFinite }) else { return [] }
+        return zip(heavyAtoms, positions).map { atom, position in
+            DruseOpenMMLigandSite(
+                x: position.x / 10, y: position.y / 10, z: position.z / 10,
                 charge: abs(atom.charge) > 0.0001 ? atom.charge : Float(atom.formalCharge),
-                sigmaNm: Self.ljSigmaNm(for: atom),
-                epsilonKJ: Self.ljEpsilonKJ(for: atom)
-            ))
+                sigmaNm: ljSigmaNm(for: atom), epsilonKJ: ljEpsilonKJ(for: atom)
+            )
         }
+    }
 
-        // Call C++ OpenMM on background thread
-        let atomArray = receptor.atoms
-        let bondArray = receptor.bonds
-        let ligandArray = cLigands
+    struct Inputs: Sendable {
+        let receptor: PreparedReceptor
+        let sites: [[DruseOpenMMLigandSite]]
+    }
+
+    /// The docking pipeline, DrusML1 prediction and the training reference
+    /// share exactly the same atom order, charges and force-field parameters.
+    @MainActor
+    func inputs(protein: Molecule, ligand: Molecule, pocket: BindingPocket,
+                poses: some Collection<DockingResult>) -> Inputs {
+        let charged = DockingEngine.ligandWithDockingCharges(ligand)
+        let heavy = Self.unitedAtomHeavyAtoms(charged.atoms)
+        return Inputs(
+            receptor: receptor(for: protein, pocket: pocket),
+            sites: poses.map { Self.ligandSites(heavyAtoms: heavy, positions: $0.transformedAtomPositions) }
+        )
+    }
+
+    /// The array stays aligned with the caller's ranking, including invalid poses.
+    func refine(receptor: PreparedReceptor, poses: [[DruseOpenMMLigandSite]],
+                backend: PocketRefinement) async -> [RefinementResult?] {
+        guard backend != .off, !receptor.atoms.isEmpty, !poses.isEmpty else {
+            return Array(repeating: nil, count: poses.count)
+        }
+        // Both Metal synchronization and OpenMM minimization must stay off the main thread.
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
-                let result = atomArray.withUnsafeBufferPointer { atomsBuf in
-                    bondArray.withUnsafeBufferPointer { bondsBuf in
-                        ligandArray.withUnsafeBufferPointer { ligandsBuf in
-                            druse_openmm_refine(
-                                atomsBuf.baseAddress,
-                                Int32(atomArray.count),
-                                bondsBuf.baseAddress,
-                                Int32(bondArray.count),
-                                ligandsBuf.baseAddress,
-                                Int32(ligandArray.count),
-                                600.0,   // pocketK
-                                8000.0,  // backboneK
-                                250      // maxIterations
-                            )
-                        }
-                    }
-                }
-
-                defer { druse_free_openmm_result(result) }
-
-                guard let result, result.pointee.success else {
-                    if let result {
-                        let msg = withUnsafeBytes(of: result.pointee.errorMessage) { buf in
-                            String(cString: buf.baseAddress!.assumingMemoryBound(to: CChar.self))
-                        }
-                        Task { @MainActor in ActivityLog.shared.warn("OpenMM refinement failed: \(msg)", category: .dock) }
-                    }
-                    continuation.resume(returning: nil)
-                    return
-                }
-
-                let count = Int(result.pointee.atomCount)
-                var positions: [SIMD3<Float>] = []
-                positions.reserveCapacity(count)
-                for i in 0..<count {
-                    positions.append(SIMD3<Float>(
-                        result.pointee.refinedPositionsX[i],
-                        result.pointee.refinedPositionsY[i],
-                        result.pointee.refinedPositionsZ[i]
-                    ))
-                }
-
-                continuation.resume(returning: RefinementResult(
-                    interactionEnergyKcal: result.pointee.interactionEnergyKcal,
-                    refinedHeavyAtomPositions: positions
-                ))
+                continuation.resume(returning: Self.solve(receptor: receptor, poses: poses, backend: backend))
             }
         }
+    }
+
+    private static func solve(receptor: PreparedReceptor, poses: [[DruseOpenMMLigandSite]],
+                              backend: PocketRefinement) -> [RefinementResult?] {
+        var output = [RefinementResult?](repeating: nil, count: poses.count)
+        let indices = poses.indices.filter { !poses[$0].isEmpty }
+        guard !indices.isEmpty else { return output }
+
+        let n = Int32(receptor.atoms.count), nb = Int32(receptor.bonds.count)
+        let iterations: Int32 = 250
+        var results = [UnsafeMutablePointer<DruseOpenMMResult>?](repeating: nil, count: indices.count)
+        if backend == .metal {
+            var sites: [DruseOpenMMLigandSite] = []
+            var offsets: [Int32] = [0]
+            for i in indices {
+                sites.append(contentsOf: poses[i])
+                offsets.append(Int32(sites.count))
+            }
+            druse_metal_refine_batch(receptor.atoms, n, receptor.bonds, nb, sites, offsets, Int32(indices.count),
+                                     pocketK, backboneK, iterations, &results, nil)
+        }
+
+        for (slot, index) in indices.enumerated() {
+            var result = results[slot]
+            let actualBackend: PocketRefinement = result == nil ? .openmm : .metal
+            if result == nil {
+                if backend == .metal {
+                    Task { @MainActor in
+                        ActivityLog.shared.warn("Metal pocket minimization unavailable or unconverged for pose \(index + 1), retrying with OpenMM", category: .dock)
+                    }
+                }
+                result = druse_openmm_refine(receptor.atoms, n, receptor.bonds, nb,
+                                             poses[index], Int32(poses[index].count), pocketK, backboneK, iterations)
+            }
+            defer { druse_free_openmm_result(result) }
+            guard let result else { continue }
+            let value = result.pointee
+            guard value.success else {
+                let message = withUnsafeBytes(of: value.errorMessage) { buf in
+                    String(cString: buf.baseAddress!.assumingMemoryBound(to: CChar.self))
+                }
+                Task { @MainActor in ActivityLog.shared.warn("OpenMM refinement failed: \(message)", category: .dock) }
+                continue
+            }
+            guard value.atomCount == n, value.interactionEnergyKcal.isFinite,
+                  let x = value.refinedPositionsX, let y = value.refinedPositionsY, let z = value.refinedPositionsZ else { continue }
+            let positions = receptor.atoms.indices.map { SIMD3<Float>(x[$0], y[$0], z[$0]) }
+            guard positions.allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.z.isFinite }) else {
+                Task { @MainActor in ActivityLog.shared.warn("Pocket minimization returned invalid coordinates", category: .dock) }
+                continue
+            }
+            output[index] = RefinementResult(interactionEnergyKcal: value.interactionEnergyKcal,
+                                             refinedHeavyAtomPositions: positions, backend: actualBackend)
+        }
+        return output
     }
 
     // MARK: - LJ Parameters

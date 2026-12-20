@@ -230,7 +230,7 @@ enum PoseValidator {
         return v
     }
 
-    /// Validate a batch of poses against the same protein.
+    /// Validate a batch of poses against the same protein (C + ARM64 NEON clash batch).
     static func validateBatch(
         results: [DockingResult],
         ligandHeavyAtoms: [Atom],
@@ -238,17 +238,132 @@ enum PoseValidator {
         proteinHeavyAtoms: [Atom]
     ) -> [DockingResult] {
         let topology = Topology(atomCount: ligandHeavyAtoms.count, bonds: ligandHeavyBonds)
-        return results.map { r in
-            var out = r
-            guard !r.transformedAtomPositions.isEmpty else { return out }
-            out.validity = validate(
+        let nLig = ligandHeavyAtoms.count
+        guard nLig > 0 else { return results }
+
+        // Collect valid pose indices for batched NEON clash evaluation
+        var validIndices: [Int] = []
+        validIndices.reserveCapacity(results.count)
+        for (idx, r) in results.enumerated() where r.transformedAtomPositions.count == nLig {
+            validIndices.append(idx)
+        }
+        guard !validIndices.isEmpty else { return results }
+
+        let nPoses = validIndices.count
+        let nProt = proteinHeavyAtoms.count
+        var px = [Float](repeating: 0, count: nProt)
+        var py = [Float](repeating: 0, count: nProt)
+        var pz = [Float](repeating: 0, count: nProt)
+        for k in 0..<nProt {
+            let p = proteinHeavyAtoms[k].position
+            px[k] = p.x; py[k] = p.y; pz[k] = p.z
+        }
+
+        var posesXYZ = [Float](repeating: 0, count: nPoses * nLig * 3)
+        for (pIdx, rIdx) in validIndices.enumerated() {
+            let pts = results[rIdx].transformedAtomPositions
+            let base = pIdx * nLig * 3
+            for i in 0..<nLig {
+                posesXYZ[base + 3 * i]     = pts[i].x
+                posesXYZ[base + 3 * i + 1] = pts[i].y
+                posesXYZ[base + 3 * i + 2] = pts[i].z
+            }
+        }
+
+        let ligVdw = ligandHeavyAtoms.map { $0.element.vdwRadius }
+        let nbA = topology.nonBondedPairs.map { Int32($0.0) }
+        let nbB = topology.nonBondedPairs.map { Int32($0.1) }
+
+        var minProt = [Float](repeating: .greatestFiniteMagnitude, count: nPoses)
+        var minInt  = [Float](repeating: .greatestFiniteMagnitude, count: nPoses)
+        var intOK   = [UInt8](repeating: 1, count: nPoses)
+
+        druse_neon_validate_clash_batch(
+            px, py, pz, nProt,
+            posesXYZ, nPoses, nLig,
+            ligVdw,
+            nbA, nbB, topology.nonBondedPairs.count,
+            &minProt, &minInt, &intOK
+        )
+
+        var out = results
+        for (pIdx, rIdx) in validIndices.enumerated() {
+            out[rIdx].validity = validateWithPrecomputedClashes(
                 topology: topology,
                 ligandHeavyAtoms: ligandHeavyAtoms,
                 ligandHeavyBonds: ligandHeavyBonds,
-                ligandPositions: r.transformedAtomPositions,
-                proteinHeavyAtoms: proteinHeavyAtoms
+                ligandPositions: results[rIdx].transformedAtomPositions,
+                minProtDist: minProt[pIdx],
+                minIntDist: minInt[pIdx],
+                intClashOK: intOK[pIdx] != 0
             )
-            return out
         }
+        return out
+    }
+
+    private static func validateWithPrecomputedClashes(
+        topology: Topology,
+        ligandHeavyAtoms: [Atom],
+        ligandHeavyBonds: [Bond],
+        ligandPositions: [SIMD3<Float>],
+        minProtDist: Float,
+        minIntDist: Float,
+        intClashOK: Bool
+    ) -> PoseValidity {
+        var v = PoseValidity()
+        let n = ligandHeavyAtoms.count
+        guard n > 0, ligandPositions.count == n else { return v }
+
+        var worstRatio: Float = 1.0
+        for b in ligandHeavyBonds {
+            guard b.atomIndex1 < n, b.atomIndex2 < n else { continue }
+            let a1 = ligandHeavyAtoms[b.atomIndex1]
+            let a2 = ligandHeavyAtoms[b.atomIndex2]
+            let actual = simd_distance(ligandPositions[b.atomIndex1], ligandPositions[b.atomIndex2])
+            let reference = a1.element.covalentRadius + a2.element.covalentRadius
+            guard reference > 0 else { continue }
+            let ratio = actual / reference
+            if abs(ratio - 1.0) > abs(worstRatio - 1.0) { worstRatio = ratio }
+            if ratio < 0.75 || ratio > 1.25 { v.bondLengthsOK = false }
+        }
+        v.worstBondRatio = worstRatio
+        if !v.bondLengthsOK { v.failures.append("bond length") }
+
+        let adj = topology.adjacency
+        for j in 0..<n where adj[j].count >= 2 {
+            let maxAngle: Float = topology.isLinearCenter[j] ? 180.0 : 175.0
+            for ai in 0..<adj[j].count {
+                let i = adj[j][ai]
+                for bi in (ai + 1)..<adj[j].count {
+                    let k = adj[j][bi]
+                    let v1 = ligandPositions[i] - ligandPositions[j]
+                    let v2 = ligandPositions[k] - ligandPositions[j]
+                    let len1 = simd_length(v1), len2 = simd_length(v2)
+                    if len1 < 1e-4 || len2 < 1e-4 { continue }
+                    let angDeg = acosf(max(min(simd_dot(v1, v2) / (len1 * len2), 1.0), -1.0)) * 180.0 / .pi
+                    if angDeg < 70.0 || angDeg > maxAngle { v.bondAnglesOK = false }
+                }
+            }
+        }
+        if !v.bondAnglesOK { v.failures.append("bond angle") }
+
+        v.connectedOK = topology.isConnected
+        if !v.connectedOK { v.failures.append("connectivity") }
+
+        v.minInternalDistance = minIntDist
+        v.internalClashOK = intClashOK
+        if !v.internalClashOK { v.failures.append("internal clash") }
+
+        v.minProteinDistance = minProtDist
+        if minProtDist < 2.0 { v.proteinClashOK = false; v.failures.append("protein clash") }
+
+        var lo = ligandPositions[0], hi = ligandPositions[0]
+        for p in ligandPositions { lo = simd_min(lo, p); hi = simd_max(hi, p) }
+        let extent = hi - lo
+        if max(extent.x, max(extent.y, extent.z)) > 30.0 {
+            v.extentOK = false
+            v.failures.append("extent")
+        }
+        return v
     }
 }

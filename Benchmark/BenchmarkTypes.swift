@@ -59,7 +59,7 @@ struct CASFComplex: Codable {
 struct BenchmarkResults: Codable {
     let benchmark: String
     let version: String
-    let scoringMethod: String     // "vina", "drusina", or "druseAF"
+    let scoringMethod: String
     let timestamp: String
     let config: BenchmarkConfigRecord
     var entries: [BenchmarkResultEntry]
@@ -76,8 +76,8 @@ struct BenchmarkConfigRecord: Codable {
 
 struct BenchmarkResultEntry: Codable {
     let pdbId: String
-    var bestEnergy: Float             // internal energy (kcal/mol for Vina/Drusina/PIGNet2; -pKd*conf for DruseAF)
-    var bestDisplayScore: Float?      // display score: same as bestEnergy for energy methods, pKi for DruseAF
+    var bestEnergy: Float             // kcal/mol
+    var bestDisplayScore: Float?      // retained for compatibility with earlier reports
     var bestRmsd: Float?              // vs crystal pose
     var experimentalPKd: Float?
     var numPoses: Int

@@ -6,27 +6,87 @@ import MetalKit
 
 /// Docking, pocket detection, batch docking, virtual screening, and ML state
 /// extracted from AppViewModel.
-/// Value type — stored as a property on @Observable AppViewModel.
-struct DockingCoordinator {
+/// `@Observable` reference type so high-frequency docking progress ticks (e.g. `dockingGeneration`)
+/// only invalidate views that observe those specific properties.
+@Observable
+final class DockingCoordinator {
+    /// Creates an isolated settings-only copy for transactional validation/rollback in `DockingSettings`.
+    func settingsDraft() -> DockingCoordinator {
+        let copy = DockingCoordinator()
+        copy.dockingConfig = dockingConfig
+        copy.scoringMethod = scoringMethod
+        copy.chargeMethod = chargeMethod
+        copy.flexibleResidueConfig = flexibleResidueConfig
+        return copy
+    }
     // Pocket detection
     var detectedPockets: [BindingPocket] = []
     var selectedPocket: BindingPocket?
 
     // Docking state
     var isDocking: Bool = false
-    var dockingGeneration: Int = 0
+    var specializedRun: String?
+    var engineBusy: Bool {
+        isDocking || isBatchDocking || specializedRun != nil || screeningTask != nil
+    }
+    var singleDockingTask: Task<Bool, Never>?
+    var isStoppingDocking: Bool {
+        singleDockingTask?.isCancelled == true || batchDockingTask?.isCancelled == true
+    }
+    var dockingGeneration: Int = 0 {
+        didSet {
+            if dockingGeneration == 0 {
+                bestEnergyTrace.removeAll()
+            } else if dockingGeneration != oldValue, dockingBestEnergy.isFinite {
+                bestEnergyTrace.append(dockingBestEnergy)
+            }
+        }
+    }
     var dockingTotalGenerations: Int = 100
     var dockingBestEnergy: Float = .infinity
-    var dockingBestPKi: Float?
-    var dockingResults: [DockingResult] = []
+    /// Best score at each generation of the run in progress: the convergence curve of the
+    /// docking HUD. Empty while live updates are paused, since the best score is then unknown.
+    private(set) var bestEnergyTrace: [Float] = []
+    // The scorer and the box belong to the run, even after the next one is configured.
+    private var recordedScoringMethod: ScoringMethod?
+    var resultScoringMethod: ScoringMethod { recordedScoringMethod ?? scoringMethod }
+    private(set) var resultPocket: BindingPocket?
+    private(set) var resultRevision: UInt64 = 0
+    var dockingResults: [DockingResult] = [] {
+        didSet {
+            resultRevision &+= 1
+            recordedScoringMethod = dockingResults.isEmpty ? nil : scoringMethod
+            resultPocket = dockingResults.isEmpty ? nil : selectedPocket
+            // Pose indices and contacts are local to one ranked result set.
+            activePoseIndex = nil
+            selectedPoseIndices.removeAll()
+            currentInteractions = []
+        }
+    }
+    func replaceResults(_ results: [DockingResult], scoredWith method: ScoringMethod,
+                        pocket: BindingPocket? = nil) {
+        dockingResults = results
+        recordedScoringMethod = results.isEmpty ? nil : method
+        if !results.isEmpty, let pocket { resultPocket = pocket }
+    }
     var dockingConfig = DockingConfig()
     var dockingEngine: DockingEngine?
     var currentInteractions: [MolecularInteraction] = []
     var showInteractionDiagram: Bool = false
-    var interactionDiagramPoseIndex: Int = 0
+    /// Primary pose in the viewport, independent of checkboxes used for export and overlays.
+    var activePoseIndex: Int?
 
     // Pharmacophore constraints
     var pharmacophoreConstraints: [PharmacophoreConstraintDef] = []
+
+    // Template / core-constrained docking
+    var templateConfig = TemplateDockingConfig()
+
+    // Multi-receptor ensemble conformations (Jalon 3C)
+    var receptorEnsemble: [ReceptorEnsembleMember] = []
+
+    // Displaceable pocket waters detected for the current run (Jalon 3B)
+    var activeDisplaceableWaters: [DisplaceableWater] = []
 
     // Receptor flexibility (induced fit)
     var flexibleResidueConfig = FlexibleResidueConfig()
@@ -49,8 +109,22 @@ struct DockingCoordinator {
     /// Original ligand preserved before docking mutates the active ligand with pose transforms.
     var originalDockingLigand: Molecule?
 
-    // Batch docking state
-    var batchResults: [(ligandName: String, results: [DockingResult])] = []
+    // Batch results remain available after rescoring the selected ligand.
+    var batchScoringMethod: ScoringMethod = .vina
+    var ligandTableScoringMethod: ScoringMethod {
+        batchResults.isEmpty ? resultScoringMethod : batchScoringMethod
+    }
+    /// Keep the exact topology and atom order used for each batch job. Names
+    /// need not be unique, and the database can be edited after docking.
+    struct BatchResult: Identifiable {
+        let ligand: LigandEntry
+        let results: [DockingResult]
+        var id: UUID { ligand.id }
+        var ligandName: String { ligand.name }
+    }
+    var batchProteinID: UUID?
+    var batchPocket: BindingPocket?
+    var batchResults: [BatchResult] = []
     var isBatchDocking: Bool = false
     var batchProgress: (current: Int, total: Int) = (0, 0)
     var batchQueue: [LigandEntry] = []
@@ -61,8 +135,9 @@ struct DockingCoordinator {
     struct PreparedProteinCache {
         let protein: Molecule
         let report: ProteinPreparation.DockingPreparationReport
-        /// Hash of source atoms + pH — invalidated when protein or pH changes.
-        let key: Int
+        let pH: Float
+        let chargeMethod: ChargeMethod
+        let source: ReceptorInput
     }
     var preparedProteinCache: PreparedProteinCache?
 
@@ -76,7 +151,6 @@ struct DockingCoordinator {
     // Results filter state (persists across tab switches)
     var resultsLipinskiFilter: Bool = false
     var resultsEnergyCutoff: Float = 0
-    var resultsMLScoreCutoff: Float = 0
     var resultsHasInitializedCutoffs: Bool = false
 
     // Pharmacophore editor
@@ -86,10 +160,28 @@ struct DockingCoordinator {
     var searchMethod: SearchMethod = .genetic
     var scoringMethod: ScoringMethod = .vina
     var chargeMethod: ChargeMethod = .gasteiger
-    var affinityDisplayUnit: AffinityDisplayUnit = .pKi
+
+    var drusML1SetupIssue: String? {
+        guard scoringMethod == .drusML1 else { return nil }
+        if dockingConfig.explicitRerankTopClusters == 0 {
+            return "Enable explicit rescoring of at least one cluster for DrusML1."
+        }
+        if !flexibleResidueConfig.flexibleResidueIndices.isEmpty {
+            return "Clear flexible residues to score a rigid receptor with DrusML1."
+        }
+        if pharmacophoreConstraints.contains(where: \.isEnabled) {
+            return "Disable pharmacophore constraints to use DrusML1."
+        }
+        return nil
+    }
 
     // Live ML scoring: cancellable task prevents stale predictions from blocking updates
     var liveScoringTask: Task<Void, Never>?
+
+    // Fast docking mode: freeze and blur the 3D viewport on the last rendered frame while
+    // disabling live pose extraction, CPU interaction detection, and Metal 3D redraws.
+    var isLiveVisualPaused: Bool = false
+    var frozenViewportImage: CGImage?
 }
 
 /// Search-budget presets shared by the Docking step's Preset buttons and the console

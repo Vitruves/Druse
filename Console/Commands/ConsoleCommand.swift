@@ -85,6 +85,79 @@ enum ConsoleValueType {
     }
 }
 
+/// Semantic completion hint for a parameter beyond its raw value type.
+///
+/// The completer and error helper read this to suggest domain entities (loaded ligands,
+/// protein chains/residues, pockets, docked poses, cached PDB IDs, molecular file types,
+/// functional groups, covalent reactions, colors, variables…). Commands only need to set it
+/// when the parameter carries domain meaning beyond `.choice`/`.bool`/`.path`.
+enum ConsoleCompletionHint: Sendable, Equatable {
+    /// Which protein residues to suggest for `.residue`.
+    enum ResidueFilter: Sendable, Equatable {
+        /// Every residue in the loaded protein.
+        case all
+        /// Non-water residues (amino acids + hetero groups).
+        case nonWater
+        /// Amino acids with rotatable sidechains (prioritizing pocket-lining residues).
+        case rotatable
+        /// Residues currently marked flexible (`flex remove`).
+        case flexible
+        /// Reactive covalent-docking residues (CYS, SER, THR, LYS, TYR, HIS).
+        case covalent
+    }
+
+    /// Derive purely from `ConsoleParameter.type` (`.choice`, `.bool`, `.path`).
+    case automatic
+    /// File or directory path, prioritizing/filtering files with `extensions` (lowercase, no dot).
+    case path(extensions: [String], directoriesOnly: Bool = false)
+    /// Single Ligand Database entry name (or active ligand).
+    case ligand
+    /// Multiple Ligand Database entries or keywords (`all`, `unprepared`, `prepared`, `failed`).
+    case ligandTargets(commaSeparated: Bool = false)
+    /// Enumerated form index/label of the `<ligand>` argument on the same line (`ligand use`).
+    case ligandForm
+    /// 4-character PDB ID (locally cached PDBs + well-known examples).
+    case pdbID
+    /// Protein chain ID from the loaded protein (single or comma-separated `A,B`).
+    case chain(commaSeparated: Bool = false)
+    /// Residue specification from the loaded protein (`A:ASP25`).
+    case residue(ResidueFilter = .all)
+    /// Atom name inside the `residue=` option on the same line (`constraint add`).
+    case residueAtom
+    /// Unique 3-letter residue names present in the loaded protein (`HIS`, `ASP`, …).
+    case residueName
+    /// Detected pocket 1-based index.
+    case pocket
+    /// Saved residue subset name.
+    case subset
+    /// Docked pose 1-based rank (single or comma-separated `1,2,3`).
+    case pose(commaSeparated: Bool = false)
+    /// Docked pose cluster ID.
+    case cluster
+    /// Pharmacophore constraint 1-based index.
+    case constraint
+    /// Lead-optimization analog 1-based index.
+    case analog
+    /// PLIF reference (`ligand` or `pose:<n>`).
+    case plifReference
+    /// PLIF filter bit specification (`A:ASP189:ionic`).
+    case plifBit
+    /// Covalent warhead reaction ID (`auto` + built-in reactions).
+    case covalentReaction
+    /// Functional group catalog IDs (comma-separated, with optional presets like `default`, `all`, `none`).
+    case functionalGroups(presets: [String] = [])
+    /// Lead-optimization edit families (`scan`, `swap`, `bioisostere`, `all`), comma-separated.
+    case editFamilies
+    /// QSAR cchem descriptor category name.
+    case qsarCategory
+    /// Colour name (with optional extra keywords such as `element`, `chain`, `cpk`, `default`).
+    case color(extras: [String] = [])
+    /// Defined session variable name (without `$`, e.g. `unset <name>`).
+    case variableName
+    /// Command/subcommand help topic (`help <topic>`).
+    case helpTopic
+}
+
 /// A positional argument or a `key=value` option of a command form.
 struct ConsoleParameter {
     /// Argument name shown as `<name>`, or the option key (lower-case words joined with '-').
@@ -101,6 +174,8 @@ struct ConsoleParameter {
     var defaultValue: String?
     /// Accepted bounds for `.int` and `.float` values; the binder rejects values outside them.
     var range: ClosedRange<Double>?
+    /// Semantic completion hint for context-aware Tab completion and error guidance.
+    var completion: ConsoleCompletionHint = .automatic
 }
 
 /// One invocable form of a command, e.g. `dock`, `dock stop` or `ligand db import`.
@@ -239,33 +314,51 @@ enum ConsoleBinder {
     static func bind(
         _ statement: ScriptCommand,
         to command: ConsoleCommand,
-        baseDirectory: URL
+        baseDirectory: URL,
+        snapshot: ConsoleCompletionSnapshot = .empty
     ) throws -> (form: ConsoleForm, values: [String: ConsoleValue]) {
         let arguments = statement.arguments
         let form = try selectForm(statement, command: command)
         let positional = Array(arguments.dropFirst(form.path.count))
         var values: [String: ConsoleValue] = [:]
 
+        let formDisplay = display(command, form)
         let usage = "usage: \(ConsoleHelp.usage(command: command.name, form: form))"
         let isVariadic = form.arguments.last?.isVariadic == true
         if positional.count > form.arguments.count && !isVariadic {
             let extra = positional[form.arguments.count]
-            var message = "unexpected argument '\(extra.text)' for '\(display(command, form))'"
-            let subcommands = command.subcommandPaths
-            if form.arguments.isEmpty, !extra.isQuoted,
-               let hint = ConsoleSuggest.closest(extra.text.lowercased(), in: command.forms.compactMap(\.path.first)) {
+            var message = "unexpected argument '\(extra.text)' for '\(formDisplay)'"
+            if !extra.isQuoted, let dashHint = unixFlagHint(extra.text, in: command, form: form) {
+                message += " — \(dashHint)"
+            } else if !extra.isQuoted,
+                      let spacingHint = spacedEqualsHint(positional: positional, at: form.arguments.count, form: form) {
+                message += " — \(spacingHint)"
+            } else if form.arguments.isEmpty, !extra.isQuoted,
+                      let hint = ConsoleSuggest.closest(extra.text.lowercased(), in: command.forms.compactMap(\.path.first)) {
                 message += " — did you mean '\(command.name) \(hint)'?"
-            } else if form.path.isEmpty, form.arguments.isEmpty, !subcommands.isEmpty {
-                message += "; subcommands: \(subcommands.joined(separator: ", "))"
+            } else if form.path.isEmpty, form.arguments.isEmpty, !command.subcommandPaths.isEmpty {
+                message += "\n" + formatSubcommands(command, prefix: [])
             } else {
-                message += "; \(usage)"
+                message += "\n  \(usage)"
+                if let example = matchingExample(command, form: form) {
+                    message += "\n  example: \(example)"
+                }
             }
+            message += "\n  hint: run 'help \(formDisplay)' for full details"
             throw ConsoleError(message, at: extra.location)
         }
         for (index, parameter) in form.arguments.enumerated() {
             guard index < positional.count else {
                 if parameter.isOptional { continue }
-                throw ConsoleError("missing <\(parameter.name)>; \(usage)", at: statement.location)
+                var message = "missing <\(parameter.name)> (\(parameter.summary))\n  \(usage)"
+                if let contextHint = missingArgumentHint(for: parameter, snapshot: snapshot) {
+                    message += "\n  \(contextHint)"
+                }
+                if let example = matchingExample(command, form: form) {
+                    message += "\n  example: \(example)"
+                }
+                message += "\n  hint: run 'help \(formDisplay)' for full details"
+                throw ConsoleError(message, at: statement.location)
             }
             if parameter.isVariadic {
                 values[parameter.name] = .text(positional[index...].map(\.text).joined(separator: " "))
@@ -277,14 +370,21 @@ enum ConsoleBinder {
         for key in statement.options.keys.sorted() {
             guard let word = statement.options[key] else { continue }
             guard let parameter = form.options.first(where: { $0.name == key }) else {
-                var message = "unknown option '\(key)' for '\(display(command, form))'"
-                if form.options.isEmpty {
-                    message += " (it takes no options)"
-                } else if let hint = ConsoleSuggest.closest(key, in: form.options.map(\.name)) {
+                var message = "unknown option '\(key)' for '\(formDisplay)'"
+                if let hint = ConsoleSuggest.closest(key, in: form.options.map(\.name)) {
                     message += " — did you mean '\(hint)='?"
+                } else if let other = command.forms.first(where: { $0.path != form.path && $0.options.contains { $0.name == key } }) {
+                    let otherName = display(command, other)
+                    message += " — '\(key)=' is an option of '\(otherName)' (try '\(otherName) \(key)=\(word.text)')"
+                } else if form.options.isEmpty {
+                    message += " (it takes no options)"
                 } else {
-                    message += "; options: \(form.options.map(\.name).joined(separator: ", "))"
+                    let names = form.options.map { $0.name + "=" }
+                    let listed = names.count <= 10 ? names.joined(separator: ", ")
+                        : names.prefix(10).joined(separator: ", ") + ", … (\(names.count) total)"
+                    message += "\n  options: \(listed)"
                 }
+                message += "\n  hint: run 'help \(formDisplay)' to see all options and defaults"
                 throw ConsoleError(message, at: word.location)
             }
             values[key] = try convert(word, for: parameter, baseDirectory: baseDirectory)
@@ -297,6 +397,115 @@ enum ConsoleBinder {
         ([command.name] + form.path).joined(separator: " ")
     }
 
+    /// Detects Unix-style `--option` / `-o` and points the user to DruseScript's `key=value` syntax.
+    private static func unixFlagHint(_ word: String, in command: ConsoleCommand, form: ConsoleForm) -> String? {
+        guard word.hasPrefix("-") else { return nil }
+        let stripped = String(word.drop { $0 == "-" })
+        guard !stripped.isEmpty else { return nil }
+        let keyPart = stripped.firstIndex(of: "=").map { String(stripped[..<$0]) } ?? stripped
+        let lower = keyPart.lowercased()
+        let formNames = form.options.map(\.name)
+        if let exact = formNames.first(where: { $0 == lower }) ?? ConsoleSuggest.closest(lower, in: formNames) {
+            return "DruseScript uses 'key=value' without dashes — try '\(exact)=…'"
+        }
+        if let other = command.forms.first(where: { $0.options.contains { $0.name == lower } }) {
+            return "DruseScript uses 'key=value' without dashes — try '\(display(command, other)) \(lower)=…'"
+        }
+        if !form.options.isEmpty {
+            return "DruseScript options use 'key=value' (no '--'), e.g. \(form.options[0].name)=\(form.options[0].type.placeholder)"
+        }
+        return nil
+    }
+
+    /// Detects `key = value` (spaces around `=`) in command options and suggests `key=value`.
+    private static func spacedEqualsHint(positional: [ScriptWord], at index: Int, form: ConsoleForm) -> String? {
+        guard index < positional.count else { return nil }
+        let key = positional[index].text.lowercased()
+        guard form.options.contains(where: { $0.name == key }),
+              index + 1 < positional.count,
+              positional[index + 1].text.hasPrefix("=") else { return nil }
+        let sample = positional[index + 1].text == "="
+            ? (index + 2 < positional.count ? positional[index + 2].text : "…")
+            : String(positional[index + 1].text.dropFirst())
+        return "don't put spaces around '=' in options — write '\(key)=\(sample)'"
+    }
+
+    /// Live contextual hint when a required positional argument is omitted.
+    private static func missingArgumentHint(for parameter: ConsoleParameter, snapshot: ConsoleCompletionSnapshot) -> String? {
+        func preview(_ items: [String], label: String, emptyHint: String? = nil) -> String? {
+            if items.isEmpty { return emptyHint }
+            let shown = items.prefix(8).joined(separator: ", ")
+            let more = items.count > 8 ? ", … (\(items.count) total)" : ""
+            return "available \(label): \(shown)\(more)"
+        }
+        switch parameter.completion {
+        case .ligand:
+            return preview(snapshot.ligands.map(\.name), label: "ligands",
+                           emptyHint: "no ligands loaded yet — add one with 'ligand smiles \"…\"' or 'ligand load <file>'")
+        case .ligandTargets:
+            let names = snapshot.ligands.filter { !$0.isEnumerated }.map(\.name)
+            return preview(["all", "unprepared", "prepared"] + names, label: "targets")
+        case .chain:
+            return preview(snapshot.chains.map(\.value), label: "chains",
+                           emptyHint: "load a protein first with 'fetch <PDBID>' or 'load <file.pdb>'")
+        case .pocket:
+            return preview(snapshot.pockets.map(\.value), label: "pockets",
+                           emptyHint: "no pockets detected yet — run 'pocket detect' first")
+        case .subset:
+            return preview(snapshot.subsets.map(\.value), label: "subsets",
+                           emptyHint: "no subsets saved yet — select residues and run 'subset save <name>'")
+        case .pose:
+            return preview(snapshot.poses.prefix(5).map(\.value), label: "poses",
+                           emptyHint: "no docking results yet — run 'dock' first")
+        case .constraint:
+            return preview(snapshot.constraints.map(\.value), label: "constraints",
+                           emptyHint: "no constraints defined yet — add one with 'constraint add <type> residue=…'")
+        case .analog:
+            return preview(snapshot.analogs.prefix(5).map(\.value), label: "analogs",
+                           emptyHint: "no analogs yet — run 'leadopt reference' then 'leadopt generate'")
+        case .pdbID:
+            if !snapshot.cachedPDBs.isEmpty {
+                return preview(snapshot.cachedPDBs.map(\.value), label: "cached PDBs")
+            }
+            return "4-character RCSB PDB ID (e.g. 1HSG, 4HHB, 3ERT)"
+        case .path(let exts, let dirsOnly) where !exts.isEmpty:
+            let formatted = exts.map { ".\($0)" }.joined(separator: ", ")
+            return dirsOnly ? "expected folder (\(formatted))" : "supported formats: \(formatted)"
+        case .automatic:
+            if case .choice(let choices) = parameter.type {
+                return "expected one of: \(choices.joined(separator: " | "))"
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    private static func matchingExample(_ command: ConsoleCommand, form: ConsoleForm) -> String? {
+        let prefix = display(command, form)
+        return command.examples.first { $0 == prefix || $0.hasPrefix(prefix + " ") } ?? command.examples.first
+    }
+
+    /// Formats a clean two-column list of subcommands under `prefix` (e.g. `[]` or `["db"]`).
+    private static func formatSubcommands(_ command: ConsoleCommand, prefix: [String]) -> String {
+        var seen = Set<String>()
+        var rows: [(String, String)] = []
+        for form in command.forms where form.path.count > prefix.count && form.path.starts(with: prefix) {
+            let word = form.path[prefix.count]
+            guard seen.insert(word).inserted else { continue }
+            let fullPath = prefix + [word]
+            let summary = command.forms.first { $0.path == fullPath }?.summary
+                ?? "subcommands: " + command.forms.filter { $0.path.starts(with: fullPath) }
+                    .map { $0.path.dropFirst(fullPath.count).joined(separator: " ") }
+                    .joined(separator: ", ")
+            rows.append((word, summary))
+        }
+        let width = rows.map(\.0.count).max() ?? 0
+        return rows.map { name, summary in
+            "  " + name.padding(toLength: width + 2, withPad: " ", startingAt: 0) + summary
+        }.joined(separator: "\n")
+    }
+
     /// Longest subcommand path matching the leading bare words wins; otherwise the bare form.
     private static func selectForm(_ statement: ScriptCommand, command: ConsoleCommand) throws -> ConsoleForm {
         let leading = statement.arguments.prefix { !$0.isQuoted }.map { $0.text.lowercased() }
@@ -306,25 +515,31 @@ enum ConsoleBinder {
         if let matching { return matching }
         if let bare = command.forms.first(where: { $0.path.isEmpty }) { return bare }
 
-        let subcommands = command.subcommandPaths
         guard let first = statement.arguments.first else {
-            throw ConsoleError("'\(command.name)' needs a subcommand: \(subcommands.joined(separator: ", "))",
-                               at: statement.location)
+            var message = "'\(command.name)' needs a subcommand:\n" + formatSubcommands(command, prefix: [])
+            if let example = command.examples.first {
+                message += "\n  example: \(example)"
+            }
+            message += "\n  hint: run 'help \(command.name)' for full details"
+            throw ConsoleError(message, at: statement.location)
         }
         // A partial multi-word path ("ligand db") or a typo ("ligand lsit").
         let typed = leading.prefix(2).joined(separator: " ")
-        let candidates = subcommands.filter { $0.hasPrefix(typed + " ") }
+        let typedWords = Array(leading.prefix(2))
+        let candidates = command.subcommandPaths.filter { $0.hasPrefix(typed + " ") }
         if !typed.isEmpty, !candidates.isEmpty {
-            throw ConsoleError("'\(command.name) \(typed)' needs one of: \(candidates.joined(separator: ", "))",
-                               at: first.location)
+            let message = "'\(command.name) \(typed)' needs a subcommand:\n"
+                + formatSubcommands(command, prefix: typedWords)
+                + "\n  hint: run 'help \(command.name) \(typed)' for full details"
+            throw ConsoleError(message, at: first.location)
         }
         var message = "unknown subcommand '\(first.text)' for '\(command.name)'"
         let firstWords = Array(Set(command.forms.compactMap(\.path.first))).sorted()
         if let hint = ConsoleSuggest.closest(first.text.lowercased(), in: firstWords) {
             message += " — did you mean '\(command.name) \(hint)'?"
-        } else {
-            message += "; expected: \(subcommands.joined(separator: ", "))"
         }
+        message += "\n" + formatSubcommands(command, prefix: [])
+        message += "\n  hint: run 'help \(command.name)' for full details"
         throw ConsoleError(message, at: first.location)
     }
 
@@ -339,8 +554,10 @@ enum ConsoleBinder {
         default: return value
         }
         guard range.contains(number) else {
-            throw ConsoleError("\(parameter.name) must be between \(ConsoleHelp.number(range.lowerBound)) and "
-                               + "\(ConsoleHelp.number(range.upperBound)), got '\(word.text)'", at: word.location)
+            var msg = "\(parameter.name) must be between \(ConsoleHelp.number(range.lowerBound)) and "
+                + "\(ConsoleHelp.number(range.upperBound)), got '\(word.text)'"
+            if let def = parameter.defaultValue { msg += " (default \(def))" }
+            throw ConsoleError(msg, at: word.location)
         }
         return value
     }
@@ -367,7 +584,7 @@ enum ConsoleBinder {
             case "on", "true", "yes", "1": return .bool(true)
             case "off", "false", "no", "0": return .bool(false)
             default:
-                throw ConsoleError("\(name) expects on or off, got '\(text)'", at: word.location)
+                throw ConsoleError("\(name) expects on or off (also accepts true/false, yes/no, 1/0), got '\(text)'", at: word.location)
             }
         case .path:
             return .url(resolvePath(text, relativeTo: baseDirectory))
@@ -377,7 +594,7 @@ enum ConsoleBinder {
                   let x = Float(parts[0].trimmingCharacters(in: .whitespaces)), x.isFinite,
                   let y = Float(parts[1].trimmingCharacters(in: .whitespaces)), y.isFinite,
                   let z = Float(parts[2].trimmingCharacters(in: .whitespaces)), z.isFinite else {
-                throw ConsoleError("\(name) expects x,y,z (three numbers, no spaces), got '\(text)'", at: word.location)
+                throw ConsoleError("\(name) expects x,y,z (three numbers, no spaces, e.g. 12.5,-3,40.2), got '\(text)'", at: word.location)
             }
             return .vec3(SIMD3(x, y, z))
         case .choice(let values):

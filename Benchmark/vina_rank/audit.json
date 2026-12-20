@@ -1,0 +1,86 @@
+{
+  "split_sha256": "1dd6902ebd513733e97bee24d4bdfc4ce92e1e471d387c79e7ac3dbe04353b4c",
+  "redock100_sha256": "68c035707f313fa084d525530a4cb530fc5a7e767d42af83f69ceaed6c22feb0",
+  "pdb_counts": {
+    "fit": 1014,
+    "development": 140,
+    "redock100": 100,
+    "casf2016": 285
+  },
+  "fit_and_development_shared_uniprot": 0,
+  "study_and_holdout_shared_uniprot": 0,
+  "pignet2": {
+    "export_sha256": "8b5b57997f471f8b3f39b5372a62695013dc1446eda66df0d6f62f711e20e6cf",
+    "tensors": 61,
+    "checkpoint_comparison": {
+      "pda_0.pt": {
+        "sha256": "5c2fc12393e415b9e7174bf7b26998a85b833383df852f431763ae9ed321691f",
+        "matching_payloads": 61
+      },
+      "pda_1.pt": {
+        "sha256": "9d01bcfa64c26fbfc4fad4b55b9a2f228e256c1ab5a0d0b54c1cc43229d7351d",
+        "matching_payloads": 1
+      },
+      "pda_2.pt": {
+        "sha256": "363f75e6f878a8c1e74b734a2e52724d0ccc408f8b2c94ae56398be20cbf746e",
+        "matching_payloads": 1
+      },
+      "pda_3.pt": {
+        "sha256": "f3b6a0ddec7a493fa5a9c2bd3a77482e36547212c78e4fba3b8f438a1403cdbd",
+        "matching_payloads": 1
+      }
+    },
+    "train_manifests": {
+      "cross": {
+        "sha256": "96196de9d7be466a31b715fc9eec8f20215e19db96ed97be14576f4dd93dfb86",
+        "pdb_count": 5046,
+        "pdb_overlap": {
+          "fit": 1012,
+          "development": 140,
+          "redock100": 100,
+          "casf2016": 0
+        }
+      },
+      "docking": {
+        "sha256": "536b1e0a8fc61bb9fe4c0439c0faa7fd535967bc0a6d22ab9e27d520379b6355",
+        "pdb_count": 5046,
+        "pdb_overlap": {
+          "fit": 1012,
+          "development": 140,
+          "redock100": 100,
+          "casf2016": 0
+        }
+      },
+      "pda": {
+        "sha256": "5b5d7e4e6d023e232e9bfceaa06144260141b8922b859b47c8b5091ab04d3c12",
+        "pdb_count": 5046,
+        "pdb_overlap": {
+          "fit": 1012,
+          "development": 140,
+          "redock100": 100,
+          "casf2016": 0
+        }
+      },
+      "random": {
+        "sha256": "476927afefdeb3f396d888b32fa13010915f379af830a86321f2caf6b4a9b251",
+        "pdb_count": 5046,
+        "pdb_overlap": {
+          "fit": 1012,
+          "development": 140,
+          "redock100": 100,
+          "casf2016": 0
+        }
+      },
+      "scoring": {
+        "sha256": "7a204f7280bcea2e7357019dc70002b87bd3502081a15b177ffc1f36f3614328",
+        "pdb_count": 5046,
+        "pdb_overlap": {
+          "fit": 1012,
+          "development": 140,
+          "redock100": 100,
+          "casf2016": 0
+        }
+      }
+    }
+  }
+}

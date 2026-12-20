@@ -16,11 +16,21 @@ final class DruseUITests: XCTestCase {
     override func setUp() {
         continueAfterFailure = true
         app = XCUIApplication()
-        app.launchArguments += ["--ui-test"]
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        app.launchEnvironment["CFFIXED_USER_HOME"] = home.path
+        app.launchEnvironment["HOME"] = home.path
+        app.launchArguments += ["-ApplePersistenceIgnoreState", "YES", "-studio.bottomDockHeight", "420",
+                                "-assistant.autoDownloadPackagesOnLaunch", "NO", "-assistant.autoPreloadOnOpen", "NO"]
+        addTeardownBlock { try? FileManager.default.removeItem(at: home) }
         app.launch()
+        continueAfterFailure = false
+        XCTAssertTrue(app.windows.firstMatch.waitForExistence(timeout: 5), "Druse did not open its main window")
+        continueAfterFailure = true
     }
 
     override func tearDown() {
+        app.terminate()
         app = nil
     }
 
@@ -47,12 +57,12 @@ final class DruseUITests: XCTestCase {
             let fallbackExists = fallback.waitForExistence(timeout: 2)
             XCTAssertTrue(fallbackExists, "Button '\(id)' not found", file: file, line: line)
             if fallbackExists && fallback.isEnabled {
-                fallback.tap()
+                fallback.click()
             }
             return fallback
         }
         if el.isEnabled {
-            el.tap()
+            el.click()
         }
         return el
     }
@@ -62,13 +72,13 @@ final class DruseUITests: XCTestCase {
     func tapIfExists(_ id: String, timeout: TimeInterval = 3) -> Bool {
         let el = element(id)
         if el.waitForExistence(timeout: timeout) && el.isEnabled {
-            el.tap()
+            el.click()
             return true
         }
         // Broader fallback
         let fallback = app.descendants(matching: .any)[id]
         if fallback.waitForExistence(timeout: 1) && fallback.isEnabled {
-            fallback.tap()
+            fallback.click()
             return true
         }
         return false
@@ -76,11 +86,12 @@ final class DruseUITests: XCTestCase {
 
     /// Open a pipeline tab by tapping its identifier.
     func openTab(_ tabName: String) {
-        let id = "pipeline_\(tabName)"
-        let el = app.descendants(matching: .any)[id]
-        XCTAssertTrue(el.waitForExistence(timeout: 5), "Pipeline tab '\(tabName)' not found")
-        el.tap()
-        usleep(500_000) // 500ms for panel animation
+        let ids = ["Search": "fetch", "Preparation": "prep", "Ligands": "ligands",
+                   "Sequence": "sequence", "Binding Site": "site", "Docking": "dock",
+                   "Results": "results", "Lead Opt": "leadopt", "Pharma": "pharmacophore",
+                   "PLIF": "plif", "QSAR": "qsar"]
+        guard let id = ids[tabName] else { return XCTFail("Unknown tab \(tabName)") }
+        tapButton("studio.\(id)")
     }
 
     /// Assert an element exists (any type).
@@ -90,6 +101,35 @@ final class DruseUITests: XCTestCase {
     }
 
     // MARK: - Welcome Screen
+
+    func testDrusioStaysUnderPointerWhenHintChangesSides() {
+        continueAfterFailure = false
+        let window = app.windows.firstMatch
+        let avatar = app.buttons["assistant.avatar"]
+        let hint = app.descendants(matching: .any)["assistant.avatar.hint"]
+        XCTAssertTrue(avatar.waitForExistence(timeout: 5))
+        let middle = CGVector(dx: 0.5, dy: 0.5)
+        for x in [0.06, 0.94] {
+            let destination = window.coordinate(withNormalizedOffset: CGVector(dx: x, dy: 0.8))
+            avatar.coordinate(withNormalizedOffset: middle)
+                .click(forDuration: 0.2, thenDragTo: destination)
+            XCTAssertEqual(avatar.frame.midX, destination.screenPoint.x, accuracy: 3)
+            XCTAssertEqual(avatar.frame.midY, destination.screenPoint.y, accuracy: 3)
+            window.coordinate(withNormalizedOffset: middle).hover()
+            XCTAssertEqual(avatar.frame.midX, destination.screenPoint.x, accuracy: 3)
+            avatar.hover()
+            XCTAssertTrue(hint.waitForExistence(timeout: 2))
+            let bubble = hint.frame
+            let mascot = avatar.frame
+            XCTAssertTrue(window.frame.contains(bubble))
+            XCTAssertEqual(bubble.midY, mascot.midY, accuracy: 3)
+            if x < 0.5 {
+                XCTAssertGreaterThan(bubble.minX, mascot.maxX)
+            } else {
+                XCTAssertLessThan(bubble.maxX, mascot.minX)
+            }
+        }
+    }
 
     func testWelcomeScreenButtons() {
         // Wait for welcome screen animations to complete (0.6s animation + 0.25s card delays)
@@ -110,7 +150,7 @@ final class DruseUITests: XCTestCase {
         XCTAssertTrue(showMe.waitForExistence(timeout: 3), "Welcome 'Show Me' not found")
 
         // Tap "Start from Protein" → should open Search panel
-        startProtein.tap()
+        startProtein.click()
         usleep(500_000)
 
         // Search panel should now be visible (check for a search tab element)
@@ -122,7 +162,7 @@ final class DruseUITests: XCTestCase {
         usleep(1_500_000) // Wait for welcome animations
         let startLigand = app.descendants(matching: .any)["welcome_startLigand"]
         XCTAssertTrue(startLigand.waitForExistence(timeout: 5))
-        startLigand.tap()
+        startLigand.click()
         usleep(500_000)
 
         // Ligand panel should be open
@@ -133,18 +173,123 @@ final class DruseUITests: XCTestCase {
     // MARK: - Pipeline Tabs
 
     func testAllPipelineTabsOpen() {
-        // First dismiss welcome by opening search
-        tapIfExists("welcome_startProtein")
-        usleep(300_000)
-
-        let tabs = ["Search", "Preparation", "Ligands", "Binding Site", "Docking", "Results", "Lead Opt", "Sequence"]
-        for tab in tabs {
+        continueAfterFailure = false
+        let panels = [("Search", "Fetch & Import"), ("Preparation", "Protein Preparation"),
+                      ("Ligands", "Ligand Database"), ("Binding Site", "Site Finder"),
+                      ("Docking", "Compute · Dock"), ("Results", "Docking Results"),
+                      ("Lead Opt", "Lead Optimization"), ("Sequence", "Sequence Editor"),
+                      ("Pharma", "Pharmacophore Designer"), ("PLIF", "PLIF Fingerprints"),
+                      ("QSAR", "QSAR Studio")]
+        for (tab, title) in panels {
             openTab(tab)
-            usleep(300_000)
-            // Verify the panel header shows the tab name
-            let header = app.staticTexts[tab]
-            XCTAssertTrue(header.waitForExistence(timeout: 2), "Tab '\(tab)' panel header not found")
+            checkAndClosePanel(title)
         }
+        openTab("Docking")
+        app.buttons["Batch & Flex…"].click()
+        checkAndClosePanel("Batch & Flexible Docking")
+    }
+
+    private func checkAndClosePanel(_ title: String) {
+        if app.state != .runningForeground { app.activate() }
+        // Some panels append a live subtitle to their accessibility title.
+        let panel = app.dialogs.matching(NSPredicate(format: "title BEGINSWITH %@", title)).firstMatch
+        XCTAssertTrue(panel.waitForExistence(timeout: 4), "Missing \(title)")
+        let done = panel.buttons["Done"]
+        XCTAssertTrue(done.wait(for: \.isHittable, toEqual: true, timeout: 2), "Inaccessible Done in \(title)")
+        let panelFrame = panel.frame
+        let buttonFrame = done.frame
+        XCTAssertEqual(panelFrame.maxX - buttonFrame.maxX, 16, accuracy: 3, title)
+        XCTAssertEqual(panelFrame.maxY - buttonFrame.maxY, 8, accuracy: 3, title)
+        done.click()
+        XCTAssertTrue(panel.waitForNonExistence(timeout: 2))
+    }
+
+    func testDockOptionsRestoreLayoutAfterCollapsing() {
+        continueAfterFailure = false
+        openTab("Docking")
+        let panel = app.dialogs["Compute · Dock"]
+        let toggle = panel.checkBoxes["Dock qualifying forms × conformers (Boltzmann weighted)"]
+        let option = panel.checkBoxes["RT·ln(p)"]
+        let nextCard = panel.staticTexts["Pocket Waters"]
+        let done = panel.buttons["Done"]
+        XCTAssertTrue(toggle.waitForExistence(timeout: 4))
+        XCTAssertTrue(nextCard.exists)
+        XCTAssertFalse(option.exists)
+        let custom = panel.radioButtons["Custom"]
+        if custom.exists {
+            XCTAssertLessThan(custom.frame.maxX, toggle.frame.minX)
+        }
+        let original = nextCard.frame
+        let closeFrame = done.frame
+        toggle.click()
+        XCTAssertTrue(option.waitForExistence(timeout: 2))
+        XCTAssertGreaterThan(nextCard.frame.minY, option.frame.maxY)
+        XCTAssertEqual(done.frame, closeFrame)
+        toggle.click()
+        XCTAssertTrue(option.waitForNonExistence(timeout: 2))
+        XCTAssertEqual(nextCard.frame, original)
+        XCTAssertEqual(done.frame, closeFrame)
+    }
+
+    func testStudioFilterAndRowHeight() {
+        continueAfterFailure = false
+        openTab("Ligands")
+        let samples = app.buttons["Load 3 Sample Drugs"].firstMatch
+        XCTAssertTrue(samples.waitForExistence(timeout: 5))
+        samples.click()
+        let slider = app.sliders["studio.rowHeight"]
+        XCTAssertTrue(slider.waitForExistence(timeout: 4))
+        let original = slider.frame
+        let thumb = slider.coordinate(withNormalizedOffset: CGVector(dx: 0.44, dy: 0.5))
+        let compact = slider.coordinate(withNormalizedOffset: CGVector(dx: 0.20, dy: 0.5))
+        thumb.click(forDuration: 0.2, thenDragTo: compact)
+        XCTAssertTrue(app.staticTexts["Compact (2D Off)"].waitForExistence(timeout: 2))
+        XCTAssertEqual(slider.frame.minX, original.minX, accuracy: 1)
+        XCTAssertEqual(slider.frame.width, original.width, accuracy: 1)
+        compact.click(forDuration: 0.2, thenDragTo: thumb)
+        XCTAssertTrue(app.staticTexts["2D On"].waitForExistence(timeout: 2))
+        XCTAssertEqual(slider.frame.minX, original.minX, accuracy: 1)
+        let search = element("studio.ligandSearch")
+        search.click()
+        search.typeText("Imatinib")
+        XCTAssertTrue(app.staticTexts["Imatinib"].firstMatch.waitForExistence(timeout: 3))
+        XCTAssertFalse(app.staticTexts["Aspirin"].exists)
+        XCTAssertTrue(element("studio.deleteGroup").exists)
+        search.typeText("ZZZ")
+        XCTAssertTrue(app.staticTexts["No Matching Compounds"].waitForExistence(timeout: 3))
+        XCTAssertFalse(element("studio.deleteGroup").exists)
+    }
+
+    func testStudioNextStepAndDockWithoutInputs() {
+        continueAfterFailure = false
+        openTab("Ligands")
+        let done = app.buttons["Done"].firstMatch
+        XCTAssertTrue(done.waitForExistence(timeout: 4))
+        done.click()
+        app.menuBars.menuBarItems["Workflow"].click()
+        XCTAssertTrue(app.menuItems["Previous Step"].isEnabled)
+        app.menuItems["Next Step"].click()
+        XCTAssertTrue(app.dialogs["Site Finder"].waitForExistence(timeout: 4))
+        done.click()
+        openTab("Docking")
+        let start = element("dock_startButton")
+        XCTAssertTrue(start.waitForExistence(timeout: 4))
+        XCTAssertFalse(start.isEnabled)
+        XCTAssertTrue(done.isHittable)
+    }
+
+    func testStudioTerminalFollowsBottomPanel() {
+        continueAfterFailure = false
+        let toggle = element("status_toggleConsole")
+        XCTAssertTrue(toggle.waitForExistence(timeout: 4))
+        let closed = String(describing: toggle.value)
+        tapButton("studio.bottom.terminal")
+        XCTAssertNotEqual(String(describing: toggle.value), closed)
+        for id in ["welcome_startProtein", "welcome_startLigand", "welcome_openProject", "welcome_showMe"] {
+            XCTAssertTrue(element(id).isHittable, "Inaccessible welcome action at maximum terminal height: \(id)")
+        }
+        tapButton("studio.bottom.logs")
+        XCTAssertEqual(String(describing: toggle.value), closed)
     }
 
     // MARK: - Search Tab Buttons
@@ -182,13 +327,13 @@ final class DruseUITests: XCTestCase {
         // Type a PDB ID and fetch
         let pdbField = app.textFields["search_pdbField"]
         if pdbField.waitForExistence(timeout: 3) {
-            pdbField.tap()
+            pdbField.click()
             pdbField.typeText("1HSG")
             usleep(200_000)
 
             let fetchBtn = app.buttons["search_fetchPDB"]
             if fetchBtn.isEnabled {
-                fetchBtn.tap()
+                fetchBtn.click()
                 // Wait for protein to load (network dependent)
                 usleep(5_000_000) // 5s for fetch
 
@@ -285,7 +430,7 @@ final class DruseUITests: XCTestCase {
 
         let smilesField = app.textFields["lig_smilesField"]
         if smilesField.waitForExistence(timeout: 3) {
-            smilesField.tap()
+            smilesField.click()
             smilesField.typeText("CC(=O)Oc1ccccc1C(=O)O") // Aspirin
             usleep(200_000)
 
@@ -466,12 +611,12 @@ final class DruseUITests: XCTestCase {
             XCTFail("Search panel did not open")
             return
         }
-        pdbField.tap()
+        pdbField.click()
         pdbField.typeText("1HSG")
         tapButton("search_fetchPDB")
 
         // Wait for load
-        let prepTab = app.buttons["pipeline_Preparation"]
+        let prepTab = app.buttons["studio.prep"]
         _ = prepTab.waitForExistence(timeout: 10)
         usleep(3_000_000)
 
@@ -623,14 +768,14 @@ final class DruseUITests: XCTestCase {
         let field = pdbField.waitForExistence(timeout: 5) ? pdbField : pdbFieldAny
         guard field.waitForExistence(timeout: 5) else { return }
 
-        field.tap()
+        field.click()
         field.typeText("1HSG")
         usleep(200_000)
 
         // Fetch — search broadly
         let fetchBtn = app.descendants(matching: .any)["search_fetchPDB"]
         if fetchBtn.waitForExistence(timeout: 3) && fetchBtn.isEnabled {
-            fetchBtn.tap()
+            fetchBtn.click()
             // Wait for load to complete (render controls should appear)
             let fitBtn = app.descendants(matching: .any)["render_fitToView"]
             _ = fitBtn.waitForExistence(timeout: 15)

@@ -11,12 +11,11 @@ import simd
 @MainActor
 extension AppViewModel {
 
-    /// Sorted (low → high energy) array of indices currently in the
-    /// `selectedPoseIndices` set, clamped to valid result indices.
+    /// Valid selected indices in published rank order, including site and ML ranking.
     var sortedSelectedPoseIndices: [Int] {
         docking.selectedPoseIndices
             .filter { $0 >= 0 && $0 < docking.dockingResults.count }
-            .sorted { docking.dockingResults[$0].energy < docking.dockingResults[$1].energy }
+            .sorted()
     }
 
     // MARK: - Pairwise heavy-atom RMSD
@@ -101,7 +100,7 @@ extension AppViewModel {
             ligandPositions: placement.positions,
             proteinAtoms: heavyProtAtoms,
             ligandBonds: placement.bonds,
-            scoringMethod: allTypes ? .drusina : docking.scoringMethod
+            scoringMethod: allTypes ? .drusina : docking.resultScoringMethod
         )
         return found.compactMap { inter in
             guard heavyProtAtoms.indices.contains(inter.proteinAtomIndex) else { return nil }
@@ -197,51 +196,10 @@ extension AppViewModel {
         panel.nameFieldStringValue = "selected_poses.sdf"
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        let heavyAtoms = lig.atoms.filter { $0.element != .H }
-        var molBlocks: [String] = []
-        molBlocks.reserveCapacity(indices.count)
-        let method = docking.scoringMethod
-
-        for idx in indices {
-            let result = docking.dockingResults[idx]
-            var poseAtoms: [Atom] = []
-            var idMap: [Int: Int] = [:]
-            for (j, atom) in heavyAtoms.enumerated() {
-                guard j < result.transformedAtomPositions.count else { break }
-                idMap[atom.id] = poseAtoms.count
-                poseAtoms.append(Atom(
-                    id: poseAtoms.count, element: atom.element,
-                    position: result.transformedAtomPositions[j],
-                    name: atom.name, residueName: atom.residueName,
-                    residueSeq: atom.residueSeq, chainID: atom.chainID,
-                    charge: atom.charge, formalCharge: atom.formalCharge,
-                    isHetAtom: atom.isHetAtom
-                ))
-            }
-            var poseBonds: [Bond] = []
-            for bond in lig.bonds {
-                if let a = idMap[bond.atomIndex1], let b = idMap[bond.atomIndex2] {
-                    poseBonds.append(Bond(id: poseBonds.count, atomIndex1: a, atomIndex2: b, order: bond.order))
-                }
-            }
-            let props: [String: String] = [
-                "Rank": "\(idx + 1)",
-                "Score": String(format: "%.3f", result.displayScore(method: method)),
-                "ScoreUnit": method.unitLabel,
-                "Energy": String(format: "%.3f", result.energy),
-                "VdW": String(format: "%.3f", result.stericEnergy),
-                "Hydrophobic": String(format: "%.3f", result.hydrophobicEnergy),
-                "HBond": String(format: "%.3f", result.hbondEnergy),
-                "Cluster": "\(result.clusterID)"
-            ]
-            molBlocks.append(SDFWriter.molBlock(
-                name: "\(lig.name)_pose\(idx + 1)",
-                atoms: poseAtoms, bonds: poseBonds, properties: props
-            ))
-        }
-
+        let poses = indices.map { (rank: $0 + 1, result: docking.dockingResults[$0]) }
         do {
-            try SDFWriter.save(molBlocks.joined(), to: url)
+            let sdf = try SDFWriter.writeDockingPoses(poses, ligand: lig, method: docking.resultScoringMethod)
+            try SDFWriter.save(sdf, to: url)
             log.success("Exported \(indices.count) selected pose(s) to SDF", category: .dock)
         } catch {
             log.error("SDF export failed: \(error.localizedDescription)", category: .dock)
@@ -270,11 +228,11 @@ extension AppViewModel {
         panel.nameFieldStringValue = "\(lig.name)_selected.pdb"
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        let method = docking.scoringMethod
+        let method = docking.resultScoringMethod
         let poses = indices.map { idx -> (rank: Int, positions: [SIMD3<Float>], scoreLine: String) in
             let r = docking.dockingResults[idx]
             let line = String(format: "Druse pose #%d  score=%.2f %@",
-                              idx + 1, r.displayScore(method: method), method.unitLabel)
+                              idx + 1, r.energy, method.unitLabel)
             return (rank: idx + 1, positions: r.transformedAtomPositions, scoreLine: line)
         }
         let title = "Druse selected poses (n=\(indices.count))"
@@ -304,27 +262,73 @@ extension AppViewModel {
         panel.nameFieldStringValue = "selected_poses.csv"
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        var rows: [String] = ["Rank,Cluster,Energy_kcal_mol,VdW,HBond,Torsion,StrainEnergy,Generation"]
-        rows.reserveCapacity(indices.count + 1)
-        for idx in indices {
-            let r = docking.dockingResults[idx]
-            let fields: [String] = [
-                "\(idx + 1)",
-                "\(r.clusterID)",
-                String(format: "%.2f", r.energy),
-                String(format: "%.2f", r.stericEnergy),
-                String(format: "%.2f", r.hbondEnergy),
-                String(format: "%.2f", r.torsionPenalty),
-                r.strainEnergy.map { String(format: "%.2f", $0) } ?? "",
-                "\(r.generation)"
-            ]
-            rows.append(fields.joined(separator: ","))
-        }
         do {
-            try (rows.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
+            try exportResultsCSV(indices: indices).write(to: url, atomically: true, encoding: .utf8)
             log.success("Exported \(indices.count) selected pose(s) to CSV", category: .dock)
         } catch {
             log.error("CSV export failed: \(error.localizedDescription)", category: .dock)
         }
+    }
+
+    // MARK: - Post-Analysis 2A & 2B (Energy Breakdown, BUPA, 3D Coloring)
+
+    /// Run per-residue energy breakdown, ligand atom contributions, BUPA detection and ΔSASA
+    /// complementarity analysis for a docked pose (or active ligand when `pose` is nil).
+    func analyzePoseEnergyBreakdown(
+        pose index: Int?,
+        mode: EnergyBreakdownMode = .drusina,
+        burialThreshold: Float = 0.70
+    ) -> PoseAnalysisReport? {
+        guard let protein = molecules.protein,
+              let placement = ligandPlacement(pose: index) else { return nil }
+        return PoseEnergyBreakdownAnalyzer.analyze(
+            proteinAtoms: protein.atoms,
+            proteinResidues: protein.residues,
+            ligandHeavyAtoms: placement.atoms,
+            ligandHeavyPositions: placement.positions,
+            ligandBonds: placement.bonds,
+            poseLabel: placement.label,
+            pocketProbes: docking.selectedPocket?.probePositions ?? [],
+            mode: mode,
+            burialThreshold: burialThreshold
+        )
+    }
+
+    /// Project per-residue and per-ligand-atom energy contributions onto the 3D Metal scene
+    /// (emerald green = stabilizing, neutral gray = 0, coral red = clash/desolvation penalty).
+    func applyEnergyContributionColoring(report: PoseAnalysisReport) {
+        guard let protein = molecules.protein else { return }
+        var overrides: [Int: SIMD4<Float>] = [:]
+
+        // Pocket residues with non-trivial contributions
+        for r in report.residueContributions where abs(r.total) >= 0.10 {
+            guard r.residueIndex >= 0, r.residueIndex < protein.residues.count else { continue }
+            let col = PoseEnergyBreakdownAnalyzer.contributionColor(energy: r.total, scale: 2.0)
+            for aIdx in protein.residues[r.residueIndex].atomIndices where aIdx < protein.atoms.count {
+                overrides[protein.atoms[aIdx].id] = col
+            }
+        }
+
+        // Ligand atoms (mapped after proteinAtomCount in the combined scene)
+        if let ligand = molecules.ligand {
+            let offset = protein.atoms.count
+            var heavyOrder = 0
+            for (i, atom) in ligand.atoms.enumerated() where atom.element != .H {
+                if heavyOrder < report.ligandContributions.count {
+                    let contrib = report.ligandContributions[heavyOrder]
+                    overrides[offset + i] = PoseEnergyBreakdownAnalyzer.contributionColor(energy: contrib.total, scale: 1.5)
+                }
+                heavyOrder += 1
+            }
+        }
+
+        renderer?.updatePerAtomColorOverrides(overrides)
+        workspace.statusMessage = "3D colored by energy contribution (\(report.poseLabel))"
+    }
+
+    /// Clear 3D energy-contribution overrides and restore standard CPK/scheme coloring.
+    func clearEnergyContributionColoring() {
+        renderer?.updatePerAtomColorOverrides([:])
+        workspace.statusMessage = "Cleared 3D energy contribution coloring"
     }
 }

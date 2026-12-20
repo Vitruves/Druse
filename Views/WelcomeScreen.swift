@@ -39,8 +39,12 @@ struct WelcomeScreen: View {
                     recentColumn
                 }
                 startColumn
+                compactStart
+                ScrollView {
+                    compactStart.frame(maxWidth: .infinity)
+                }
             }
-            .padding(.horizontal, DS.Space.xxxl)
+            .padding(.horizontal, DS.Space.l)
             .opacity(appeared ? 1 : 0)
             .offset(y: appeared || reduceMotion ? 0 : 12)
 
@@ -77,6 +81,16 @@ struct WelcomeScreen: View {
 
     /// One wording for the drop hint, shared with the Search step panel.
     static let dropHint = "Or drop .pdb, .cif, .sdf, .mol2 or .smi files anywhere in the window."
+
+    private var compactStart: some View {
+        VStack(spacing: DS.Space.m) {
+            actionGrid
+            Label(Self.dropHint, systemImage: "arrow.down.doc")
+                .font(DS.Font.secondary)
+                .foregroundStyle(.secondary)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
 
     private var startColumn: some View {
         VStack(alignment: .leading, spacing: DS.Space.xxxl) {

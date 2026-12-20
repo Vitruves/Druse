@@ -39,6 +39,22 @@ typedef struct {
 } DruseBond;
 
 typedef struct {
+    float molecularWeight;
+    float exactMW;
+    float logP;         // Wildman-Crippen LogP
+    float tpsa;         // Topological Polar Surface Area
+    int32_t hbd;        // H-bond donors
+    int32_t hba;        // H-bond acceptors
+    int32_t rotatableBonds;
+    int32_t rings;
+    int32_t aromaticRings;
+    int32_t heavyAtomCount;
+    float fractionCSP3;
+    bool lipinski;      // passes Lipinski's rule of 5
+    bool veber;         // passes Veber's rules
+} DruseDescriptors;
+
+typedef struct {
     DruseAtom *atoms;
     int32_t atomCount;
     DruseBond *bonds;
@@ -54,15 +70,13 @@ typedef struct {
     int32_t numConformers;
     bool success;
     char errorMessage[512];
+    bool hasDescriptors;
+    DruseDescriptors descriptors;
 } DruseMoleculeResult;
 
 // ============================================================================
 // MARK: - SMILES → 3D Molecule
 // ============================================================================
-
-/// Parse SMILES and generate 3D coordinates with MMFF94 minimization.
-/// Caller must free the result with druse_free_molecule_result().
-DruseMoleculeResult* druse_smiles_to_3d(const char *smiles, const char *name);
 
 /// Parse SMILES, generate multiple conformers, return the lowest-energy one.
 /// numConformers: number of conformers to generate (typically 50-200).
@@ -76,13 +90,6 @@ DruseMoleculeResult* druse_smiles_to_3d_conformers(
 // ============================================================================
 // MARK: - Molecule Preparation
 // ============================================================================
-
-/// Add hydrogens to a molecule (from SMILES).
-/// Returns a new result with hydrogens added.
-DruseMoleculeResult* druse_add_hydrogens(const char *smiles, const char *name);
-
-/// Compute Gasteiger charges. Returns result with charges populated.
-DruseMoleculeResult* druse_compute_gasteiger_charges(const char *smiles, const char *name);
 
 /// Full preparation pipeline: sanitize → addHs → 3D → MMFF minimize → Gasteiger charges
 DruseMoleculeResult* druse_prepare_ligand(
@@ -240,25 +247,6 @@ typedef struct {
 DruseIonSiteResult* druse_detect_ionizable_sites(const char *smiles);
 void druse_free_ion_sites(DruseIonSiteResult *result);
 
-/// A pair of 3D structures: protonated and deprotonated forms of a single ionizable site.
-typedef struct {
-    DruseMoleculeResult *protonated;      // 3D structure (H added, minimized)
-    DruseMoleculeResult *deprotonated;    // 3D structure (H removed, minimized)
-    int32_t protonatedCharge;             // total formal charge of protonated form
-    int32_t deprotonatedCharge;           // total formal charge of deprotonated form
-    bool success;
-    char errorMessage[256];
-} DruseSiteProtomerPair;
-
-/// Generate protonated and deprotonated 3D structures for a specific ionizable site.
-/// Both forms are MMFF94-minimized and have Gasteiger charges.
-/// @param smiles     Input SMILES
-/// @param atomIdx    Atom index of the ionizable site
-/// @param isAcid     If true, toggle deprotonation (remove H); if false, toggle protonation (add H)
-DruseSiteProtomerPair* druse_generate_site_protomers(
-    const char *smiles, int32_t atomIdx, bool isAcid);
-void druse_free_site_protomer_pair(DruseSiteProtomerPair *result);
-
 /// Ionizable site definition for GNN-driven ensemble preparation.
 typedef struct {
     int32_t atomIdx;    // heavy-atom index in the canonical SMILES molecule
@@ -280,19 +268,39 @@ DruseEnsembleResult* druse_prepare_ligand_ensemble_ex(
     const DruseIonSiteDef *sites, int32_t nSites
 );
 
+/// Unified ligand ensemble preparation with pre-3D form filtering.
+/// Computes form populations (Henderson-Hasselbalch * tautomer weight) BEFORE
+/// any ETKDGv3/MMFF94 3D conformer generation, pruning forms below minPopulation
+/// (or keeping only the dominant form when dominantOnly is true).
+/// Passing conformersPerForm <= 0 skips 3D embedding/MMFF and returns explicit-H
+/// topology ready for experimental 3D template placement.
+DruseEnsembleResult* druse_prepare_ligand_ensemble_filtered(
+    const char *smiles, const char *name,
+    double pH, double pkaThreshold,
+    int32_t maxTautomers, int32_t maxProtomers,
+    double energyCutoff, int32_t conformersPerForm,
+    double temperature,
+    const DruseIonSiteDef *sites, int32_t nSites,
+    double minPopulation,
+    bool dominantOnly
+);
+
 // ============================================================================
-// MARK: - pKa GNN Featurization
+// MARK: - pKa GNN Featurization & Microstate GPS Enumeration
 // ============================================================================
 
-#define PKA_MAX_ATOMS  128
-#define PKA_MAX_EDGES  512
-#define PKA_ATOM_FEAT   25
-#define PKA_BOND_FEAT   10
+#define PKA_MAX_ATOMS      128
+#define PKA_MAX_EDGES      512
+#define PKA_ATOM_FEAT       25
+#define PKA_BOND_FEAT       10
+#define PKA_GPS_ATOM_FEAT   55
+#define PKA_GPS_BOND_FEAT   14
+#define PKA_GPS_GLOB_FEAT    3
+#define PKA_GPS_MAX_STATES 160
 
-/// Molecular graph featurized for the pKa GNN Metal shader.
-/// Arrays are heap-allocated to avoid Swift C-import tuple size limits.
+/// Molecular graph featurized for the legacy pKa GNN Metal shader.
 typedef struct {
-    float *atomFeatures;         // [numAtoms * 25] row-major (caller must not free)
+    float *atomFeatures;         // [numAtoms * 25] row-major
     float *bondFeatures;         // [numEdges * 10] row-major
     int32_t *edgeSrc;            // [numEdges] source atom indices
     int32_t *edgeDst;            // [numEdges] dest atom indices
@@ -302,11 +310,68 @@ typedef struct {
     char errorMessage[256];
 } DrusePKaGraphResult;
 
-/// Featurize a SMILES string into a molecular graph for pKa GNN inference.
-/// Features match the Python training script (train_pka.py) exactly.
-/// Caller must free with druse_free_pka_graph().
+/// Featurize a SMILES string into a legacy molecular graph.
 DrusePKaGraphResult* druse_featurize_pka_graph(const char *smiles);
 void druse_free_pka_graph(DrusePKaGraphResult *result);
+
+/// Enumerated microstates + CSR featurized graphs for MicrostateGPS Metal inference.
+typedef struct {
+    // Disjoint concatenated graph across all microstates
+    float *atomFeatures;         // [totalAtoms * 55]
+    float *bondFeatures;         // [totalEdges * 14] (sorted by src per microstate)
+    int32_t *edgeSrc;            // [totalEdges] local src atom index in 0..<microAtomCount
+    int32_t *edgeDst;            // [totalEdges] local dst atom index in 0..<microAtomCount
+    uint8_t *spdMatrix;          // [totalSpd] flattened per-microstate N*N shortest-path buckets (0..11)
+    float *microGlob;            // [numMicrostates * 3] (Q/4, Q^2/16, log(N)/4)
+
+    // Per-microstate metadata
+    int32_t *microAtomOffset;    // [numMicrostates]
+    int32_t *microAtomCount;     // [numMicrostates]
+    int32_t *microEdgeOffset;    // [numMicrostates]
+    int32_t *microEdgeCount;     // [numMicrostates]
+    int32_t *microSpdOffset;     // [numMicrostates]
+    int32_t *microLevel;         // [numMicrostates] charge relative to neutral parent
+    int32_t *microMult;          // [numMicrostates] symmetry multiplicity
+    char **microSmiles;          // [numMicrostates] canonical SMILES of each microstate
+    int32_t *microParentHs;      // [numMicrostates * parentNumAtoms] H counts in parent atom order
+
+    int32_t numMicrostates;
+    int32_t numTautomers;
+    int32_t totalAtoms;
+    int32_t totalEdges;
+    int32_t totalSpd;
+    int32_t parentNumAtoms;
+    int32_t qRef;
+    bool truncated;
+    char parentSmiles[512];
+    bool success;
+    char errorMessage[256];
+} DrusePKaMicrostateBatch;
+
+/// Enumerate all protonation/tautomer microstates and featurize them for MicrostateGPS.
+/// Matches Training/pka_microstate/{templates,microstates,sota_features}.py.
+/// Caller must free with druse_free_pka_microstates().
+DrusePKaMicrostateBatch* druse_enumerate_microstates_gps(const char *smiles, int32_t maxStates);
+void druse_free_pka_microstates(DrusePKaMicrostateBatch *batch);
+
+/// Pre-scored microstate form passed from Metal MicrostateGPS to 3D conformer preparation.
+typedef struct {
+    const char *smiles;
+    const char *label;
+    double population;
+    int32_t kind;   // 0 = dominant/neutral, 1 = protomer, 2 = tautomer
+} DruseMicrostateFormInput;
+
+/// Prepare 3D conformers (or explicit-H topology when conformersPerForm <= 0) directly
+/// from Metal MicrostateGPS-scored microstate forms without any SMARTS pKa override.
+DruseEnsembleResult* druse_prepare_microstate_ensemble(
+    const char *name,
+    const DruseMicrostateFormInput *forms,
+    int32_t numForms,
+    double energyCutoff,
+    int32_t conformersPerForm,
+    double temperature
+);
 
 // ============================================================================
 // MARK: - Protein Preparation (fragment-based)
@@ -321,9 +386,18 @@ DruseMoleculeResult* druse_add_hydrogens_pdb(const char *pdbContent);
 /// Returns result with per-atom charges populated.
 DruseMoleculeResult* druse_compute_charges_pdb(const char *pdbContent);
 
+/// Partial charges in input atom order. The charge of implicit H is included on its parent.
+bool druse_gasteiger_charges(const int32_t *elements, const int32_t *formalCharges,
+    int32_t atomCount, const DruseBond *bonds, int32_t bondCount, float *charges);
+
 /// Compute Gasteiger charges for a molecule provided as an MDL mol block.
 /// Preserves atom ordering so charges can be merged back onto an existing ligand.
 DruseMoleculeResult* druse_compute_charges_molblock(const char *molBlock);
+
+/// Compute united-atom MMFF94 partial charges for heavy atoms in MDL mol block order
+/// (summing bonded explicit/implicit H charges onto each parent heavy atom).
+/// Returns false if MMFF94 parameters are unavailable for the molecule.
+bool druse_mmff_heavy_charges_molblock(const char *molBlock, int32_t expectedHeavyCount, float *outCharges);
 
 /// Puts a prepared ligand on experimental heavy-atom coordinates (crystal redocking input).
 /// `targetMolBlock` is the prepared structure (bond orders, formal charges, hydrogens) and
@@ -368,44 +442,23 @@ DruseMoleculeResult* druse_atoms_bonds_to_smiles(
 /// Writes one type per atom into `outTypes` and returns the atom count, or -1 on error.
 int32_t druse_compute_vina_types_molblock(const char *molBlock, int32_t *outTypes, int32_t maxAtoms);
 
+/// Atom properties used by the optional Vina pose ranker. Heavy atoms retain
+/// their input order, including when explicit hydrogens are interleaved.
+typedef struct {
+    uint8_t atomicNumber;
+    uint8_t hydrogens;
+    uint8_t aromatic;
+    int8_t formalCharge;
+} DruseHeavyAtomInfo;
+
+int32_t druse_heavy_atom_info(const char *molBlock, DruseHeavyAtomInfo *out, int32_t capacity);
+
 // ============================================================================
 // MARK: - Descriptors
 // ============================================================================
 
-typedef struct {
-    float molecularWeight;
-    float exactMW;
-    float logP;         // Wildman-Crippen LogP
-    float tpsa;         // Topological Polar Surface Area
-    int32_t hbd;        // H-bond donors
-    int32_t hba;        // H-bond acceptors
-    int32_t rotatableBonds;
-    int32_t rings;
-    int32_t aromaticRings;
-    int32_t heavyAtomCount;
-    float fractionCSP3;
-    bool lipinski;      // passes Lipinski's rule of 5
-    bool veber;         // passes Veber's rules
-} DruseDescriptors;
-
 /// Compute molecular descriptors from SMILES.
 DruseDescriptors druse_compute_descriptors(const char *smiles);
-
-// ============================================================================
-// MARK: - Batch Processing
-// ============================================================================
-
-/// Process a batch of SMILES strings.
-/// Returns array of results (caller must free each with druse_free_molecule_result).
-/// count is set to number of results.
-DruseMoleculeResult** druse_batch_process(
-    const char **smiles_array,
-    const char **name_array,
-    int32_t count,
-    bool addHydrogens,
-    bool minimize,
-    bool computeCharges
-);
 
 // ============================================================================
 // MARK: - Memory Management
@@ -469,6 +522,8 @@ typedef struct {
     int32_t *sourceIndex;    // input conformer each variant comes from
     int32_t *mirrored;       // 1 when the variant is that conformer's mirror image
     float *positions;        // count * numAtoms * 3 coordinates, input atom order
+    int32_t metalMinimized;  // conformers verified on Metal, including a copy of the input
+    double *localEnergies;   // MMFF94 minima for ranking, NaN where unavailable
 } DruseRingVariantSet;
 
 /// Distinct ring conformations among `numConformers` coordinate sets of the molecule in
@@ -480,50 +535,14 @@ typedef struct {
 /// With `addMirror` and no tetrahedral stereocentre, each kept conformer's mirror image
 /// (reflection keeps E/Z) is added when it is a new ring conformation. A molecule without a
 /// non-planar ring yields exactly conformer 0. Returns at most `maxVariants`, or NULL on
-/// failure. Free with druse_free_ring_variant_set().
+/// failure. With useMetal=0 keep RDKit's embedding and MMFF defaults, including
+/// the nonbonded cutoff used by Drusina. Free with druse_free_ring_variant_set().
 DruseRingVariantSet* druse_ring_conformation_variants(
     const char *molBlock, const float *positions, int32_t numConformers, int32_t numAtoms,
-    int32_t maxVariants, int32_t addMirror
+    int32_t maxVariants, int32_t addMirror, int32_t useMetal
 );
 
 void druse_free_ring_variant_set(DruseRingVariantSet *set);
-
-// ============================================================================
-// MARK: - Spatial Queries (nanoflann KD-tree)
-// ============================================================================
-
-typedef void* DruseKDTree;
-
-/// Build KD-tree from 3D positions. Returns opaque handle.
-DruseKDTree druse_build_kdtree(const float *positions, int32_t numPoints);
-
-/// Query KD-tree for all points within radius of query point.
-/// Returns count of found points, writes indices to outIndices (must be pre-allocated).
-int32_t druse_kdtree_radius_search(
-    DruseKDTree tree,
-    const float *queryPoint,
-    float radius,
-    int32_t *outIndices,
-    int32_t maxResults
-);
-
-/// Free KD-tree.
-void druse_free_kdtree(DruseKDTree tree);
-
-// ============================================================================
-// MARK: - Linear Algebra (Eigen)
-// ============================================================================
-
-/// Kabsch superposition: align mobile onto reference.
-/// Both arrays are Nx3 floats (row-major). Returns RMSD.
-/// rotation_out: 3x3 matrix (row-major), translation_out: 3 floats.
-float druse_kabsch_superpose(
-    const float *mobile, const float *reference, int32_t n,
-    float *rotation_out, float *translation_out
-);
-
-/// Compute RMSD between two coordinate sets (no alignment).
-float druse_compute_rmsd(const float *a, const float *b, int32_t n);
 
 // ============================================================================
 // MARK: - Energy Minimization
@@ -539,88 +558,25 @@ DruseMoleculeResult* druse_minimize_lbfgs(const char *smiles, const char *name, 
 /// heavyPositions: interleaved [x0,y0,z0, x1,y1,z1, ...] for numHeavy atoms.
 double druse_mmff_strain_energy(const char *smiles, const float *heavyPositions, int32_t numHeavy);
 
+/// Compute MMFF94 strain energy using a MolBlock so input heavy-atom order is preserved.
+double druse_mmff_strain_energy_molblock(const char *molBlock, const float *heavyPositions, int32_t numHeavy);
+
+/// Compute local-minimum MMFF94 energy of a MolBlock conformation (unrestrained local
+/// minimization stays in the same ring basin while removing force-field bond-length artifacts).
+/// Set allPairs for consistency with a Metal ring ensemble.
+double druse_mmff_local_min_energy_molblock(const char *molBlock, int32_t allPairs);
+
 /// Compute MMFF94 energy of a molecule's current conformation (from SMILES with 3D embedding).
 /// Returns energy in kcal/mol after MMFF minimization, or NaN on failure.
 /// Use as reference energy; strain = druse_mmff_strain_energy() - reference.
 double druse_mmff_reference_energy(const char *smiles);
 
 // ============================================================================
-// MARK: - mmCIF Parser
+// MARK: - Structure Parser (gemmi)
 // ============================================================================
 
 /// Parse macromolecular structure content (PDB/mmCIF/mmJSON auto-detected by gemmi).
 DruseMoleculeResult* druse_parse_structure(const char *content);
-
-/// Parse mmCIF format content. Returns same structure as PDB parsing.
-DruseMoleculeResult* druse_parse_mmcif(const char *content);
-
-// ============================================================================
-// MARK: - Residue Topology (gemmi chemcomp)
-// ============================================================================
-
-typedef struct {
-    char atomName[8];
-    int32_t atomicNum;
-    int32_t formalCharge;
-    bool isHydrogen;
-} DruseResidueTopologyAtom;
-
-typedef struct {
-    char atom1[8];
-    char atom2[8];
-    int32_t order;          // 1=single, 2=double, 3=triple, 4=aromatic/delocalized
-    float idealLength;      // derived from ideal CCD coordinates when available
-} DruseResidueTopologyBond;
-
-typedef struct {
-    char atom1[8];
-    char atom2[8];          // central atom
-    char atom3[8];
-    float idealAngleDegrees; // derived from ideal CCD coordinates when available
-} DruseResidueTopologyAngle;
-
-typedef struct {
-    DruseResidueTopologyAtom *atoms;
-    int32_t atomCount;
-    DruseResidueTopologyBond *bonds;
-    int32_t bondCount;
-    DruseResidueTopologyAngle *angles;
-    int32_t angleCount;
-    char residueName[16];
-    bool success;
-    char errorMessage[512];
-} DruseResidueTopologyResult;
-
-/// Parse a CCD/chemcomp CIF block and expose atom/bond/angle template data.
-DruseResidueTopologyResult* druse_parse_chemcomp_cif(const char *content);
-void druse_free_residue_topology_result(DruseResidueTopologyResult *result);
-
-// ============================================================================
-// MARK: - Protein Spatial Queries (gemmi neighbor search)
-// ============================================================================
-
-/// Query atom indices within `radius` of `queryPoint` in structure content.
-/// Returns the number of indices written, or -1 on parse/query failure.
-int32_t druse_find_structure_neighbors(
-    const char *content,
-    const float *queryPoint,
-    float radius,
-    bool includeHydrogens,
-    int32_t *outIndices,
-    int32_t maxResults
-);
-
-// ============================================================================
-// MARK: - Electrostatic Potential
-// ============================================================================
-
-/// Compute ESP at surface points from atom positions and charges.
-/// atomPositions: Nx3, charges: N, surfacePoints: Mx3, outESP: M.
-void druse_compute_esp(
-    const float *atomPositions, const float *charges, int32_t nAtoms,
-    const float *surfacePoints, int32_t nSurface,
-    float *outESP
-);
 
 // ============================================================================
 // MARK: - Parallel Batch Processing (TBB)
@@ -690,6 +646,15 @@ DruseFragmentResult* druse_decompose_fragments(
     const char *scaffoldSmarts
 );
 
+/// Cut only the supplied torsion axes (pairs of zero-based heavy-atom indices).
+/// Uses the supplied coordinates and preserves the input heavy-atom order.
+DruseFragmentResult* druse_decompose_fragments_molblock(
+    const char *molBlock,
+    const char *scaffoldSmarts,
+    const int32_t *axes,
+    int32_t axisCount
+);
+
 void druse_free_fragment_result(DruseFragmentResult *result);
 
 /// Scaffold matching: check if a molecule contains a substructure and compute Tanimoto similarity.
@@ -720,17 +685,27 @@ typedef struct {
 } Druse2DResult;
 
 /// Compute 2D depiction coordinates for a molecule from SMILES.
+/// Uses cchem's ARM NEON 2D depictor with automatic RDKit CoordGen fallback.
 /// Returns heavy-atom positions suitable for 2D interaction diagrams.
 /// Caller must free with druse_free_2d_result().
 Druse2DResult* druse_compute_2d_coords(const char *smiles);
 
 void druse_free_2d_result(Druse2DResult *result);
 
-/// Generate an SVG depiction of a molecule from SMILES using RDKit MolDraw2DSVG.
+/// Generate an SVG depiction of a molecule from SMILES using cchem's pure-C 2D depictor.
+/// Thread-safe and lock-free. Returns NULL if cchem cannot depict the input.
+/// Caller must free with druse_free_string().
+char* druse_mol_to_svg_cchem(const char *smiles, int32_t width, int32_t height);
+
+/// Generate an SVG depiction of a molecule from SMILES (cchem primary, RDKit MolDraw2DSVG fallback).
 /// Returns a heap-allocated null-terminated C string with SVG content.
 /// Includes wedge/dash stereo bonds, aromatic notation, and element coloring.
 /// Caller must free with druse_free_string().
 char* druse_mol_to_svg(const char *smiles, int32_t width, int32_t height);
+
+/// Generate an SVG depiction of a molecule from SMILES using RDKit MolDraw2DSVG directly.
+/// Caller must free with druse_free_string().
+char* druse_mol_to_svg_rdkit(const char *smiles, int32_t width, int32_t height);
 
 // ============================================================================
 // MARK: - Entity Sequence Extraction (SEQRES)
@@ -833,6 +808,111 @@ DrusePharmacophoreFeatureResult* druse_detect_pharmacophore_features_with_coords
     const float *heavyCoords,
     int32_t numHeavy
 );
+
+// MARK: - Template / Core-Constrained MCS Matching
+
+/// One matched heavy-atom pair between a query ligand and a 3D crystal template.
+typedef struct {
+    int32_t ligandHeavyIndex;   // 0-based index among ligand heavy atoms
+    int32_t templateHeavyIndex; // 0-based index among template heavy atoms
+    float   targetX;
+    float   targetY;
+    float   targetZ;
+} DruseTemplateAtomPair;
+
+/// Result of matching a ligand against a 3D template via MCS or SMARTS.
+typedef struct {
+    bool success;
+    char errorMessage[512];
+    char smartsPattern[2048];
+    int32_t matchCount;
+    DruseTemplateAtomPair *pairs;
+} DruseTemplateMatchResult;
+
+/// Match a ligand against a 3D reference template using either an explicit SMARTS
+/// override or RDKit FMCS (ring-consistent). Returns heavy-atom correspondences
+/// paired with the template's 3D coordinates.
+/// Caller must free with druse_free_template_match_result().
+DruseTemplateMatchResult* druse_match_template_mcs(
+    const char *templateMolBlock,
+    const char *ligandMolBlock,
+    const char *smartsOverride
+);
+
+void druse_free_template_match_result(DruseTemplateMatchResult *result);
+
+// MARK: - Covalent Warhead Adduct Preparation (Jalon 3A)
+
+typedef struct {
+    bool success;
+    char errorMessage[512];
+    int32_t reactiveHeavyIndex;   // 0-based index among heavy atoms of the product adduct
+    DruseMoleculeResult *molecule; // 3D MMFF-minimized adduct ready for covalent docking
+} DruseCovalentAdductResult;
+
+/// Match a covalent warhead SMARTS on a ligand (MolBlock or SMILES), transform the
+/// reactive bond / leaving group to the post-reaction state, generate a 3D conformer,
+/// and return the adduct molecule plus the exact 0-based heavy-atom index of the
+/// electrophilic atom that bonds to the receptor nucleophile.
+/// Caller must free with druse_free_covalent_adduct().
+DruseCovalentAdductResult* druse_prepare_covalent_adduct(
+    const char *ligandSmilesOrMol,
+    bool isMolBlock,
+    const char *name,
+    const char *warheadSmarts,
+    int32_t reactiveMatchIndex,       // index inside SMARTS match of electrophilic atom
+    int32_t partnerMatchIndex,        // optional index inside SMARTS match whose bond reduces order (-1 if none)
+    int32_t leavingGroupMatchIndex,   // optional index inside SMARTS match to delete (-1 if none)
+    bool breakRingBond                // true for ring-opening (epoxide / beta-lactam)
+);
+
+void druse_free_covalent_adduct(DruseCovalentAdductResult *result);
+
+// MARK: - Stereoisomer Enumeration (Jalon 4B)
+
+typedef struct {
+    bool success;
+    char errorMessage[512];
+    int32_t count;
+    char **smiles;
+} DruseStereoEnumResult;
+
+/// Enumerate unassigned (or all) stereoisomers (chiral centers + E/Z double bonds)
+/// for a SMILES string using RDKit EnumerateStereoisomers.
+/// Caller must free with druse_free_stereo_enum().
+DruseStereoEnumResult* druse_enumerate_stereoisomers(
+    const char *smiles,
+    bool onlyUnassigned,
+    int32_t maxIsomers
+);
+
+void druse_free_stereo_enum(DruseStereoEnumResult *result);
+
+/// Benchmark native Metal 3D conformer generation + MMFF94 minimization against
+/// RDKit CPU ETKDGv3 + CPU MMFF94 on the given SMILES string.
+bool druse_benchmark_3d_gen(
+    const char *smiles,
+    int32_t numConfs,
+    double *outMetalMs,
+    double *outRdkitMs,
+    int32_t *outMetalValid,
+    int32_t *outRdkitValid
+);
+
+// MARK: - Medicinal Chemistry Profile (PAINS / Brenk / QED / SA Score)
+
+typedef struct {
+    bool valid;
+    float qed;                 // Bickerton 2012 QED (0..1, higher = more drug-like)
+    float saScore;             // Synthetic accessibility score (1..10, lower = easier)
+    int32_t painsCount;        // Matched RDKit PAINS (A/B/C) structural alerts
+    int32_t brenkCount;        // Matched RDKit Brenk structural alerts
+    char painsNames[512];      // Comma-separated PAINS alert descriptions
+    char brenkNames[512];      // Comma-separated Brenk alert descriptions
+} DruseMedChemProfile;
+
+/// Compute PAINS/Brenk structural alerts, exact Bickerton QED, and SA Score from SMILES.
+DruseMedChemProfile druse_compute_medchem_profile(const char *smiles);
 
 #ifdef __cplusplus
 }

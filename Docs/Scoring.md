@@ -1,23 +1,23 @@
 # Scoring
 
-Druse ships four scoring functions — the empirical Vina baseline, the extended empirical Drusina function, the DruseAF v4 neural affinity model and the physics-informed PIGNet2 GNN — all evaluated on the GPU, plus post-docking explicit-atom rescoring, MMFF94 strain filtering and optional GFN2-xTB refinement.
+Druse evaluates Vina, Drusina, DrusML1 and PIGNet2 on Metal. Vina and Drusina use empirical energy terms. DrusML1 and PIGNet2 use the poses from a Vina search and apply their own learned scores.
 
-Contents: [Choosing a function](#choosing-a-function) · [Vina](#vina) · [Reported terms](#reported-terms) · [Drusina](#drusina) · [DruseAF v4](#druseaf-v4) · [PIGNet2](#pignet2) · [ML pocket definition](#the-shared-ml-pocket) · [Model weights](#model-weights) · [Post-docking refinements](#post-docking-refinements) · [Rescoring existing poses](#rescoring-existing-poses)
+[Choosing a function](#choosing-a-function) · [Vina](#vina) · [Reported terms](#reported-terms) · [Drusina](#drusina) · [DrusML1](#drusml1) · [PIGNet2](#pignet2) · [Model weights](#model-weights) · [Post-docking refinements](#post-docking-refinements) · [Rescoring existing poses](#rescoring-existing-poses)
 
 ## Choosing a function
 
-`dock set scoring=…` (or `scoring=` inline on `dock` / `dock batch`) selects the function used both during the search and for the final ranking.
+`dock set scoring=…` (or `scoring=` inline on `dock` / `dock batch`) selects the scoring path for the next run. Existing poses retain their recorded scoring method.
 
 | `scoring=` | Name | Unit | Nature | Use it when |
 |---|---|---|---|---|
 | `vina` | Vina | kcal/mol | Empirical, 5 terms, grid-interpolated | Redocking, baseline comparisons, anything that must be comparable to published AutoDock Vina numbers |
 | `drusina` | Drusina | kcal/mol | Vina plus 14 extended interaction terms | Series where π systems, halogens, metals or salt bridges decide the ranking |
-| `druseaf` | Druse Affinity | pKd | Learned pairwise geometric network | Affinity ranking across chemically diverse ligands |
+| `drusml1` | DrusML1 | kcal/mol | Predicted interaction after receptor relaxation | Estimate the Druse pocket interaction energy of many poses |
 | `pignet2` | Vina + PIGNet2 | kcal/mol | Vina-guided search, physics-informed GNN reranking | Reranking a Vina-generated pose set with a learned physics decomposition |
 
-Only Drusina accounts for every interaction type the viewer can draw; the live interaction display is gated to the types the active function actually scores — Vina shows H-bonds and hydrophobic contacts, PIGNet2 adds metal coordination, Drusina shows all ten, and DruseAF shows none (it is a learned scorer with no per-interaction terms). See [Visualization.md](Visualization.md).
+The live display uses the interaction types supported by the search. The final [interaction diagram](Visualization.md) describes the selected geometry. Its contact counts do not decompose the neural energy.
 
-`scoring=pignet2` is refused at `dock set` time if the PIGNet2 weights are not bundled with the build. If a model's kernels or weights fail to load at run time, the run falls back to Vina and says so in the activity log rather than silently producing different numbers.
+DrusML1 requires compatible model weights, a rigid receptor and explicit Vina rescoring. The program reports an error if it cannot score the poses. PIGNet2 checks its bundled weights at setup and logs a warning if it falls back to Vina at run time.
 
 ## Vina
 
@@ -55,11 +55,23 @@ shift_torsion = (intra_input − intra_best) · (1/(1 + 0.05846 · N_rot) − 1)
 
 The energy shift is a single per-run constant, so ranking, the output energy window and clustering are all unchanged; only the absolute values move. The matching correction is applied to the reported torsion term so the five reported terms keep summing to the shifted total. The activity log records the input-conformer intra energy, the best-pose intra energy and the resulting shift.
 
-Re-referencing applies only when it is valid — `scoring=vina` with a rigid receptor. It is skipped for Drusina, DruseAF and PIGNet2, and skipped when flexible side chains are active, because those energies are no longer of the form `(inter + intra − inputIntra)·norm + penalties`. The live "best so far" readout during a run uses the same shift, so the progress line matches the final ranking.
+Re-referencing applies only when it is valid — `scoring=vina` with a rigid receptor. It is skipped for Drusina, DrusML1, legacy DruseAF and PIGNet2, and skipped when flexible side chains are active, because those energies are no longer of the form `(inter + intra − inputIntra)·norm + penalties`. The live "best so far" readout during a run uses the same shift, so the progress line matches the final ranking.
+
+### Pose order in a known site
+
+The default `vina-ranking=energy` sorts by Vina energy. Use `vina-ranking=site` for a known binding site with a reliable box center. This mode uses only analytical terms on Metal. It adds a weak centroid restraint while sampling with the fused replica-exchange search. Explicit rescoring removes the search restraint. A final ranking uses directional polar contacts, salt bridges, metal coordination, the geometry of nearby residues and overlap with other low-energy poses.
+
+The exported Vina energy stays in kcal/mol. `Site_Rank_Delta` gives the relative ordering cost within this ligand. The preferred pose has zero cost and can have a higher Vina energy than another pose. Use the first exported pose to reproduce this ordering. The site mode requires rigid, unconstrained Vina candidates with explicit rescoring. Otherwise Druse uses energy order.
+
+```
+dock set scoring=vina search=remc vina-ranking=site flex-auto=off ls-frequency=1
+dock
+results top=10
+```
 
 ## Reported terms
 
-`results` prints one row per pose and `results show <n>` prints everything known about a single pose. For the energy-based functions, five terms are reported and **they sum exactly to the total**:
+`results` prints one row per pose and `results show <n>` prints everything known about a single pose. For Vina and Drusina, the five reported terms sum to the total.
 
 | Column (`results`) | UI label | Field | Meaning |
 |---|---|---|---|
@@ -73,7 +85,7 @@ Re-referencing applies only when it is valid — `scoring=vina` with a rigid rec
 
 The three decomposition fields are not what the search minimizes. During the search, `stericEnergy` holds the whole grid-interpolated intermolecular energy and the hydrophobic and H-bond fields are zero. After the run, `decomposeVinaEnergy` re-evaluates the final population against explicit protein atoms within 8 Å (one SIMD group per pose, lanes splitting the protein-atom loop) and writes the real three-way split, leaving the total energy untouched so rankings cannot shift.
 
-For DruseAF, `results` prints pKd and a confidence percentage instead of the term breakdown.
+DrusML1 reports a predicted interaction energy and, in pose-quality mode, a relative ordering cost. Legacy DruseAF results retain their original affinity units.
 
 ```
 results top=20
@@ -117,34 +129,21 @@ dock preset=standard
 results show 1
 ```
 
-## DruseAF v4
+## DrusML1
 
-DruseAF v4 is a Pairwise Geometric Network (PGN) that predicts pKd, implemented natively in Metal (`DruseAFv4Compute.metal`) rather than through CoreML. It is ~134 K parameters / ~536 KB of weights, and it consumes only interatomic distances and per-atom features — no absolute coordinates.
+DrusML1 predicts the **receptor–ligand interaction energy in kcal/mol** after minimization of a restrained receptor around a fixed ligand. The reference is the Coulomb and Lennard-Jones interaction group of the Druse pocket model. The reference excludes the receptor bond and restraint energies. The potential uses unscreened electrostatics, so charged compounds can have a much larger magnitude than familiar docking scores. Avoid interpreting these values as experimental binding free energies, dissociation constants or ligand efficiencies.
 
-Architecture, matching `Training/trainDruseAFv4.py` exactly:
-
-- Protein branch: MLP 20 → 128, then 3 rounds of distance-attention message passing with 16 RBF bins, 8 Å message cutoff, RBF γ = 2.0, each followed by layer normalization.
-- Ligand branch: MLP 20 → 128.
-- Scoring: Hadamard pairwise interaction in a 64-dimensional pair space, over protein–ligand pairs within an 8 Å cross cutoff, with 24 cross RBF bins.
-- Heads: `pKd = Σ pair_energy · pair_scale + affinity_head(complex) + pair_bias`, and a sigmoid confidence head.
-
-The pose score written back to the GA population is
+The search uses Vina and collects up to 64 candidates in site order across ring conformations. Metal computes the model inputs from the prepared receptor and the same ligand geometry, charges and interaction parameters used by Druse. Poses are ordered by predicted geometric pose quality (`Pose_Rank_Delta`, a unitless difference from the best pose), while `Energy` reports the predicted interaction energy in kcal/mol. `pocket-refine=metal` additionally evaluates the force field on a few leading poses and reports the calculated value separately. Use `pocket-refine=off` to skip this optional calculation.
 
 ```
-energy = −(pKd × confidence) + out_of_box_penalty
-```
-
-so the search minimizes it like any other energy, while `results` displays the raw `pKd` and the confidence as a percentage (`results show` spells out "ranking energy = −pKd × confidence"). Because the reported quantity is an affinity rather than an energy, the 3 kcal/mol output window is converted to pKd units using ΔG = −RT·ln10·pKd at 298.15 K.
-
-Kernel split: a setup pass runs once per target (encode, three message-passing rounds, pair preparation, ~2 ms); per generation only the ligand position transform and the pairwise score run, at roughly 0.02 ms per pose. The kernel handles up to 64 ligand heavy atoms. The model was trained on PDBbind v2020, with CASF-2016 complexes held out for external validation.
-
-No Vina local search runs under DruseAF scoring, because the affinity maps the Vina gradients come from are not the active scoring function. DruseAF is also the scorer that supplies the attention gradients for [diffusion-guided docking](Docking.md#diffusion-guided-docking-beta).
-
-```
-dock set scoring=druseaf
+dock set scoring=drusml1 search=remc flex-auto=off charges=gasteiger
 dock
 results top=10
+rescore drusml1
+export results ranked.csv
 ```
+
+The [training guide](../Benchmark/drusml1/README.md) describes the data, preparation, target exclusions, accuracy checks and limits. `export drusml1 inputs.json top=64` writes descriptors from the active rigid docking run. Adding `reference=metal` or `reference=openmm` also calculates the minimized reference for each selected pose. This can take substantially longer.
 
 ## PIGNet2
 
@@ -153,10 +152,12 @@ PIGNet2 is a physics-informed graph neural network (Moon et al. 2022) implemente
 **PIGNet2 is not used as the per-generation search potential.** It is a pose scorer, not a geometry-stable docking potential. With `scoring=pignet2`:
 
 1. The search runs Vina-guided: Vina affinity maps drive pose generation, the Metropolis moves and the analytical-gradient local optimization.
-2. At the end of each run, the best population is rescored with PIGNet2 (one threadgroup per pose) — in place of the usual explicit Vina term decomposition.
+2. The best population is rescored with PIGNet2. Metal processes batches of up to 128 poses. Tiled matrix products run the three interaction and GRU layers, then the energy head reduces the pair contributions for each pose.
 3. The explicit cluster representatives selected after output selection are then also rescored with PIGNet2 during the rerank step, so the reported ranking is PIGNet2's.
 
 The UI label for this mode is "Vina + PIGNet2", and the engine logs it as "PIGNet2 rerank".
+
+The bundled checkpoint's training lists overlap all 100 complexes in the paired redocking benchmark. See the [split and weight audit](../Benchmark/vina_rank/audit.json) (generated by [`Benchmark/vina_rank/audit.py`](../Benchmark/vina_rank/audit.py)) before interpreting accuracy on PDBbind.
 
 The physics head decomposes the score into four terms over protein–ligand pairs, with the van der Waals ε and Morse width predicted per pair from the learned embeddings (sigmoid-bounded) and `R` the sum of van der Waals radii:
 
@@ -177,17 +178,17 @@ dock preset=standard
 results top=10
 ```
 
-## The shared ML pocket
+## The PIGNet2 pocket
 
-DruseAF and PIGNet2 both score against the same receptor pocket definition, built by `mlPocketAtoms` in `DockingEngine.swift` the way both models were trained:
+PIGNet2 scores against the receptor pocket definition built by `mlPocketAtoms` in `DockingEngine.swift`:
 
-- **Hydrogens removed.** `trainDruseAFv4.py`'s `parse_pdb_atoms` skips hydrogens, and PIGNet2 featurizes `Chem.RemoveAllHs` molecules.
+- **Hydrogens removed.** PIGNet2 featurizes `Chem.RemoveAllHs` molecules.
 - **Strictly within 10 Å** of the pocket centre.
-- **At most 256 atoms** — when more remain, the 256 closest to the pocket centre are kept (as in `trainDruseAFv4.py`'s `preprocess_complex`).
+- **At most 256 atoms** — when more remain, the 256 closest to the pocket centre are kept.
 
-256 is the kernel limit for both models (`PIG_MAX_PROT`); the ligand side is capped at 64 heavy atoms (`PIG_MAX_LIG`). If the heavy-atom pocket comes back empty, setup fails, the run falls back to Vina and the activity log says so.
+PIGNet2 uses up to 256 receptor atoms and up to 128 ligand heavy atoms (`PIG_MAX_LIG`). If the heavy-atom pocket comes back empty, setup fails, the run falls back to Vina and the activity log says so.
 
-The pocket centre is the selected pocket's centre, so moving or refitting the docking box changes what the ML models see. See [BindingSite.md](BindingSite.md).
+The pocket centre is the selected pocket's centre, so moving or refitting the docking box changes what the ML model sees. See [BindingSite.md](BindingSite.md).
 
 ## Model weights
 
@@ -195,12 +196,12 @@ Native Metal weight blobs live in `Models/druse-models/` and are copied into the
 
 | File | Model | Loader |
 |---|---|---|
-| `DruseAFv4.weights` | DruseAF v4 PGN (DRAF format v2, 56 tensors) | `ML/DruseAFWeightLoader.swift` |
+| `DrusML1.weights` | DrusML1, DML1 schema 2 | `ML/DrusML1.swift` |
 | `PIGNet2.weights` | PIGNet2 | `ML/PIGNet2WeightLoader.swift` |
 | `PkaGNN.weights` | pKa GNN (protonation, not docking) | `ML/PKaGNNWeightLoader.swift` |
 | `PocketDetector.mlpackage` | CoreML pocket detector | `Models/PocketDetectorModel.swift` |
 
-Each loader produces one packed float32 `MTLBuffer` plus an offset table the shader indexes, and validates the per-tensor float counts against the layout its kernel expects. The DruseAF loader prefers `DruseAFv4.weights` and falls back to a v3 cross-attention `DruseAF.weights` if only that is bundled. Training and export scripts are in `Training/`; see [Benchmark.md](Benchmark.md).
+The DrusML1 loader checks the schema, dimensions, SHA-256, feature scales and parameter values before dispatch. The [training code](../Benchmark/drusml1/) includes the exporter and a PyTorch reference calculation.
 
 ## Post-docking refinements
 
@@ -223,9 +224,9 @@ dock config rerank
 
 A pose can score well while holding the ligand in an internally strained conformation. The strain filter computes `strain = MMFF94(docked geometry) − MMFF94(relaxed free ligand)` through RDKit, for the best 50 poses by default, and adds `strain-weight × (strain − strain-threshold)` to the score of any pose above the threshold. Defaults: `strain-threshold` 6.0 kcal/mol, `strain-weight` 0.5. Poses are re-sorted afterwards, and a pose that already carries a strain energy is not penalized twice.
 
-The automatic pass runs after every docking run when `strain=on` (the default) **and** the scoring method is not `vina` — the Vina baseline is left unpenalized so it stays comparable to published numbers. It needs the ligand's SMILES.
+The automatic pass needs ligand SMILES and `strain=on` (the default). Druse skips this pass for Vina and DrusML1 to preserve their reported energies.
 
-`strain` runs it on demand on the current results, overriding the session values; `weight=0` reports the strain without changing the ranking. The value appears in the `Strain` column of `results` and in `results show`.
+`strain` runs it on demand on the current results, overriding the session values; `weight=0` reports the strain without changing the ranking. For DrusML1, strain is always reported separately and leaves the predicted interaction energy unchanged. The value appears in the `Strain` column of `results` and in `results show`.
 
 ```
 strain
@@ -233,9 +234,11 @@ strain top=20 threshold=4
 strain weight=0
 ```
 
-### OpenMM pocket minimization
+### Pocket minimization
 
-`refine openmm` minimizes the pocket with OpenMM for the top poses (default 3) and stores the resulting interaction energy as an annotation. **The ranking is unchanged** — it is a diagnostic, reported as "OpenMM" in `results show`. The receptor view shows the best pose's relaxed pocket afterwards.
+Single-ligand docking uses `pocket-refine=metal` by default. A compensated L-BFGS solver on the GPU relaxes restrained receptor atoms around each of the top three fixed ligand poses. If a solve fails or Metal is unavailable, Druse retries that pose with OpenMM. The activity log records retries. Set `dock set pocket-refine=openmm` to use the reference directly or `dock set pocket-refine=off` to skip automatic relaxation.
+
+The interaction energy appears as “Pocket interaction” in `results show`. It does not change the ranking. The receptor view shows the relaxed pocket for the leading pose when available. `refine openmm` always calls OpenMM on the current receptor, independently of the automatic setting. For comparisons start each run from the same receptor. Library screening has its own `openmm-top` setting.
 
 ```
 refine openmm
@@ -244,7 +247,7 @@ refine openmm top=10
 
 ### GFN2-xTB refinement
 
-GFN2-xTB semi-empirical optimization of the docked ligand geometry, with D4 dispersion and implicit solvation. Unlike OpenMM refinement, this one **does** re-rank. It runs automatically after every docking run when `gfn2=on`, and on demand with `refine gfn2`.
+GFN2-xTB semi-empirical optimization of the docked ligand geometry, with D4 dispersion and implicit solvation. This step re-ranks the poses. It runs automatically after every docking run when `gfn2=on`, and on demand with `refine gfn2`.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -273,11 +276,11 @@ refine gfn2 blend=0 update=off
 `rescore` scores the current poses with a neural model **without moving them**, and makes that model the active scoring method so `results` reports in its units.
 
 ```
-rescore druseaf
+rescore drusml1
 rescore pignet2
 ```
 
-This is the cheap way to compare functions on one pose set: dock once with Vina, then rescore with DruseAF or PIGNet2 and compare the rankings. Note that rescoring is not the same as docking with that function — a search guided by Vina explores a different pose space than one guided by Drusina or DruseAF.
+To compare scores on identical poses, dock once and use `rescore` before changing the receptor, pocket or ligand. Rescoring operates on the current poses. A fresh DrusML1 docking run also performs the initial site selection.
 
 ---
 

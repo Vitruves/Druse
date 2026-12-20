@@ -194,7 +194,7 @@ struct SequenceView: View {
             accessory: { DSTag(countText, monospaced: true) }
         ) {
             VStack(alignment: .leading, spacing: DS.Space.m) {
-                PanelChoiceGrid(columns: 2) {
+                PanelButtonGrid(columns: 2) {
                     PanelSecondaryButton(
                         title: "Copy", icon: "doc.on.doc",
                         help: "Copy the selected residues (or the whole sequence) as one-letter codes"
@@ -210,7 +210,7 @@ struct SequenceView: View {
                 }
 
                 PanelSubheader(title: "Select by structure")
-                PanelChoiceGrid(columns: 4) {
+                PanelButtonGrid(columns: 4) {
                     ssButton(.helix, plural: "helices", id: AccessibilityID.seqSelectHelices)
                     ssButton(.sheet, plural: "sheets", id: AccessibilityID.seqSelectSheets)
                     ssButton(.coil, plural: "coils", id: AccessibilityID.seqSelectCoils)

@@ -16,11 +16,14 @@ final class Renderer: NSObject {
     private var atomPipeline: MTLRenderPipelineState!
     private var bondPipeline: MTLRenderPipelineState!
     private var ribbonPipeline: MTLRenderPipelineState!
+    private var ribbonClippedPipeline: MTLRenderPipelineState!
     private var interactionLinePipeline: MTLRenderPipelineState!
 
     // Depth stencil states
     private var depthStateDisabled: MTLDepthStencilState!
     private var depthStateReadWrite: MTLDepthStencilState!
+    private var depthStateReadOnly: MTLDepthStencilState!
+    private var depthStateSurfaceColor: MTLDepthStencilState!
 
     // Triple-buffered uniforms to avoid CPU-GPU race on shared memory
     private static let maxFramesInFlight = 3
@@ -42,12 +45,15 @@ final class Renderer: NSObject {
     // Ribbon CA control points for hit-testing in ribbon mode
     // Each entry: (position, originalProteinAtomID)
     private var ribbonCAControlPoints: [(position: SIMD3<Float>, atomID: Int)] = []
+    private var ribbonCAPositions: [SIMD3<Float>] = []
 
     // Interaction line buffers
     private var interactionLineBuffer: MTLBuffer?
     private var interactionLineCount: Int = 0
     private var constraintIndicatorBuffer: MTLBuffer?
     private var constraintIndicatorCount: Int = 0
+    private var exitVectorBuffer: MTLBuffer?
+    private var exitVectorLineCount: Int = 0
 
     // Grid box wireframe
     private var gridBoxPipeline: MTLRenderPipelineState!
@@ -56,18 +62,18 @@ final class Renderer: NSObject {
 
     // Molecular surface
     private var surfacePipeline: MTLRenderPipelineState!
+    private var surfaceClippedPipeline: MTLRenderPipelineState!
+    private var surfaceDepthOnlyPipeline: MTLRenderPipelineState!
+    private var surfaceDepthOnlyClippedPipeline: MTLRenderPipelineState!
     private var surfaceVertexBuffer: MTLBuffer?
     private var surfaceIndexBuffer: MTLBuffer?
     private var surfaceIndexCount: Int = 0
 
-    // Ghost ligand (translucent docking preview — does not mutate active ligand)
-    private var ghostAtomPipeline: MTLRenderPipelineState!
-    private var ghostBondPipeline: MTLRenderPipelineState!
+    // Ghost ligand (live docking preview — does not mutate active ligand)
     private var ghostAtomBuffer: MTLBuffer?
     private var ghostBondBuffer: MTLBuffer?
     private var ghostAtomCount: Int = 0
     private var ghostBondCount: Int = 0
-    private var depthStateReadOnly: MTLDepthStencilState!
 
     // GPU object-ID picking (renders atom IDs to an off-screen R32Uint texture)
     private var pickPipeline: MTLRenderPipelineState!
@@ -77,12 +83,23 @@ final class Renderer: NSObject {
     private var pickTextureHeight: Int = 0
 
     // State
-    private var startTime = CFAbsoluteTimeGetCurrent()
-    var selectedAtomIndex: Int = -1 { didSet { setNeedsRedraw() } }
-    var selectedResidueAtomIndices: Set<Int> = [] { didSet { setNeedsRedraw() } }
+    var selectedAtomIndex: Int = -1 {
+        didSet {
+            if selectedAtomIndex >= 0, selectedAtomIndex != oldValue { flashSelection() }
+            setNeedsRedraw()
+        }
+    }
+    var selectedResidueAtomIndices: Set<Int> = [] {
+        didSet {
+            if !selectedResidueAtomIndices.isEmpty, selectedResidueAtomIndices != oldValue { flashSelection() }
+            setNeedsRedraw()
+        }
+    }
     var renderMode: RenderMode = .ballAndStick { didSet { setNeedsRedraw() } }
     var ligandRenderMode: RenderMode? { didSet { setNeedsRedraw() } }
     var lightingMode: Int32 = 0 { didSet { setNeedsRedraw() } } // 0 = uniform, 1 = directional
+    /// Dim geometry behind the view centre, so the far side of the scene recedes.
+    var depthCueing = true { didSet { setNeedsRedraw() } }
     var themeMode: Int32 = 0 { didSet { setNeedsRedraw() } }    // 0 = dark, 1 = light
     var backgroundOpacity: Float = 1.0 { didSet { setNeedsRedraw() } }
     var surfaceOpacity: Float = 0.85 { didSet { setNeedsRedraw() } }
@@ -111,6 +128,15 @@ final class Renderer: NSObject {
     /// scope is `.carbonsOnly` (or simply present in this set), the override
     /// applies only to carbons; heteroatoms keep their element colors.
     var chainColorCarbonsOnly: Set<String> = [] { didSet { setNeedsRedraw() } }
+    /// Per-atom color overrides (indexed by `Atom.id` in the combined protein+ligand scene),
+    /// used by post-analysis energy contribution maps (green stabilizing ↔ red destabilizing).
+    var perAtomColorOverrides: [Int: SIMD4<Float>] = [:]
+
+    func updatePerAtomColorOverrides(_ overrides: [Int: SIMD4<Float>]) {
+        perAtomColorOverrides = overrides
+        rebuildInstanceBuffers()
+        setNeedsRedraw()
+    }
     /// When true, `ligandCarbonColor` is applied only to carbons (default).
     /// When false, it paints the whole ligand uniformly.
     var ligandColorCarbonsOnly: Bool = true { didSet { setNeedsRedraw() } }
@@ -121,6 +147,52 @@ final class Renderer: NSObject {
     // On-demand rendering: weak ref to the MTKView so we can request redraws
     weak var mtkView: MTKView?
     private var redrawScheduled = false
+    private var animationDisplayLink: CADisplayLink?
+    /// When true, on-demand and direct Metal redraws are skipped so GPU cores stay dedicated to docking.
+    var isRenderingSuspended = false {
+        didSet {
+            if isRenderingSuspended {
+                stopAnimationDisplayLink()
+            } else if oldValue {
+                setNeedsRedraw()
+            }
+        }
+    }
+
+    private final class DisplayLinkProxy: NSObject {
+        weak var renderer: Renderer?
+        init(_ renderer: Renderer) { self.renderer = renderer }
+        @objc func tick(_ link: CADisplayLink) {
+            MainActor.assumeIsolated {
+                guard let renderer else {
+                    link.invalidate()
+                    return
+                }
+                renderer.handleAnimationTick()
+            }
+        }
+    }
+
+    private func startAnimationDisplayLinkIfNeeded() {
+        guard animationDisplayLink == nil, !isRenderingSuspended, let view = mtkView else { return }
+        let link = view.displayLink(target: DisplayLinkProxy(self), selector: #selector(DisplayLinkProxy.tick(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+        link.add(to: .main, forMode: .common)
+        animationDisplayLink = link
+    }
+
+    private func stopAnimationDisplayLink() {
+        animationDisplayLink?.invalidate()
+        animationDisplayLink = nil
+    }
+
+    private func handleAnimationTick() {
+        guard !isRenderingSuspended, let view = mtkView else {
+            stopAnimationDisplayLink()
+            return
+        }
+        view.draw()
+    }
 
     /// Request a new frame. Call after any state change that affects the rendered image.
     /// Draws directly on the next main-queue turn (coalescing bursts of changes) instead of
@@ -128,21 +200,86 @@ final class Renderer: NSObject {
     /// is not reliably triggered for changes made outside a view update (same reason the
     /// mouse handlers in MetalMTKView call `draw()` directly).
     func setNeedsRedraw() {
-        guard mtkView != nil, !redrawScheduled else { return }
+        guard !isRenderingSuspended, mtkView != nil, !redrawScheduled else { return }
         redrawScheduled = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.redrawScheduled = false
+            guard !self.isRenderingSuspended else { return }
             self.mtkView?.draw()
         }
     }
 
+    // MARK: - Timed transitions
+
+    /// Whether timed transitions may run: they need a live view to draw their frames, and the
+    /// user's consent to motion. Without either, every change lands at once.
+    private var allowsMotion: Bool {
+        mtkView != nil && !isRenderingSuspended && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    /// What the timed transitions contribute to one frame. `settled` is the scene at rest,
+    /// which offscreen snapshots render.
+    private struct FrameMotion {
+        var selectionFlash: Float = 0   // 1 → 0 after the selection changes
+        var ribbonReveal: Float = 1     // 0 → 1 from the first frame that shows the ribbon
+        var surfaceReveal: Float = 1    // 0 → 1 from the first frame that shows the surface
+        static let settled = FrameMotion()
+    }
+
+    private var selectionFlash = TimedRamp(duration: 0.45)
+    private var ribbonReveal = TimedRamp(duration: 0.25)
+    private var surfaceReveal = TimedRamp(duration: 0.3)
+    private var ribbonWasDrawn = false
+    private var surfaceWasDrawn = false
+
+    private var isMotionRunning: Bool {
+        selectionFlash.isRunning || ribbonReveal.isRunning || surfaceReveal.isRunning
+    }
+
+    private func flashSelection() {
+        if allowsMotion { selectionFlash.begin() }
+    }
+
+    /// Advances the transitions to `now` for the frame about to be drawn on screen.
+    private func stepMotion(at now: CFTimeInterval) -> FrameMotion {
+        // A layer fades in on the first frame that shows it, whichever updates led there.
+        let showsRibbon = ribbonIndexCount > 0
+        let showsSurface = surfaceIndexCount > 0
+        if allowsMotion {
+            if showsRibbon && !ribbonWasDrawn { ribbonReveal.begin() }
+            if showsSurface && !surfaceWasDrawn { surfaceReveal.begin() }
+        }
+        ribbonWasDrawn = showsRibbon
+        surfaceWasDrawn = showsSurface
+
+        var motion = FrameMotion.settled
+        if let progress = selectionFlash.progress(at: now) { motion.selectionFlash = 1 - progress }
+        if let progress = ribbonReveal.progress(at: now) { motion.ribbonReveal = progress }
+        if let progress = surfaceReveal.progress(at: now) { motion.surfaceReveal = progress }
+        return motion
+    }
+
     // Molecule data (set from AppViewModel)
     private var currentAtoms: [Atom] = []
+    private var currentAtomPositions: [SIMD3<Float>] = []
     private var currentBonds: [Bond] = []
 
     // All molecule atom positions for camera fitting (independent of render mode filtering)
     private var allMoleculePositions: [SIMD3<Float>] = []
+
+    /// Bounding sphere of the scene, for camera fitting and the depth-cue range. Prefers
+    /// `allMoleculePositions`, which still holds the protein atoms in ribbon mode.
+    private var sceneBounds: (center: SIMD3<Float>, radius: Float)? {
+        if let cachedSceneBounds { return cachedSceneBounds }
+        let positions = allMoleculePositions.isEmpty ? currentAtomPositions : allMoleculePositions
+        guard !positions.isEmpty else { return nil }
+        let center = centroid(positions)
+        let bounds = (center: center, radius: boundingRadius(positions: positions, center: center))
+        cachedSceneBounds = bounds
+        return bounds
+    }
+    private var cachedSceneBounds: (center: SIMD3<Float>, radius: Float)?
 
     /// Attachment formats and MSAA sample count the pipelines were built for. Offscreen
     /// snapshots render into textures of exactly these formats so the same pipelines apply.
@@ -221,16 +358,28 @@ final class Renderer: NSObject {
             fatalError("Failed to create bond pipeline: \(error)")
         }
 
-        // Ribbon pipeline (standard triangle mesh)
+        // Ribbon pipelines (clipping off -> no discard_fragment -> preserves TBDR HSR; clipping on -> slab discard)
         do {
+            let noClipConst = MTLFunctionConstantValues()
+            var clipOff = false
+            noClipConst.setConstantValue(&clipOff, type: .bool, index: 0)
+
+            let clipConst = MTLFunctionConstantValues()
+            var clipOn = true
+            clipConst.setConstantValue(&clipOn, type: .bool, index: 0)
+
             let desc = MTLRenderPipelineDescriptor()
             desc.label = "Ribbon"
             desc.vertexFunction = library.makeFunction(name: "ribbonVertex")
-            desc.fragmentFunction = library.makeFunction(name: "ribbonFragment")
+            desc.fragmentFunction = try library.makeFunction(name: "ribbonFragment", constantValues: noClipConst)
             desc.colorAttachments[0].pixelFormat = colorFormat
             desc.depthAttachmentPixelFormat = depthFormat
             desc.rasterSampleCount = sampleCount
             ribbonPipeline = try device.makeRenderPipelineState(descriptor: desc)
+
+            desc.label = "RibbonClipped"
+            desc.fragmentFunction = try library.makeFunction(name: "ribbonFragment", constantValues: clipConst)
+            ribbonClippedPipeline = try device.makeRenderPipelineState(descriptor: desc)
         } catch {
             fatalError("Failed to create ribbon pipeline: \(error)")
         }
@@ -270,12 +419,20 @@ final class Renderer: NSObject {
             fatalError("Failed to create grid box pipeline: \(error)")
         }
 
-        // Molecular surface pipeline (triangle mesh from marching cubes)
+        // Molecular surface pipelines (clipping off -> preserves TBDR HSR; clipping on -> slab discard)
         do {
+            let noClipConst = MTLFunctionConstantValues()
+            var clipOff = false
+            noClipConst.setConstantValue(&clipOff, type: .bool, index: 0)
+
+            let clipConst = MTLFunctionConstantValues()
+            var clipOn = true
+            clipConst.setConstantValue(&clipOn, type: .bool, index: 0)
+
             let desc = MTLRenderPipelineDescriptor()
             desc.label = "MolecularSurface"
             desc.vertexFunction = library.makeFunction(name: "surfaceVertex")
-            desc.fragmentFunction = library.makeFunction(name: "surfaceFragment")
+            desc.fragmentFunction = try library.makeFunction(name: "surfaceFragment", constantValues: noClipConst)
             desc.colorAttachments[0].pixelFormat = colorFormat
             desc.colorAttachments[0].isBlendingEnabled = true
             desc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
@@ -283,46 +440,23 @@ final class Renderer: NSObject {
             desc.depthAttachmentPixelFormat = depthFormat
             desc.rasterSampleCount = sampleCount
             surfacePipeline = try device.makeRenderPipelineState(descriptor: desc)
+
+            desc.label = "MolecularSurfaceClipped"
+            desc.fragmentFunction = try library.makeFunction(name: "surfaceFragment", constantValues: clipConst)
+            surfaceClippedPipeline = try device.makeRenderPipelineState(descriptor: desc)
+
+            // Depth pre-pass pipelines for order-independent translucent molecular surfaces
+            desc.colorAttachments[0].writeMask = []
+            desc.colorAttachments[0].isBlendingEnabled = false
+            desc.label = "MolecularSurfaceDepthOnly"
+            desc.fragmentFunction = try library.makeFunction(name: "surfaceFragment", constantValues: noClipConst)
+            surfaceDepthOnlyPipeline = try device.makeRenderPipelineState(descriptor: desc)
+
+            desc.label = "MolecularSurfaceDepthOnlyClipped"
+            desc.fragmentFunction = try library.makeFunction(name: "surfaceFragment", constantValues: clipConst)
+            surfaceDepthOnlyClippedPipeline = try device.makeRenderPipelineState(descriptor: desc)
         } catch {
             fatalError("Failed to create molecular surface pipeline: \(error)")
-        }
-
-        // Ghost atom pipeline (translucent impostor spheres for live docking preview)
-        do {
-            let desc = MTLRenderPipelineDescriptor()
-            desc.label = "GhostAtoms"
-            desc.vertexFunction = library.makeFunction(name: "atomVertex")
-            desc.fragmentFunction = library.makeFunction(name: "atomFragment")
-            desc.colorAttachments[0].pixelFormat = colorFormat
-            desc.colorAttachments[0].isBlendingEnabled = true
-            desc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-            desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-            desc.colorAttachments[0].sourceAlphaBlendFactor = .one
-            desc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
-            desc.depthAttachmentPixelFormat = depthFormat
-            desc.rasterSampleCount = sampleCount
-            ghostAtomPipeline = try device.makeRenderPipelineState(descriptor: desc)
-        } catch {
-            fatalError("Failed to create ghost atom pipeline: \(error)")
-        }
-
-        // Ghost bond pipeline (translucent impostor cylinders)
-        do {
-            let desc = MTLRenderPipelineDescriptor()
-            desc.label = "GhostBonds"
-            desc.vertexFunction = library.makeFunction(name: "bondVertex")
-            desc.fragmentFunction = library.makeFunction(name: "bondFragment")
-            desc.colorAttachments[0].pixelFormat = colorFormat
-            desc.colorAttachments[0].isBlendingEnabled = true
-            desc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-            desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-            desc.colorAttachments[0].sourceAlphaBlendFactor = .one
-            desc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
-            desc.depthAttachmentPixelFormat = depthFormat
-            desc.rasterSampleCount = sampleCount
-            ghostBondPipeline = try device.makeRenderPipelineState(descriptor: desc)
-        } catch {
-            fatalError("Failed to create ghost bond pipeline: \(error)")
         }
 
         // GPU pick pipeline (non-MSAA, writes atom ID to R32Uint texture)
@@ -353,11 +487,17 @@ final class Renderer: NSObject {
         rwDesc.isDepthWriteEnabled = true
         depthStateReadWrite = device.makeDepthStencilState(descriptor: rwDesc)
 
-        // Read-only depth test (for ghost/translucent passes — test but don't write)
+        // Depth test without depth write (for translucent lines/grid overlays)
         let roDesc = MTLDepthStencilDescriptor()
         roDesc.depthCompareFunction = .less
         roDesc.isDepthWriteEnabled = false
         depthStateReadOnly = device.makeDepthStencilState(descriptor: roDesc)
+
+        // Second pass of translucent molecular surface: shade only the front-most surface depth
+        let surfColorDesc = MTLDepthStencilDescriptor()
+        surfColorDesc.depthCompareFunction = .lessEqual
+        surfColorDesc.isDepthWriteEnabled = false
+        depthStateSurfaceColor = device.makeDepthStencilState(descriptor: surfColorDesc)
     }
 
     private func buildBuffers() {
@@ -372,7 +512,9 @@ final class Renderer: NSObject {
 
     func updateMoleculeData(atoms: [Atom], bonds: [Bond]) {
         currentAtoms = atoms
+        currentAtomPositions = atoms.map(\.position)
         currentBonds = bonds
+        cachedSceneBounds = nil
         rebuildInstanceBuffers()
         setNeedsRedraw()
     }
@@ -381,108 +523,104 @@ final class Renderer: NSObject {
     /// Call this from AppViewModel before fitToContent() so ribbon mode still centers correctly.
     func updateAllMoleculePositions(_ positions: [SIMD3<Float>]) {
         allMoleculePositions = positions
+        cachedSceneBounds = nil
     }
 
-    private func rebuildInstanceBuffers() {
-        // Atom instances
+    /// Colour an atom is drawn in: its element colour unless an override applies.
+    private func displayColor(of atom: Atom) -> SIMD4<Float> {
+        if let overrideColor = perAtomColorOverrides[atom.id] {
+            return overrideColor
+        }
+        let isProteinAtom = atom.id < proteinAtomCount
+        if !chainColorMap.isEmpty, isProteinAtom {
+            // Per-chain coloring mode (carbons-only by default; heteroatoms keep CPK)
+            if let chainColor = chainColorMap[atom.chainID] {
+                let carbonsOnly = chainColorCarbonsOnly.contains(atom.chainID)
+                if !carbonsOnly || atom.element == .C {
+                    return SIMD4<Float>(chainColor.x, chainColor.y, chainColor.z, 1.0)
+                }
+            }
+        } else if isProteinAtom, let protColor = uniformProteinColor {
+            return SIMD4<Float>(protColor.x, protColor.y, protColor.z, 1.0)
+        } else if !isProteinAtom, let ligCarbon = ligandCarbonColor,
+                  !ligandColorCarbonsOnly || atom.element == .C {
+            return SIMD4<Float>(ligCarbon.x, ligCarbon.y, ligCarbon.z, 1.0)
+        }
+        return atom.element.color
+    }
+
+    /// Sphere instances for `atoms` in the current render modes, colours and selection.
+    private func makeAtomInstances(_ atoms: [Atom]) -> [AtomInstance] {
         let protAtomScale = renderMode.atomRadiusScale
         let ligAtomScale = (ligandRenderMode ?? renderMode).atomRadiusScale
-        var atomInstances: [AtomInstance] = []
-        atomInstances.reserveCapacity(currentAtoms.count)
-
-        for atom in currentAtoms {
+        return atoms.map { atom in
             var flags: Int32 = 0
             if atom.id == selectedAtomIndex { flags |= 1 }
             if selectedResidueAtomIndices.contains(atom.id) { flags |= 2 }
-
-            // Apply color overrides
-            let isProteinAtom = atom.id < proteinAtomCount
-            let atomScale = isProteinAtom ? protAtomScale : ligAtomScale
-            var color = atom.element.color
-            if !chainColorMap.isEmpty, isProteinAtom {
-                // Per-chain coloring mode (carbons-only by default; heteroatoms keep CPK)
-                if let chainColor = chainColorMap[atom.chainID] {
-                    let carbonsOnly = chainColorCarbonsOnly.contains(atom.chainID)
-                    if !carbonsOnly || atom.element == .C {
-                        color = SIMD4<Float>(chainColor.x, chainColor.y, chainColor.z, 1.0)
-                    }
-                }
-            } else if isProteinAtom, let protColor = uniformProteinColor {
-                color = SIMD4<Float>(protColor.x, protColor.y, protColor.z, 1.0)
-            } else if !isProteinAtom, let ligCarbon = ligandCarbonColor,
-                      !ligandColorCarbonsOnly || atom.element == .C {
-                color = SIMD4<Float>(ligCarbon.x, ligCarbon.y, ligCarbon.z, 1.0)
-            }
-
-            atomInstances.append(AtomInstance(
+            let atomScale = atom.id < proteinAtomCount ? protAtomScale : ligAtomScale
+            return AtomInstance(
                 position: atom.position,
                 radius: atom.element.vdwRadius * atomScale,
-                color: color,
+                color: displayColor(of: atom),
                 atomIndex: Int32(atom.id),
                 flags: flags,
                 formalCharge: Int32(atom.formalCharge),
                 _pad1: 0
-            ))
+            )
         }
+    }
 
+    private func rebuildInstanceBuffers() {
+        let atomInstances = makeAtomInstances(currentAtoms)
         atomInstanceCount = atomInstances.count
         if atomInstanceCount > 0 {
             let size = atomInstanceCount * MemoryLayout<AtomInstance>.stride
-            if atomInstanceCount > atomInstanceCapacity {
-                // Grow with 50% headroom to reduce future reallocations
-                let allocCount = max(atomInstanceCount, atomInstanceCapacity * 3 / 2)
-                let allocSize = allocCount * MemoryLayout<AtomInstance>.stride
-                atomInstanceBuffer = device.makeBuffer(length: allocSize, options: .storageModeShared)
-                atomInstanceBuffer?.label = "AtomInstances"
-                atomInstanceCapacity = allocCount
-            }
-            atomInstanceBuffer?.contents().copyMemory(from: atomInstances, byteCount: size)
+            // Allocate a fresh immutable buffer on each update so in-flight GPU frames
+            // never race with CPU overwrites on shared memory.
+            let buf = device.makeBuffer(bytes: atomInstances, length: size, options: .storageModeShared)
+            buf?.label = "AtomInstances"
+            atomInstanceBuffer = buf
+            atomInstanceCapacity = atomInstanceCount
         } else {
             atomInstanceBuffer = nil
             atomInstanceCapacity = 0
         }
 
-        // Bond instances
-        let protBondScale = renderMode.bondRadiusScale
-        let ligBondScale = (ligandRenderMode ?? renderMode).bondRadiusScale
-        guard protBondScale > 0 || ligBondScale > 0 else {
+        guard renderMode.bondRadiusScale > 0 || (ligandRenderMode ?? renderMode).bondRadiusScale > 0 else {
             bondInstanceCount = 0
-            // Keep bondInstanceBuffer and bondInstanceCapacity intact so bonds
-            // reappear immediately when switching back to a bond-showing mode.
             return
         }
 
+        let bondInstances = makeBondInstances(atoms: currentAtoms, bonds: currentBonds)
+        bondInstanceCount = bondInstances.count
+        if bondInstanceCount > 0 {
+            let size = bondInstanceCount * MemoryLayout<BondInstance>.stride
+            let buf = device.makeBuffer(bytes: bondInstances, length: size, options: .storageModeShared)
+            buf?.label = "BondInstances"
+            bondInstanceBuffer = buf
+            bondInstanceCapacity = bondInstanceCount
+        } else {
+            bondInstanceBuffer = nil
+            bondInstanceCapacity = 0
+        }
+    }
+
+    /// Cylinder instances for `bonds` (indices into `atoms`) in the current render modes and colours.
+    private func makeBondInstances(atoms: [Atom], bonds: [Bond]) -> [BondInstance] {
+        let protBondScale = renderMode.bondRadiusScale
+        let ligBondScale = (ligandRenderMode ?? renderMode).bondRadiusScale
         var bondInstances: [BondInstance] = []
-        bondInstances.reserveCapacity(currentBonds.count * 2) // headroom for double/triple bonds
+        bondInstances.reserveCapacity(bonds.count * 2) // headroom for double/triple bonds
 
-        for bond in currentBonds {
-            guard bond.atomIndex1 < currentAtoms.count,
-                  bond.atomIndex2 < currentAtoms.count else { continue }
+        for bond in bonds {
+            guard bond.atomIndex1 < atoms.count,
+                  bond.atomIndex2 < atoms.count else { continue }
 
-            let a1 = currentAtoms[bond.atomIndex1]
-            let a2 = currentAtoms[bond.atomIndex2]
+            let a1 = atoms[bond.atomIndex1]
+            let a2 = atoms[bond.atomIndex2]
 
-            // Apply color overrides to bond half-colors
-            func atomColor(_ atom: Atom) -> SIMD4<Float> {
-                let isProt = atom.id < proteinAtomCount
-                if !chainColorMap.isEmpty, isProt {
-                    if let chainColor = chainColorMap[atom.chainID] {
-                        let carbonsOnly = chainColorCarbonsOnly.contains(atom.chainID)
-                        if !carbonsOnly || atom.element == .C {
-                            return SIMD4<Float>(chainColor.x, chainColor.y, chainColor.z, 1.0)
-                        }
-                    }
-                } else if isProt, let protColor = uniformProteinColor {
-                    return SIMD4<Float>(protColor.x, protColor.y, protColor.z, 1.0)
-                } else if !isProt, let ligCarbon = ligandCarbonColor,
-                          !ligandColorCarbonsOnly || atom.element == .C {
-                    return SIMD4<Float>(ligCarbon.x, ligCarbon.y, ligCarbon.z, 1.0)
-                }
-                return atom.element.color
-            }
-
-            let cA = atomColor(a1)
-            let cB = atomColor(a2)
+            let cA = displayColor(of: a1)
+            let cB = displayColor(of: a2)
 
             // Use ligand scale if either atom is a ligand atom
             let isLigandBond = a1.id >= proteinAtomCount || a2.id >= proteinAtomCount
@@ -598,41 +736,40 @@ final class Renderer: NSObject {
             }
         }
 
-        bondInstanceCount = bondInstances.count
-        if bondInstanceCount > 0 {
-            let size = bondInstanceCount * MemoryLayout<BondInstance>.stride
-            if bondInstanceCount > bondInstanceCapacity {
-                let allocCount = max(bondInstanceCount, bondInstanceCapacity * 3 / 2)
-                let allocSize = allocCount * MemoryLayout<BondInstance>.stride
-                bondInstanceBuffer = device.makeBuffer(length: allocSize, options: .storageModeShared)
-                bondInstanceBuffer?.label = "BondInstances"
-                bondInstanceCapacity = allocCount
-            }
-            bondInstanceBuffer?.contents().copyMemory(from: bondInstances, byteCount: size)
-        } else {
-            bondInstanceBuffer = nil
-            bondInstanceCapacity = 0
+        return bondInstances
+    }
+
+    // MARK: - Reusable GPU Buffer Upload
+
+    /// Allocates a fresh immutable shared `MTLBuffer` populated with `elements`.
+    /// Because Metal command buffers retain referenced buffers until GPU completion,
+    /// replacing the buffer reference eliminates CPU–GPU data races across in-flight frames.
+    private func uploadReusableBuffer<T>(
+        _ buffer: inout MTLBuffer?,
+        from elements: [T],
+        label: String
+    ) {
+        guard !elements.isEmpty else { return }
+        let byteCount = elements.count * MemoryLayout<T>.stride
+        let fresh: MTLBuffer? = elements.withUnsafeBytes { raw in
+            guard let src = raw.baseAddress else { return nil }
+            return device.makeBuffer(bytes: src, length: byteCount, options: .storageModeShared)
         }
+        fresh?.label = label
+        buffer = fresh
     }
 
     // MARK: - Ribbon Mesh
 
     func updateRibbonMesh(vertices: [RibbonVertex], indices: [UInt32]) {
         guard !vertices.isEmpty, !indices.isEmpty else {
-            ribbonVertexBuffer = nil
-            ribbonIndexBuffer = nil
             ribbonIndexCount = 0
             setNeedsRedraw()
             return
         }
 
-        let vertSize = vertices.count * MemoryLayout<RibbonVertex>.stride
-        ribbonVertexBuffer = device.makeBuffer(bytes: vertices, length: vertSize, options: .storageModeShared)
-        ribbonVertexBuffer?.label = "RibbonVertices"
-
-        let idxSize = indices.count * MemoryLayout<UInt32>.stride
-        ribbonIndexBuffer = device.makeBuffer(bytes: indices, length: idxSize, options: .storageModeShared)
-        ribbonIndexBuffer?.label = "RibbonIndices"
+        uploadReusableBuffer(&ribbonVertexBuffer, from: vertices, label: "RibbonVertices")
+        uploadReusableBuffer(&ribbonIndexBuffer, from: indices, label: "RibbonIndices")
 
         ribbonIndexCount = indices.count
         setNeedsRedraw()
@@ -640,6 +777,7 @@ final class Renderer: NSObject {
 
     func updateRibbonCAControlPoints(_ points: [(position: SIMD3<Float>, atomID: Int)]) {
         ribbonCAControlPoints = points
+        ribbonCAPositions = points.map(\.position)
     }
 
     func clearRibbonMesh() {
@@ -647,6 +785,7 @@ final class Renderer: NSObject {
         ribbonIndexBuffer = nil
         ribbonIndexCount = 0
         ribbonCAControlPoints = []
+        ribbonCAPositions = []
         setNeedsRedraw()
     }
 
@@ -654,13 +793,12 @@ final class Renderer: NSObject {
 
     func updateInteractionLines(_ interactions: [MolecularInteraction]) {
         guard !interactions.isEmpty else {
-            interactionLineBuffer = nil
             interactionLineCount = 0
             setNeedsRedraw()
             return
         }
 
-        var lines: [InteractionLineVertex] = interactions.map { inter in
+        let lines: [InteractionLineVertex] = interactions.map { inter in
             InteractionLineVertex(
                 positionA: inter.ligandPosition,
                 positionB: inter.proteinPosition,
@@ -672,16 +810,11 @@ final class Renderer: NSObject {
         }
 
         interactionLineCount = lines.count
-        interactionLineBuffer = device.makeBuffer(
-            bytes: &lines, length: lines.count * MemoryLayout<InteractionLineVertex>.stride,
-            options: .storageModeShared
-        )
-        interactionLineBuffer?.label = "InteractionLines"
+        uploadReusableBuffer(&interactionLineBuffer, from: lines, label: "InteractionLines")
         setNeedsRedraw()
     }
 
     func clearInteractionLines() {
-        interactionLineBuffer = nil
         interactionLineCount = 0
         setNeedsRedraw()
     }
@@ -690,7 +823,7 @@ final class Renderer: NSObject {
 
     /// Render pharmacophore constraints as colored lines from source atom to target position.
     /// Uses the same InteractionLineVertex pipeline but with solid lines (dashLength = 0).
-    func updateConstraintIndicators(_ constraints: [PharmacophoreConstraintDef], atoms: [Atom]) {
+    func updateConstraintIndicators(_ constraints: [PharmacophoreConstraintDef], protein: [Atom], ligand: [Atom]) {
         guard !constraints.isEmpty else {
             constraintIndicatorBuffer = nil
             constraintIndicatorCount = 0
@@ -702,19 +835,28 @@ final class Renderer: NSObject {
         for constraint in constraints where constraint.isEnabled {
             let color = constraint.interactionType.color
             // Draw a line from the source atom to each target position
-            let sourcePos: SIMD3<Float>
-            if let atomIdx = constraint.proteinAtomIndex ?? constraint.ligandAtomIndex,
-               atomIdx >= 0, atomIdx < atoms.count {
-                sourcePos = atoms[atomIdx].position
-            } else if constraint.residueIndex != nil,
-                      let positions = constraint.targetPositions.first {
-                // Use first target position as source for residue-level constraints
-                sourcePos = positions
+            let sourcePos: SIMD3<Float>?
+            if let index = constraint.proteinAtomIndex, protein.indices.contains(index) {
+                sourcePos = protein[index].position
+            } else if let index = constraint.ligandAtomIndex, ligand.indices.contains(index) {
+                sourcePos = ligand[index].position
             } else {
-                continue
+                sourcePos = nil
             }
 
             for targetPos in constraint.targetPositions {
+                guard let sourcePos, sourcePos != targetPos else {
+                    // A spatial target without a source needs a visible marker, not a zero-length line.
+                    for axis in 0..<3 {
+                        var arm = SIMD3<Float>.zero
+                        arm[axis] = 0.45
+                        lines.append(InteractionLineVertex(
+                            positionA: targetPos - arm, positionB: targetPos + arm,
+                            color: color, dashLength: 0,
+                            interactionType: Int32(constraint.interactionType.gpuType), _pad0: 0, _pad1: 0))
+                    }
+                    continue
+                }
                 lines.append(InteractionLineVertex(
                     positionA: sourcePos,
                     positionB: targetPos,
@@ -727,21 +869,81 @@ final class Renderer: NSObject {
         }
 
         constraintIndicatorCount = lines.count
-        if lines.isEmpty {
-            constraintIndicatorBuffer = nil
-        } else {
-            constraintIndicatorBuffer = device.makeBuffer(
-                bytes: &lines, length: lines.count * MemoryLayout<InteractionLineVertex>.stride,
-                options: .storageModeShared
-            )
-            constraintIndicatorBuffer?.label = "ConstraintIndicators"
+        if !lines.isEmpty {
+            uploadReusableBuffer(&constraintIndicatorBuffer, from: lines, label: "ConstraintIndicators")
         }
         setNeedsRedraw()
     }
 
     func clearConstraintIndicators() {
-        constraintIndicatorBuffer = nil
         constraintIndicatorCount = 0
+        setNeedsRedraw()
+    }
+
+    // MARK: - 3D Exit-Vector Arrows (Lead Opt 1B)
+
+    /// Render 3D exit-vector arrows (shaft + 2-segment arrowhead) from replaceable ligand atoms
+    /// pointing into the receptor pocket, colored by clearance class / BUPA proximity / selection.
+    func updateExitVectorIndicators(_ sites: [ExitVectorSite], selectedAtoms: Set<Int>) {
+        let visible = sites.filter { $0.clearanceClass != .blocked || selectedAtoms.contains($0.id) }
+        guard !visible.isEmpty else {
+            exitVectorBuffer = nil
+            exitVectorLineCount = 0
+            setNeedsRedraw()
+            return
+        }
+
+        var lines: [InteractionLineVertex] = []
+        lines.reserveCapacity(visible.count * 3)
+
+        for site in visible {
+            let isSelected = selectedAtoms.contains(site.id)
+            let len = max(1.1, min(3.4, site.clearanceAngstrom * 0.55))
+            let start = site.origin + site.direction * 0.45
+            let tip = start + site.direction * len
+
+            let color: SIMD4<Float>
+            if isSelected {
+                color = SIMD4<Float>(0.10, 0.85, 1.00, 1.0) // bright cyan (targeted)
+            } else if site.nearbyProteinBUPA != nil {
+                color = SIMD4<Float>(0.90, 0.35, 0.95, 1.0) // magenta (BUPA-facing polar opportunity)
+            } else if site.clearanceClass == .open {
+                color = SIMD4<Float>(0.18, 0.86, 0.46, 1.0) // emerald green (open ≥ 3.8 Å)
+            } else {
+                color = SIMD4<Float>(0.95, 0.72, 0.18, 1.0) // amber (tight 2.2–3.8 Å)
+            }
+
+            // Shaft
+            lines.append(InteractionLineVertex(
+                positionA: start, positionB: tip,
+                color: color, dashLength: 0.0, interactionType: 0, _pad0: 0, _pad1: 0
+            ))
+
+            // 2-segment arrowhead barbs
+            let ref: SIMD3<Float> = abs(site.direction.y) < 0.9 ? SIMD3(0, 1, 0) : SIMD3(1, 0, 0)
+            let ortho = simd_normalize(simd_cross(site.direction, ref))
+            let headLen: Float = 0.42
+            let headWidth: Float = 0.24
+            let barbA = tip - site.direction * headLen + ortho * headWidth
+            let barbB = tip - site.direction * headLen - ortho * headWidth
+            lines.append(InteractionLineVertex(
+                positionA: tip, positionB: barbA,
+                color: color, dashLength: 0.0, interactionType: 0, _pad0: 0, _pad1: 0
+            ))
+            lines.append(InteractionLineVertex(
+                positionA: tip, positionB: barbB,
+                color: color, dashLength: 0.0, interactionType: 0, _pad0: 0, _pad1: 0
+            ))
+        }
+
+        exitVectorLineCount = lines.count
+        uploadReusableBuffer(&exitVectorBuffer, from: lines, label: "ExitVectorArrows")
+        setNeedsRedraw()
+    }
+
+    func clearExitVectorIndicators() {
+        exitVectorBuffer = nil
+        exitVectorLineCount = 0
         setNeedsRedraw()
     }
 
@@ -755,7 +957,7 @@ final class Renderer: NSObject {
         let ghostAlpha: Float = 1.0
         let atomScale: Float = RenderMode.ballAndStick.atomRadiusScale
 
-        var atomInstances: [AtomInstance] = atoms.map { atom in
+        let atomInstances: [AtomInstance] = atoms.map { atom in
             var color = atom.element.color
             color.w = ghostAlpha
             return AtomInstance(
@@ -769,9 +971,7 @@ final class Renderer: NSObject {
         }
 
         ghostAtomCount = atomInstances.count
-        let atomSize = ghostAtomCount * MemoryLayout<AtomInstance>.stride
-        ghostAtomBuffer = device.makeBuffer(bytes: &atomInstances, length: atomSize, options: .storageModeShared)
-        ghostAtomBuffer?.label = "GhostAtomInstances"
+        uploadReusableBuffer(&ghostAtomBuffer, from: atomInstances, label: "GhostAtomInstances")
 
         let bondScale = RenderMode.ballAndStick.bondRadiusScale
         var bondInstances: [BondInstance] = []
@@ -850,18 +1050,12 @@ final class Renderer: NSObject {
 
         ghostBondCount = bondInstances.count
         if ghostBondCount > 0 {
-            let bondSize = ghostBondCount * MemoryLayout<BondInstance>.stride
-            ghostBondBuffer = device.makeBuffer(bytes: &bondInstances, length: bondSize, options: .storageModeShared)
-            ghostBondBuffer?.label = "GhostBondInstances"
-        } else {
-            ghostBondBuffer = nil
+            uploadReusableBuffer(&ghostBondBuffer, from: bondInstances, label: "GhostBondInstances")
         }
         setNeedsRedraw()
     }
 
     func clearGhostPose() {
-        ghostAtomBuffer = nil
-        ghostBondBuffer = nil
         ghostAtomCount = 0
         ghostBondCount = 0
         setNeedsRedraw()
@@ -896,14 +1090,11 @@ final class Renderer: NSObject {
         }
 
         gridBoxVertexCount = vertices.count
-        let size = gridBoxVertexCount * MemoryLayout<GridBoxVertex>.stride
-        gridBoxVertexBuffer = device.makeBuffer(bytes: vertices, length: size, options: .storageModeShared)
-        gridBoxVertexBuffer?.label = "GridBoxVertices"
+        uploadReusableBuffer(&gridBoxVertexBuffer, from: vertices, label: "GridBoxVertices")
         setNeedsRedraw()
     }
 
     func clearGridBox() {
-        gridBoxVertexBuffer = nil
         gridBoxVertexCount = 0
         setNeedsRedraw()
     }
@@ -927,10 +1118,13 @@ final class Renderer: NSObject {
     // MARK: - Draw
 
     func draw(in view: MTKView) {
+        guard !isRenderingSuspended else { return }
         // Wait for a frame slot (triple-buffered)
         frameSemaphore.wait()
 
-        camera.update()
+        let now = CACurrentMediaTime()
+        camera.update(at: now)
+        let motion = stepMotion(at: now)
 
         guard let commandBuffer = commandQueue.makeCommandBuffer(),
               let descriptor = view.currentRenderPassDescriptor
@@ -944,10 +1138,12 @@ final class Renderer: NSObject {
             semaphore.signal()
         }
 
-        // MSAA: storeAndMultisampleResolve
-        descriptor.colorAttachments[0].storeAction = view.sampleCount > 1 ? .storeAndMultisampleResolve : .store
+        // MSAA: resolve directly to drawable without writing the 4x MSAA tile back to DRAM
+        // (Apple Silicon TBDR: avoids ~95 MB/frame wasted writeback on Retina displays).
+        descriptor.colorAttachments[0].storeAction = view.sampleCount > 1 ? .multisampleResolve : .store
+        descriptor.depthAttachment.storeAction = .dontCare
         let viewportSize = SIMD2<Float>(Float(view.drawableSize.width), Float(view.drawableSize.height))
-        guard encodeScene(into: commandBuffer, descriptor: descriptor, viewportSize: viewportSize) else {
+        guard encodeScene(into: commandBuffer, descriptor: descriptor, viewportSize: viewportSize, motion: motion) else {
             // Commit the empty buffer so its completion handler returns the frame slot;
             // otherwise three consecutive failures would deadlock the main thread on wait().
             commandBuffer.commit()
@@ -959,9 +1155,12 @@ final class Renderer: NSObject {
         }
         commandBuffer.commit()
 
-        // Keep requesting frames while camera is smoothly animating
-        if camera.isAnimating {
-            setNeedsRedraw()
+        // Drive active camera/reveal transitions via a vsync-paced CADisplayLink while keeping
+        // MTKView paused/on-demand (toggling MTKView.isPaused inside draw() is unreliable on macOS).
+        if camera.isAnimating || isMotionRunning {
+            startAnimationDisplayLinkIfNeeded()
+        } else {
+            stopAnimationDisplayLink()
         }
     }
 
@@ -970,7 +1169,8 @@ final class Renderer: NSObject {
     /// could be created.
     private func encodeScene(into commandBuffer: MTLCommandBuffer,
                              descriptor: MTLRenderPassDescriptor,
-                             viewportSize: SIMD2<Float>) -> Bool {
+                             viewportSize: SIMD2<Float>,
+                             motion: FrameMotion) -> Bool {
         // Rotate uniform buffer index
         currentUniformBufferIndex = (currentUniformBufferIndex + 1) % Self.maxFramesInFlight
         let uniformBuffer = uniformBuffers[currentUniformBufferIndex]
@@ -989,19 +1189,41 @@ final class Renderer: NSObject {
         descriptor.colorAttachments[0].clearColor = clearColor
 
         // Update uniforms into the current ring buffer slot
-        updateUniforms(into: uniformBuffer, viewportSize: viewportSize)
+        var uniforms = makeUniforms(viewportSize: viewportSize, motion: motion)
+        uniformBuffer.contents().copyMemory(from: &uniforms, byteCount: MemoryLayout<Uniforms>.stride)
 
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else {
             return false
         }
+        // The cull mode stays at the encoder's default, none: ribbons and surfaces are
+        // two-sided, and culling back faces would drop every impostor quad.
 
-        // 1. Background gradient
-        encoder.setRenderPipelineState(backgroundPipeline)
-        encoder.setDepthStencilState(depthStateDisabled)
-        encoder.setFragmentBuffer(uniformBuffer, offset: 0, index: Int(BufferIndexUniforms.rawValue))
-        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        // 1. Background gradient (skip fullscreen quad when clearColor is already exact plain bg)
+        if backgroundOpacity > 0.01 {
+            encoder.setRenderPipelineState(backgroundPipeline)
+            encoder.setDepthStencilState(depthStateDisabled)
+            encoder.setFragmentBuffer(uniformBuffer, offset: 0, index: Int(BufferIndexUniforms.rawValue))
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        }
 
-        // 2. Atoms (impostor spheres)
+        // 2. Opaque Ribbon first (standard mesh without fragment depth writes -> populates depth
+        //    buffer with full TBDR HSR before heavy ray-traced atom/bond impostors run).
+        if ribbonIndexCount > 0, let vertBuf = ribbonVertexBuffer, let idxBuf = ribbonIndexBuffer {
+            encoder.setRenderPipelineState(enableClipping ? ribbonClippedPipeline : ribbonPipeline)
+            encoder.setDepthStencilState(depthStateReadWrite)
+            encoder.setVertexBuffer(vertBuf, offset: 0, index: Int(BufferIndexVertices.rawValue))
+            encoder.setVertexBuffer(uniformBuffer, offset: 0, index: Int(BufferIndexUniforms.rawValue))
+            encoder.setFragmentBuffer(uniformBuffer, offset: 0, index: Int(BufferIndexUniforms.rawValue))
+            encoder.drawIndexedPrimitives(
+                type: .triangle,
+                indexCount: ribbonIndexCount,
+                indexType: .uint32,
+                indexBuffer: idxBuf,
+                indexBufferOffset: 0
+            )
+        }
+
+        // 3. Atoms (impostor spheres)
         if atomInstanceCount > 0, let atomBuf = atomInstanceBuffer {
             encoder.setRenderPipelineState(atomPipeline)
             encoder.setDepthStencilState(depthStateReadWrite)
@@ -1011,18 +1233,18 @@ final class Renderer: NSObject {
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: atomInstanceCount)
         }
 
-        // 3. Bonds (impostor cylinders)
+        // 4. Bonds (impostor cylinders — 14-vertex closed bounding box strip)
         if bondInstanceCount > 0, let bondBuf = bondInstanceBuffer {
             encoder.setRenderPipelineState(bondPipeline)
             encoder.setDepthStencilState(depthStateReadWrite)
             encoder.setVertexBuffer(bondBuf, offset: 0, index: Int(BufferIndexInstances.rawValue))
             encoder.setVertexBuffer(uniformBuffer, offset: 0, index: Int(BufferIndexUniforms.rawValue))
             encoder.setFragmentBuffer(uniformBuffer, offset: 0, index: Int(BufferIndexUniforms.rawValue))
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 8, instanceCount: bondInstanceCount)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 14, instanceCount: bondInstanceCount)
         }
 
-        // 3b. Live docking ligand — rendered as standard opaque ball-and-stick
-        //     BEFORE ribbon/surface so it participates in depth buffer normally
+        // 4b. Live docking ligand — rendered as standard opaque ball-and-stick
+        //     BEFORE translucent surface so it participates in depth buffer normally
         //     and translucent surfaces blend on top of it correctly.
         if ghostAtomCount > 0, let ghostAtomBuf = ghostAtomBuffer {
             encoder.setRenderPipelineState(atomPipeline)
@@ -1038,32 +1260,14 @@ final class Renderer: NSObject {
             encoder.setVertexBuffer(ghostBondBuf, offset: 0, index: Int(BufferIndexInstances.rawValue))
             encoder.setVertexBuffer(uniformBuffer, offset: 0, index: Int(BufferIndexUniforms.rawValue))
             encoder.setFragmentBuffer(uniformBuffer, offset: 0, index: Int(BufferIndexUniforms.rawValue))
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 8, instanceCount: ghostBondCount)
-        }
-
-        // 4. Ribbon (triangle mesh)
-        if ribbonIndexCount > 0, let vertBuf = ribbonVertexBuffer, let idxBuf = ribbonIndexBuffer {
-            encoder.setRenderPipelineState(ribbonPipeline)
-            encoder.setDepthStencilState(depthStateReadWrite)
-            encoder.setCullMode(.none) // Two-sided rendering
-            encoder.setVertexBuffer(vertBuf, offset: 0, index: Int(BufferIndexVertices.rawValue))
-            encoder.setVertexBuffer(uniformBuffer, offset: 0, index: Int(BufferIndexUniforms.rawValue))
-            encoder.setFragmentBuffer(uniformBuffer, offset: 0, index: Int(BufferIndexUniforms.rawValue))
-            encoder.drawIndexedPrimitives(
-                type: .triangle,
-                indexCount: ribbonIndexCount,
-                indexType: .uint32,
-                indexBuffer: idxBuf,
-                indexBufferOffset: 0
-            )
-            encoder.setCullMode(.back) // Restore
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 14, instanceCount: ghostBondCount)
         }
 
         // 5. Interaction lines (dashed billboard quads, between ligand and protein atoms)
         // Show when the ligand is visible (post-docking) OR when the ghost pose is active (live docking)
         if interactionLineCount > 0, let lineBuf = interactionLineBuffer, (ligandVisible || ghostAtomCount > 0) {
             encoder.setRenderPipelineState(interactionLinePipeline)
-            encoder.setDepthStencilState(depthStateReadWrite)
+            encoder.setDepthStencilState(depthStateReadOnly)
             encoder.setVertexBuffer(lineBuf, offset: 0, index: Int(BufferIndexInstances.rawValue))
             encoder.setVertexBuffer(uniformBuffer, offset: 0, index: Int(BufferIndexUniforms.rawValue))
             encoder.setFragmentBuffer(uniformBuffer, offset: 0, index: Int(BufferIndexUniforms.rawValue))
@@ -1073,17 +1277,27 @@ final class Renderer: NSObject {
         // 5b. Constraint indicators (same pipeline as interaction lines)
         if constraintIndicatorCount > 0, let cstBuf = constraintIndicatorBuffer {
             encoder.setRenderPipelineState(interactionLinePipeline)
-            encoder.setDepthStencilState(depthStateReadWrite)
+            encoder.setDepthStencilState(depthStateReadOnly)
             encoder.setVertexBuffer(cstBuf, offset: 0, index: Int(BufferIndexInstances.rawValue))
             encoder.setVertexBuffer(uniformBuffer, offset: 0, index: Int(BufferIndexUniforms.rawValue))
             encoder.setFragmentBuffer(uniformBuffer, offset: 0, index: Int(BufferIndexUniforms.rawValue))
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: constraintIndicatorCount)
         }
 
+        // 5c. 3D Exit-vector arrows (Lead Opt 1B)
+        if exitVectorLineCount > 0, let evBuf = exitVectorBuffer {
+            encoder.setRenderPipelineState(interactionLinePipeline)
+            encoder.setDepthStencilState(depthStateReadOnly)
+            encoder.setVertexBuffer(evBuf, offset: 0, index: Int(BufferIndexInstances.rawValue))
+            encoder.setVertexBuffer(uniformBuffer, offset: 0, index: Int(BufferIndexUniforms.rawValue))
+            encoder.setFragmentBuffer(uniformBuffer, offset: 0, index: Int(BufferIndexUniforms.rawValue))
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: exitVectorLineCount)
+        }
+
         // 6. Grid box wireframe (docking pocket visualization — thick quads)
         if gridBoxVertexCount > 0, let boxBuf = gridBoxVertexBuffer {
             encoder.setRenderPipelineState(gridBoxPipeline)
-            encoder.setDepthStencilState(depthStateReadWrite)
+            encoder.setDepthStencilState(depthStateReadOnly)
             encoder.setVertexBuffer(boxBuf, offset: 0, index: Int(BufferIndexVertices.rawValue))
             encoder.setVertexBuffer(uniformBuffer, offset: 0, index: Int(BufferIndexUniforms.rawValue))
             // 6 vertices per edge (2 triangles), gridBoxVertexCount/2 edges
@@ -1092,21 +1306,42 @@ final class Renderer: NSObject {
         }
 
         // 7. Molecular surface (triangle mesh from marching cubes)
+        // Use a two-pass depth pre-pass when translucent to eliminate order-dependent popping/double-blending.
         if surfaceIndexCount > 0, let vertBuf = surfaceVertexBuffer, let idxBuf = surfaceIndexBuffer {
-            encoder.setRenderPipelineState(surfacePipeline)
-            encoder.setDepthStencilState(depthStateReadWrite)
-            encoder.setCullMode(.none) // Two-sided surface
+            let effectiveOpacity = surfaceOpacity * motion.surfaceReveal
             encoder.setVertexBuffer(vertBuf, offset: 0, index: Int(BufferIndexVertices.rawValue))
             encoder.setVertexBuffer(uniformBuffer, offset: 0, index: Int(BufferIndexUniforms.rawValue))
             encoder.setFragmentBuffer(uniformBuffer, offset: 0, index: Int(BufferIndexUniforms.rawValue))
-            encoder.drawIndexedPrimitives(
-                type: .triangle,
-                indexCount: surfaceIndexCount,
-                indexType: .uint32,
-                indexBuffer: idxBuf,
-                indexBufferOffset: 0
-            )
-            encoder.setCullMode(.back) // Restore
+            if effectiveOpacity < 0.99 {
+                encoder.setRenderPipelineState(enableClipping ? surfaceDepthOnlyClippedPipeline : surfaceDepthOnlyPipeline)
+                encoder.setDepthStencilState(depthStateReadWrite)
+                encoder.drawIndexedPrimitives(
+                    type: .triangle,
+                    indexCount: surfaceIndexCount,
+                    indexType: .uint32,
+                    indexBuffer: idxBuf,
+                    indexBufferOffset: 0
+                )
+                encoder.setRenderPipelineState(enableClipping ? surfaceClippedPipeline : surfacePipeline)
+                encoder.setDepthStencilState(depthStateSurfaceColor)
+                encoder.drawIndexedPrimitives(
+                    type: .triangle,
+                    indexCount: surfaceIndexCount,
+                    indexType: .uint32,
+                    indexBuffer: idxBuf,
+                    indexBufferOffset: 0
+                )
+            } else {
+                encoder.setRenderPipelineState(enableClipping ? surfaceClippedPipeline : surfacePipeline)
+                encoder.setDepthStencilState(depthStateReadWrite)
+                encoder.drawIndexedPrimitives(
+                    type: .triangle,
+                    indexCount: surfaceIndexCount,
+                    indexType: .uint32,
+                    indexBuffer: idxBuf,
+                    indexBufferOffset: 0
+                )
+            }
         }
 
         encoder.endEncoding()
@@ -1117,6 +1352,20 @@ final class Renderer: NSObject {
 
     /// Largest snapshot edge in pixels (Metal's 2D texture limit on Apple silicon).
     static let maxSnapshotSide = 16384
+
+    /// Captures the current viewport at 1× point resolution (capped at 1600 px) for the
+    /// blurred fast-docking backdrop before suspending live Metal rendering.
+    func captureViewportSnapshot() -> CGImage? {
+        guard let view = mtkView else { return nil }
+        let rawWidth = view.bounds.width
+        let rawHeight = view.bounds.height
+        guard rawWidth >= 1, rawHeight >= 1 else { return nil }
+        let maxEdge: CGFloat = 1600
+        let scale = min(1.0, maxEdge / max(rawWidth, rawHeight))
+        let width = max(1, Int((rawWidth * scale).rounded()))
+        let height = max(1, Int((rawHeight * scale).rounded()))
+        return snapshot(width: width, height: height)
+    }
 
     /// Renders the current scene, from the current camera, offscreen at `width`×`height` pixels
     /// (same MSAA and shading as the viewport) and returns it as an sRGB image. Used by the
@@ -1169,10 +1418,13 @@ final class Renderer: NSObject {
         commandBuffer.addCompletedHandler { [semaphore = frameSemaphore] _ in
             semaphore.signal()
         }
+        // A snapshot shows the scene at rest: the camera where it is heading, no transition midway.
+        camera.settle()
         // The snapshot's aspect ratio applies to this frame only; the viewport keeps its own.
         let viewportAspect = camera.aspectRatio
         let encoded = encodeScene(into: commandBuffer, descriptor: pass,
-                                  viewportSize: SIMD2<Float>(Float(width), Float(height)))
+                                  viewportSize: SIMD2<Float>(Float(width), Float(height)),
+                                  motion: .settled)
         camera.aspectRatio = viewportAspect
         commandBuffer.commit()
         guard encoded else { return nil }
@@ -1206,7 +1458,7 @@ final class Renderer: NSObject {
         return Renderer(mtkView: view)
     }
 
-    private func updateUniforms(into buffer: MTLBuffer, viewportSize: SIMD2<Float>) {
+    private func makeUniforms(viewportSize: SIMD2<Float>, motion: FrameMotion) -> Uniforms {
         if viewportSize.x > 0, viewportSize.y > 0 {
             camera.aspectRatio = viewportSize.x / viewportSize.y
         }
@@ -1217,10 +1469,14 @@ final class Renderer: NSObject {
         uniforms.projectionMatrix = camera.projectionMatrix
         uniforms.normalMatrix = Mat4.normalMatrix(camera.viewMatrix)
         uniforms.cameraPosition = camera.eyePosition
-        uniforms.lightDirection = simd_normalize(SIMD3<Float>(0.5, 1.0, 0.8))
+        // Pre-transform directional light into view space once per frame
+        // (avoids a 4x4 matrix multiply + normalize in every fragment shader pixel).
+        let worldLightDir = simd_normalize(SIMD3<Float>(0.5, 1.0, 0.8))
+        let viewLight4 = uniforms.viewMatrix * SIMD4<Float>(worldLightDir.x, worldLightDir.y, worldLightDir.z, 0.0)
+        uniforms.lightDirection = simd_normalize(SIMD3<Float>(viewLight4.x, viewLight4.y, viewLight4.z))
         uniforms.lightColor = SIMD3<Float>(1.0, 0.98, 0.95)
         uniforms.ambientIntensity = 0.18
-        uniforms.time = Float(CFAbsoluteTimeGetCurrent() - startTime)
+        uniforms.selectionFlash = motion.selectionFlash
         uniforms.selectedAtomIndex = Int32(selectedAtomIndex)
         uniforms.atomRadiusScale = renderMode.atomRadiusScale
         uniforms.bondRadiusScale = renderMode.bondRadiusScale
@@ -1243,11 +1499,35 @@ final class Renderer: NSObject {
         }
         uniforms.themeMode = themeMode
         uniforms.backgroundOpacity = backgroundOpacity
-        uniforms.surfaceOpacity = surfaceOpacity
+        // Never exactly 0: the surface shader reads that as "use the per-vertex alpha".
+        uniforms.surfaceOpacity = max(surfaceOpacity * motion.surfaceReveal, 0.001)
         uniforms.gridLineWidth = gridLineWidth
+        uniforms.ribbonReveal = motion.ribbonReveal
+        uniforms.viewportSize = viewportSize
 
-        buffer.contents().copyMemory(from: &uniforms, byteCount: MemoryLayout<Uniforms>.stride)
+        if depthCueing, let scene = sceneBounds {
+            // From the view centre, so whatever the camera looks at stays crisp, to the far
+            // side of the scene (or of the clipping slab). Close up, it completes within one
+            // camera distance instead, so the walls of a pocket still read against its floor.
+            let start = camera.distance
+            let sceneCenterInView = uniforms.viewMatrix * SIMD4<Float>(scene.center, 1)
+            var end = -sceneCenterInView.z + scene.radius
+            if enableClipping { end = min(end, uniforms.clipFarZ) }
+            let span = max(min(end - start, start), Self.depthCueMinSpan)
+            uniforms.depthCueStart = start
+            uniforms.depthCueInvSpan = 1 / span
+            uniforms.depthCueStrength = Self.depthCueStrength
+        }
+
+        return uniforms
     }
+
+    /// Share of their brightness the farthest atoms lose: enough to read depth, little enough
+    /// that they stay solid and keep their colour.
+    private static let depthCueStrength: Float = 0.25
+    /// The cue never completes over less depth than this (Å), so a target near the back of
+    /// the scene does not darken abruptly.
+    private static let depthCueMinSpan: Float = 8
 
     // MARK: - Atom Picking (GPU object-ID buffer)
 
@@ -1290,18 +1570,14 @@ final class Renderer: NSObject {
         // Only the clicked pixel is read back: restrict rasterization to it so the
         // ray-sphere fragment work is O(atoms covering 1 px) instead of full-screen.
         encoder.setScissorRect(MTLScissorRect(x: px, y: py, width: 1, height: 1))
-        let pickUniformBuffer = uniformBuffers[currentUniformBufferIndex]
+        // The camera or viewport may have changed since the last frame. Do not write to
+        // a frame buffer that the GPU may still be reading.
+        var pickUniforms = makeUniforms(viewportSize: viewportSize, motion: .settled)
         encoder.setVertexBuffer(atomBuf, offset: 0, index: Int(BufferIndexInstances.rawValue))
-        encoder.setVertexBuffer(pickUniformBuffer, offset: 0, index: Int(BufferIndexUniforms.rawValue))
-        encoder.setFragmentBuffer(pickUniformBuffer, offset: 0, index: Int(BufferIndexUniforms.rawValue))
+        encoder.setVertexBytes(&pickUniforms, length: MemoryLayout<Uniforms>.stride, index: Int(BufferIndexUniforms.rawValue))
+        encoder.setFragmentBytes(&pickUniforms, length: MemoryLayout<Uniforms>.stride, index: Int(BufferIndexUniforms.rawValue))
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: atomInstanceCount)
         encoder.endEncoding()
-
-        // Synchronize for CPU readback (macOS managed storage)
-        if let blit = cmdBuf.makeBlitCommandEncoder() {
-            blit.synchronize(resource: pickTex)
-            blit.endEncoding()
-        }
 
         cmdBuf.commit()
         cmdBuf.waitUntilCompleted()
@@ -1324,7 +1600,7 @@ final class Renderer: NSObject {
         let colorDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .r32Uint, width: width, height: height, mipmapped: false)
         colorDesc.usage = [.renderTarget, .shaderRead]
-        colorDesc.storageMode = .managed
+        colorDesc.storageMode = .shared
         pickTexture = device.makeTexture(descriptor: colorDesc)
         pickTexture?.label = "PickBuffer"
 
@@ -1341,66 +1617,107 @@ final class Renderer: NSObject {
 
     // MARK: - Ribbon Residue Picking (via CA control points)
 
-    /// Pick a residue in ribbon mode by testing against CA atom positions.
+    /// Active view-space depth range [minDepth, maxDepth] matching the shader's near/far and Z-slab clipping.
+    private func activeViewDepthRange() -> (minDepth: Float, maxDepth: Float) {
+        if enableClipping {
+            let center = slabCenter ?? camera.target
+            let viewPos = camera.viewMatrix * SIMD4<Float>(center.x, center.y, center.z, 1.0)
+            let offsetCenterZ = -viewPos.z + slabOffset
+            return (max(offsetCenterZ - slabHalfThickness, camera.nearPlane), offsetCenterZ + slabHalfThickness)
+        }
+        return (camera.nearPlane, camera.farPlane)
+    }
+
+    private func viewMatrixZRow() -> [Float] {
+        let vm = camera.viewMatrix
+        return [vm.columns.0.z, vm.columns.1.z, vm.columns.2.z, vm.columns.3.z]
+    }
+
+    /// Pick a residue in ribbon mode by testing against CA atom positions (respecting Z-slab clipping).
     /// Returns the original protein atom ID of the nearest CA atom, or nil.
     func pickRibbonResidue(at screenPoint: SIMD2<Float>, viewportSize: SIMD2<Float>) -> Int? {
-        guard !ribbonCAControlPoints.isEmpty else { return nil }
+        guard !ribbonCAPositions.isEmpty else { return nil }
         let (rayOrigin, rayDir) = camera.screenToWorldRay(screenPoint: screenPoint, viewportSize: viewportSize)
-
-        var closestT: Float = .infinity
-        var closestAtomID: Int? = nil
-        // Use a generous hit radius for CA picking (roughly ribbon width)
         let hitRadius: Float = 2.0
+        let (minD, maxD) = activeViewDepthRange()
+        let vzRow = viewMatrixZRow()
 
-        for cp in ribbonCAControlPoints {
-            if let t = raySphereIntersect(rayOrigin: rayOrigin, rayDir: rayDir,
-                                           sphereCenter: cp.position, sphereRadius: hitRadius) {
-                if t < closestT {
-                    closestT = t
-                    closestAtomID = cp.atomID
-                }
+        let idx: Int32 = ribbonCAPositions.withUnsafeBytes { raw in
+            guard let ptr = raw.bindMemory(to: Float.self).baseAddress else { return -1 }
+            return vzRow.withUnsafeBufferPointer { vzPtr in
+                druse_neon_ray_spheres_closest_clipped(
+                    ptr, 4, ribbonCAPositions.count,
+                    rayOrigin.x, rayOrigin.y, rayOrigin.z,
+                    rayDir.x, rayDir.y, rayDir.z,
+                    hitRadius,
+                    vzPtr.baseAddress,
+                    minD, maxD
+                )
             }
         }
-        return closestAtomID
+        return idx >= 0 ? ribbonCAControlPoints[Int(idx)].atomID : nil
     }
 
     // MARK: - World to Screen Projection
 
-    /// Project a world-space position to screen-space pixel coordinates.
-    /// Returns nil if the point is behind the camera.
-    private func worldToScreen(_ worldPos: SIMD3<Float>, viewProj: float4x4, viewportSize: SIMD2<Float>) -> SIMD2<Float>? {
-        let clip = viewProj * SIMD4<Float>(worldPos.x, worldPos.y, worldPos.z, 1.0)
-        guard clip.w > 0 else { return nil }  // behind camera
-        let ndc = SIMD3<Float>(clip.x / clip.w, clip.y / clip.w, clip.z / clip.w)
-        // NDC [-1,1] to screen pixels
-        let sx = (ndc.x * 0.5 + 0.5) * viewportSize.x
-        let sy = (1.0 - (ndc.y * 0.5 + 0.5)) * viewportSize.y  // flip Y
-        return SIMD2<Float>(sx, sy)
-    }
-
-    /// Find all atom IDs whose screen projection falls within a given rectangle.
+    /// Find all atom IDs whose screen projection falls within a given rectangle (respecting Z-slab & frustum).
     /// `rectMin` and `rectMax` are in screen-space pixel coordinates.
     /// In ribbon mode, also includes CA control points so backbone residues
     /// can be box-selected even though their atoms aren't in the live buffer.
     func atomsInRect(rectMin: SIMD2<Float>, rectMax: SIMD2<Float>, viewportSize: SIMD2<Float>) -> [Int] {
         var result: [Int] = []
-        // Camera matrices are rebuilt from the quaternion on every access; compute once.
         let viewProj = camera.projectionMatrix * camera.viewMatrix
-        for atom in currentAtoms {
-            guard let sp = worldToScreen(atom.position, viewProj: viewProj, viewportSize: viewportSize) else { continue }
-            if sp.x >= rectMin.x && sp.x <= rectMax.x &&
-               sp.y >= rectMin.y && sp.y <= rectMax.y {
-                result.append(atom.id)
+        let (minD, maxD) = activeViewDepthRange()
+        let vzRow = viewMatrixZRow()
+        var vpMat: [Float] = [
+            viewProj.columns.0.x, viewProj.columns.0.y, viewProj.columns.0.z, viewProj.columns.0.w,
+            viewProj.columns.1.x, viewProj.columns.1.y, viewProj.columns.1.z, viewProj.columns.1.w,
+            viewProj.columns.2.x, viewProj.columns.2.y, viewProj.columns.2.z, viewProj.columns.2.w,
+            viewProj.columns.3.x, viewProj.columns.3.y, viewProj.columns.3.z, viewProj.columns.3.w
+        ]
+
+        if !currentAtomPositions.isEmpty {
+            var hitIdx = [Int32](repeating: 0, count: currentAtomPositions.count)
+            let nHits = currentAtomPositions.withUnsafeBytes { raw in
+                vpMat.withUnsafeBufferPointer { mPtr in
+                    vzRow.withUnsafeBufferPointer { vzPtr in
+                        hitIdx.withUnsafeMutableBufferPointer { outPtr in
+                            druse_neon_points_in_rect_clipped(
+                                raw.bindMemory(to: Float.self).baseAddress, 4, currentAtomPositions.count,
+                                mPtr.baseAddress, vzPtr.baseAddress, minD, maxD,
+                                viewportSize.x, viewportSize.y,
+                                rectMin.x, rectMin.y, rectMax.x, rectMax.y,
+                                outPtr.baseAddress
+                            )
+                        }
+                    }
+                }
+            }
+            result.reserveCapacity(nHits + ribbonCAPositions.count)
+            for k in 0..<nHits {
+                result.append(currentAtoms[Int(hitIdx[k])].id)
             }
         }
-        // Ribbon mode: backbone atoms are not in currentAtoms, so also test
-        // CA control points. Their atomID is the original protein atom index,
-        // which is what `handleBoxSelection` / `selectAtom` expect.
-        for cp in ribbonCAControlPoints {
-            guard let sp = worldToScreen(cp.position, viewProj: viewProj, viewportSize: viewportSize) else { continue }
-            if sp.x >= rectMin.x && sp.x <= rectMax.x &&
-               sp.y >= rectMin.y && sp.y <= rectMax.y {
-                result.append(cp.atomID)
+
+        if !ribbonCAPositions.isEmpty {
+            var hitIdx = [Int32](repeating: 0, count: ribbonCAPositions.count)
+            let nHits = ribbonCAPositions.withUnsafeBytes { raw in
+                vpMat.withUnsafeBufferPointer { mPtr in
+                    vzRow.withUnsafeBufferPointer { vzPtr in
+                        hitIdx.withUnsafeMutableBufferPointer { outPtr in
+                            druse_neon_points_in_rect_clipped(
+                                raw.bindMemory(to: Float.self).baseAddress, 4, ribbonCAPositions.count,
+                                mPtr.baseAddress, vzPtr.baseAddress, minD, maxD,
+                                viewportSize.x, viewportSize.y,
+                                rectMin.x, rectMin.y, rectMax.x, rectMax.y,
+                                outPtr.baseAddress
+                            )
+                        }
+                    }
+                }
+            }
+            for k in 0..<nHits {
+                result.append(ribbonCAControlPoints[Int(hitIdx[k])].atomID)
             }
         }
         return result
@@ -1408,24 +1725,29 @@ final class Renderer: NSObject {
 
     // MARK: - Fit Camera
 
-    func fitToContent() {
-        // Prefer allMoleculePositions (includes protein atoms even in ribbon mode)
-        let positions = !allMoleculePositions.isEmpty
-            ? allMoleculePositions
-            : currentAtoms.map(\.position)
-        guard !positions.isEmpty else { return }
-        let c = centroid(positions)
-        let r = boundingRadius(positions: positions, center: c)
-        camera.fitToSphere(center: c, radius: max(r, 2.0))
+    // `animated` flies the camera there when motion is allowed. Framing asked for by the user
+    // on a scene already on screen is animated; framing content that was just loaded is not.
+
+    func fitToContent(animated: Bool = false) {
+        guard let scene = sceneBounds else { return }
+        camera.fitToSphere(center: scene.center, radius: max(scene.radius, 2.0), animated: animated && allowsMotion)
         setNeedsRedraw()
     }
 
     /// Fit camera to a specific set of world-space positions (e.g., a selection).
-    func fitToPositions(_ positions: [SIMD3<Float>]) {
+    /// `keepingOrientation` moves and zooms without turning the view.
+    func fitToPositions(_ positions: [SIMD3<Float>], keepingOrientation: Bool = false, animated: Bool = false) {
         guard !positions.isEmpty else { return }
         let c = centroid(positions)
         let r = boundingRadius(positions: positions, center: c)
-        camera.fitToSphere(center: c, radius: max(r, 2.0))
+        camera.fitToSphere(center: c, radius: max(r, 2.0), keepingOrientation: keepingOrientation,
+                           animated: animated && allowsMotion)
+        setNeedsRedraw()
+    }
+
+    /// Re-centre the camera on a point without turning or zooming.
+    func focusOnPoint(_ point: SIMD3<Float>) {
+        camera.focusOnPoint(point, animated: allowsMotion)
         setNeedsRedraw()
     }
 
@@ -1433,7 +1755,7 @@ final class Renderer: NSObject {
     /// Stores pocket center in object space so slab stays correct when zooming.
     func focusOnPocket(center: SIMD3<Float>, halfExtent: SIMD3<Float>) {
         let pocketRadius = max(halfExtent.x, max(halfExtent.y, halfExtent.z))
-        camera.fitToSphere(center: center, radius: max(pocketRadius + 4.0, 6.0))
+        let camDist = camera.fitToSphere(center: center, radius: max(pocketRadius + 4.0, 6.0), animated: allowsMotion)
 
         // Store object-space pocket center for zoom-invariant slab clipping
         slabCenter = center
@@ -1441,8 +1763,32 @@ final class Renderer: NSObject {
         slabOffset = 0.0
 
         // Also update legacy clip values for backward compat / fallback
-        let camDist = camera.distance
         clipNearZ = max(camDist - slabHalfThickness, 0.5)
         clipFarZ = camDist + slabHalfThickness
+    }
+}
+
+/// A one-shot ramp from 0 to 1 over a fixed duration on the wall clock, eased in and out.
+/// The viewport draws on demand, so a ramp also says whether it still needs frames.
+private struct TimedRamp {
+    let duration: CFTimeInterval
+    private var start: CFTimeInterval?
+
+    init(duration: CFTimeInterval) {
+        self.duration = duration
+    }
+
+    var isRunning: Bool { start != nil }
+
+    mutating func begin() {
+        start = CACurrentMediaTime()
+    }
+
+    /// Eased progress at `now`, or nil when idle. Reports 1 once, then goes idle.
+    mutating func progress(at now: CFTimeInterval) -> Float? {
+        guard let start else { return nil }
+        let t = Float(min(max((now - start) / duration, 0), 1))
+        if t >= 1 { self.start = nil }
+        return t * t * (3 - 2 * t)
     }
 }

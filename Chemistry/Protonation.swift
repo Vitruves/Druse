@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
+import Metal
 import simd
 
 enum Protonation {
@@ -20,6 +21,7 @@ enum Protonation {
         case histidineDelta
         case histidineEpsilon
         case histidineDoublyProtonated
+        case histidinate
     }
 
     struct ResiduePrediction: Sendable {
@@ -36,7 +38,9 @@ enum Protonation {
         let chargeContribution: Float
         let managedAtomNames: Set<String>
         let atomFormalCharges: [String: Int]
-        let protonatedAtoms: Set<String>
+        let hydrogenCounts: [String: Int]
+        let metalBoundAtoms: Set<String>
+        var protonatedAtoms: Set<String> { Set(hydrogenCounts.filter { $0.value > 0 }.keys) }
 
         var summary: String {
             "\(residueName) \(residueSeq)\(insertionCode) \(state.rawValue) pKa \(String(format: "%.2f", shiftedPKa))"
@@ -46,10 +50,11 @@ enum Protonation {
         /// other nitrogen (HID ↔ HIE), as chosen by the H-bond network optimizer.
         /// Neutral tautomers carry no formal charge, so `atomFormalCharges` is unchanged.
         func withNeutralHistidineTautomer(_ newState: StateKind) -> ResiduePrediction {
-            let protonated: Set<String>
+            guard metalBoundAtoms.isEmpty else { return self }
+            let hydrogens: [String: Int]
             switch newState {
-            case .histidineDelta: protonated = ["ND1"]
-            case .histidineEpsilon: protonated = ["NE2"]
+            case .histidineDelta: hydrogens = ["ND1": 1]
+            case .histidineEpsilon: hydrogens = ["NE2": 1]
             default: return self
             }
             return ResiduePrediction(
@@ -61,7 +66,7 @@ enum Protonation {
                 chargeContribution: chargeContribution,
                 managedAtomNames: managedAtomNames,
                 atomFormalCharges: atomFormalCharges,
-                protonatedAtoms: protonated
+                hydrogenCounts: hydrogens, metalBoundAtoms: metalBoundAtoms
             )
         }
     }
@@ -276,6 +281,7 @@ enum Protonation {
             pairKey("ARG", "TYR"): SIMD2(2.5, 4.0),
             pairKey("HIS", "AMD"): SIMD2(2.0, 3.0),
             pairKey("HIS", "TYR"): SIMD2(2.0, 3.0),
+            pairKey("CYS", "HIS"): SIMD2(2.0, 3.0),
             pairKey("CYS", "CYS"): SIMD2(3.0, 5.0),
             pairKey("CYS", "TRP"): SIMD2(2.5, 3.5),
             pairKey("CYS", "ROH"): SIMD2(3.5, 4.5),
@@ -315,17 +321,18 @@ enum Protonation {
         "TYR": SiteDefinition(residueName: "TYR", kind: .acid, groupType: "TYR", modelPKa: 10.00, chargeSign: -1, siteAtoms: ["OH"], managedAtoms: ["OH"]),
         "HIS": SiteDefinition(residueName: "HIS", kind: .histidine, groupType: "HIS", modelPKa: 6.50, chargeSign: 1, siteAtoms: ["ND1", "NE2"], managedAtoms: ["ND1", "NE2"]),
         "LYS": SiteDefinition(residueName: "LYS", kind: .base, groupType: "LYS", modelPKa: 10.50, chargeSign: 1, siteAtoms: ["NZ"], managedAtoms: ["NZ"]),
-        "ARG": SiteDefinition(residueName: "ARG", kind: .base, groupType: "ARG", modelPKa: 12.50, chargeSign: 1, siteAtoms: ["NE", "NH1", "NH2"], managedAtoms: ["NH1"]),
+        "ARG": SiteDefinition(residueName: "ARG", kind: .base, groupType: "ARG", modelPKa: 12.50, chargeSign: 1, siteAtoms: ["NE", "NH1", "NH2"], managedAtoms: ["NE", "NH1", "NH2"]),
     ]
 
-    static func fractionProtonated(pH: Float, pKa: Float) -> Float {
-        1.0 / (1.0 + powf(10.0, pH - pKa))
+    static func managedSideChainAtoms(for residue: String) -> Set<String> {
+        siteDefinitions[residue]?.managedAtoms ?? []
     }
 
     static func predictResidueStates(
         atoms: [Atom],
         bonds: [Bond] = [],
-        pH: Float = 7.4
+        pH: Float = 7.4,
+        useGPU: Bool = true
     ) -> [ResiduePrediction] {
         guard !atoms.isEmpty else { return [] }
 
@@ -333,11 +340,15 @@ enum Protonation {
         let chainBounds = chainTerminalBounds(from: residues)
 
         // Precompute spatial grid and bond adjacency for O(1) lookups.
-        let grid = SpatialGrid(atoms: atoms, cellSize: PropkaConfig.desolvationCutoff)
+        // When GPU handles the 20 Å desolvation scan, the CPU spatial grid only serves
+        // short-range (< 4 Å) queries, so 8 Å cells cut neighbor checks by ~16×.
+        let grid = SpatialGrid(atoms: atoms, cellSize: useGPU ? 8.0 : PropkaConfig.desolvationCutoff)
         let adjacency = BondAdjacency(bonds: bonds, atomCount: atoms.count)
 
         // Cystines (SG–SG disulfide) carry no titratable proton.
-        let disulfideCysteines = disulfideBondedCysteines(residues: residues, atoms: atoms, grid: grid)
+        let disulfideCysteines = disulfideBondedCysteines(
+            residues: residues, atoms: atoms, grid: grid, adjacency: adjacency
+        )
 
         var snapshots: [SiteSnapshot] = []
         snapshots.reserveCapacity(residues.count + chainBounds.count * 2)
@@ -418,32 +429,141 @@ enum Protonation {
         // before assigning pair contributions so repeated preparations agree.
         snapshots.sort(by: residueOrder)
 
-        // Precompute per-snapshot residue indices and numVolume (avoids redundant O(N) scans).
-        var snapshotResidueIndicesCache: [Int: [Int]] = [:]
-        var snapshotNumVolumeCache: [Int: Int] = [:]
+        // Precompute per-snapshot residue indices.
+        var snapshotResidueIndicesCache = [[Int]](repeating: [], count: snapshots.count)
         for (i, snapshot) in snapshots.enumerated() {
-            let indices = residueIndices(for: snapshot.key, residues: residues)
-            snapshotResidueIndicesCache[i] = indices
-            snapshotNumVolumeCache[i] = numVolume(for: snapshot.center, residueIndices: indices, atoms: atoms, grid: grid)
+            snapshotResidueIndicesCache[i] = residueIndices(for: snapshot.key, residues: residues)
+        }
+
+        // Identify structural metal sites (without computing numVolume yet so GPU can batch them too).
+        let metalIndicesAndCharges = findStructuralMetalIndices(atoms: atoms)
+
+        // Compute burial counts (numVolume) and 1/r^4 desolvation volumes on Metal GPU when available,
+        // falling back to exact CPU spatial-grid reference otherwise.
+        var snapshotNumVolumeCache = [Int](repeating: 0, count: snapshots.count)
+        var snapshotDesolvCache: [(volume: Float, buriedStrict: Int)]? = nil
+        var metalSites: [StructuralMetalSite] = []
+
+        if useGPU,
+           snapshots.count >= 16,
+           let gpu = protonationGPUContext(),
+           let batched = computeBurialAndDesolvationGPU(
+                snapshots: snapshots,
+                snapshotResidueIndices: snapshotResidueIndicesCache,
+                metalIndices: metalIndicesAndCharges.map(\.index),
+                atoms: atoms,
+                gpu: gpu
+           ) {
+            var desolvArr = [(volume: Float, buriedStrict: Int)]()
+            desolvArr.reserveCapacity(snapshots.count)
+            for i in 0..<snapshots.count {
+                snapshotNumVolumeCache[i] = Int(batched[i].buriedInclusive)
+                desolvArr.append((batched[i].desolvVolume, Int(batched[i].buriedStrict)))
+            }
+            snapshotDesolvCache = desolvArr
+            metalSites.reserveCapacity(metalIndicesAndCharges.count)
+            for (mi, item) in metalIndicesAndCharges.enumerated() {
+                let res = batched[snapshots.count + mi]
+                metalSites.append(StructuralMetalSite(
+                    index: item.index,
+                    position: atoms[item.index].position,
+                    charge: item.charge,
+                    numVolume: Int(res.buriedInclusive)
+                ))
+            }
+        } else {
+            // 4-wide NEON batched burial & desolvation across all titratable + metal sites
+            var heavyOrigToDense = [Int32](repeating: -1, count: atoms.count)
+            var ax: [Float] = [], ay: [Float] = [], az: [Float] = [], aVol: [Float] = []
+            ax.reserveCapacity(atoms.count); ay.reserveCapacity(atoms.count)
+            az.reserveCapacity(atoms.count); aVol.reserveCapacity(atoms.count)
+            for (idx, atom) in atoms.enumerated() where atom.element != .H {
+                heavyOrigToDense[idx] = Int32(ax.count)
+                ax.append(atom.position.x); ay.append(atom.position.y); az.append(atom.position.z)
+                let sym = atom.element.symbol.uppercased()
+                let aName = normalize(atom.name)
+                let vKey = (sym == "C" && aName != "CA" && aName != "C") ? "C4" : sym
+                aVol.append(PropkaConfig.vanDerWaalsVolume[vKey, default: 1.0])
+            }
+            let totalSites = snapshots.count + metalIndicesAndCharges.count
+            var sx = [Float](repeating: 0, count: totalSites)
+            var sy = [Float](repeating: 0, count: totalSites)
+            var sz = [Float](repeating: 0, count: totalSites)
+            var skipOff = [Int32](repeating: 0, count: totalSites + 1)
+            var skipAtoms: [Int32] = []
+            skipAtoms.reserveCapacity(totalSites * 12)
+            for i in 0..<snapshots.count {
+                let c = snapshots[i].center
+                sx[i] = c.x; sy[i] = c.y; sz[i] = c.z
+                skipOff[i] = Int32(skipAtoms.count)
+                for origIdx in snapshotResidueIndicesCache[i] {
+                    if origIdx >= 0 && origIdx < heavyOrigToDense.count {
+                        let dIdx = heavyOrigToDense[origIdx]
+                        if dIdx >= 0 { skipAtoms.append(dIdx) }
+                    }
+                }
+            }
+            for (mi, item) in metalIndicesAndCharges.enumerated() {
+                let si = snapshots.count + mi
+                let c = atoms[item.index].position
+                sx[si] = c.x; sy[si] = c.y; sz[si] = c.z
+                skipOff[si] = Int32(skipAtoms.count)
+                let dIdx = heavyOrigToDense[item.index]
+                if dIdx >= 0 { skipAtoms.append(dIdx) }
+            }
+            skipOff[totalSites] = Int32(skipAtoms.count)
+            if skipAtoms.isEmpty { skipAtoms.append(-1) }
+
+            var outVol = [Float](repeating: 0, count: totalSites)
+            var outBurS = [Int32](repeating: 0, count: totalSites)
+            var outBurI = [Int32](repeating: 0, count: totalSites)
+            if totalSites > 0 && !ax.isEmpty {
+                druse_neon_propka_desolv_burial(
+                    ax, ay, az, aVol, ax.count,
+                    sx, sy, sz, totalSites,
+                    skipOff, skipAtoms,
+                    PropkaConfig.desolvationCutoff,
+                    PropkaConfig.buriedCutoff,
+                    PropkaConfig.minDistance,
+                    &outVol, &outBurS, &outBurI
+                )
+            }
+            var desolvArr = [(volume: Float, buriedStrict: Int)]()
+            desolvArr.reserveCapacity(snapshots.count)
+            for i in 0..<snapshots.count {
+                snapshotNumVolumeCache[i] = Int(outBurI[i])
+                desolvArr.append((outVol[i], Int(outBurS[i])))
+            }
+            snapshotDesolvCache = desolvArr
+            metalSites.reserveCapacity(metalIndicesAndCharges.count)
+            for (mi, item) in metalIndicesAndCharges.enumerated() {
+                metalSites.append(StructuralMetalSite(
+                    index: item.index,
+                    position: atoms[item.index].position,
+                    charge: item.charge,
+                    numVolume: Int(outBurI[snapshots.count + mi])
+                ))
+            }
         }
 
         var hydrogenBondContributions: [ResidueKey: Float] = [:]
         var chargeContributions: [ResidueKey: Float] = [:]
 
+        let coulombCutSq = PropkaConfig.coulombCutoff2 * PropkaConfig.coulombCutoff2
         for i in snapshots.indices {
-            for j in snapshots.indices where j < i {
+            for j in 0..<i {
                 let lhs = snapshots[i]
                 let rhs = snapshots[j]
 
                 // PROPKA only considers group pairs whose centers lie within the Coulomb
                 // cutoff (determinants.set_determinants); this also bounds the buried
                 // COO–HIS / CYS–HIS / CYS–CYS exception shifts to nearby pairs.
-                guard simd_distance(lhs.center, rhs.center) < PropkaConfig.coulombCutoff2 else { continue }
+                guard simd_distance_squared(lhs.center, rhs.center) < coulombCutSq else { continue }
 
-                let lhsResidueIndices = snapshotResidueIndicesCache[i]!
-                let rhsResidueIndices = snapshotResidueIndicesCache[j]!
-                let lhsNumVolume = snapshotNumVolumeCache[i]!
-                let rhsNumVolume = snapshotNumVolumeCache[j]!
+                let lhsResidueIndices = snapshotResidueIndicesCache[i]
+                let rhsResidueIndices = snapshotResidueIndicesCache[j]
+                let lhsNumVolume = snapshotNumVolumeCache[i]
+                let rhsNumVolume = snapshotNumVolumeCache[j]
 
                 if let hbond = pairwiseHydrogenBondContribution(
                     lhs: lhs,
@@ -472,10 +592,29 @@ enum Protonation {
             }
         }
 
+        // Fixed positively charged structural metal ions (Zn, Ca, Mg, Fe, Mn, Cu, Co, Ni)
+        // exert Coulombic pKa shifts (lowering pKa of both nearby acids and bases).
+        if !metalSites.isEmpty {
+            for (i, snapshot) in snapshots.enumerated() {
+                let siteNumVol = snapshotNumVolumeCache[i]
+                for metal in metalSites {
+                    let distance = simd_distance(snapshot.center, metal.position)
+                    guard distance <= PropkaConfig.coulombCutoff2 else { continue }
+                    guard siteNumVol + metal.numVolume >= PropkaConfig.nmin else { continue }
+                    let pairWeight = calculatePairWeight(
+                        lhsNumVolume: siteNumVol,
+                        rhsNumVolume: metal.numVolume
+                    )
+                    let shift = -Float(metal.charge) * coulombEnergy(distance: distance, weight: pairWeight)
+                    chargeContributions[snapshot.key, default: 0] += shift
+                }
+            }
+        }
+
         if !bonds.isEmpty {
             let environment = HydrogenBondEnvironment(residues: residues, atoms: atoms)
             for (i, snapshot) in snapshots.enumerated() {
-                let snapshotResidueIndices = snapshotResidueIndicesCache[i]!
+                let snapshotResidueIndices = snapshotResidueIndicesCache[i]
                 let contribution = environmentalHydrogenBondContribution(
                     for: snapshot,
                     residueIndices: snapshotResidueIndices,
@@ -493,22 +632,29 @@ enum Protonation {
         var predictions: [ResiduePrediction] = []
         predictions.reserveCapacity(snapshots.count)
 
-        for snapshot in snapshots {
-            let residueIndices = residueIndices(for: snapshot.key, residues: residues)
-            let burial = desolvationContribution(
-                for: snapshot.center,
+        for (i, snapshot) in snapshots.enumerated() {
+            let residueIndices = snapshotResidueIndicesCache[i]
+            let precomp = snapshotDesolvCache?[i] ?? (volume: 0, buriedStrict: 0)
+            let burial = desolvationContributionFromPrecomputed(
+                volume: precomp.volume,
+                buriedHeavyAtomCount: precomp.buriedStrict,
                 chargeSign: snapshot.definition.chargeSign,
-                kind: snapshot.definition.kind,
-                residueIndices: residueIndices,
-                atoms: atoms,
-                grid: grid
+                kind: snapshot.definition.kind
             )
             let hbond = hydrogenBondContributions[snapshot.key, default: 0]
             let charge = chargeContributions[snapshot.key, default: 0]
             let shiftedPKa = snapshot.definition.modelPKa + burial + hbond + charge
+            let metalBound = metalBoundSiteAtoms(
+                for: snapshot,
+                indices: residueIndices,
+                atoms: atoms,
+                grid: grid,
+                adjacency: adjacency
+            )
             let state = determineState(
                 for: snapshot,
                 shiftedPKa: shiftedPKa,
+                metalBound: metalBound,
                 pH: pH,
                 residueIndices: residueIndices,
                 atoms: atoms,
@@ -520,7 +666,7 @@ enum Protonation {
                 residueIndices: residueIndices,
                 atoms: atoms
             )
-            let protonatedAtoms = protonatedAtomNames(
+            let hydrogens = hydrogenCounts(
                 for: snapshot,
                 state: state,
                 residueIndices: residueIndices,
@@ -541,40 +687,11 @@ enum Protonation {
                 chargeContribution: charge,
                 managedAtomNames: snapshot.definition.managedAtoms,
                 atomFormalCharges: atomFormalCharges,
-                protonatedAtoms: protonatedAtoms
+                hydrogenCounts: hydrogens, metalBoundAtoms: metalBound
             ))
         }
 
         return predictions
-    }
-
-    static func predictCharges(
-        atoms: [Atom],
-        bonds: [Bond] = [],
-        pH: Float = 7.4
-    ) -> [(atomIndex: Int, charge: Int)] {
-        let predictions = predictResidueStates(atoms: atoms, bonds: bonds, pH: pH)
-        let keyedPredictions = Dictionary(uniqueKeysWithValues: predictions.map {
-            (ResidueKey(prediction: $0), $0)
-        })
-
-        var results: [(atomIndex: Int, charge: Int)] = []
-        results.reserveCapacity(atoms.count)
-
-        for (index, atom) in atoms.enumerated() {
-            let atomName = normalize(atom.name)
-            let directKey = ResidueKey(atom: atom, residueName: normalize(atom.residueName))
-            let nTermKey = ResidueKey(atom: atom, residueName: "*N-term*")
-            let cTermKey = ResidueKey(atom: atom, residueName: "*C-term*")
-
-            for key in [directKey, nTermKey, cTermKey] {
-                guard let prediction = keyedPredictions[key], prediction.managedAtomNames.contains(atomName) else { continue }
-                results.append((atomIndex: index, charge: prediction.atomFormalCharges[atomName] ?? 0))
-                break
-            }
-        }
-
-        return results
     }
 
     static func applyProtonation(
@@ -609,7 +726,7 @@ enum Protonation {
                 return updated
             }
 
-            return atom
+            return ProteinPreparation.withMetalIonCharge(atom)
         }
     }
 
@@ -625,14 +742,16 @@ enum Protonation {
     }
 
     private static func chainTerminalBounds(from residues: [ResidueKey: [Int]]) -> [String: (first: ResiduePosition, last: ResiduePosition)] {
-        var bounds: [String: (first: ResiduePosition, last: ResiduePosition)] = [:]
-        for key in residues.keys where !key.residueName.hasPrefix("*") && key.residueName != "ACE" && key.residueName != "NME" {
-            let position = key.position
-            if let current = bounds[key.chainID] {
-                bounds[key.chainID] = (min(current.first, position), max(current.last, position))
-            } else {
-                bounds[key.chainID] = (position, position)
+        // Follow the polymer's file order within an author sequence number.
+        // Insertion codes need not increase from the N- to the C-terminus.
+        let ordered = residues.filter { $0.key.residueName != "ACE" && $0.key.residueName != "NME" }
+            .sorted { lhs, rhs in
+                if lhs.key.residueSeq != rhs.key.residueSeq { return lhs.key.residueSeq < rhs.key.residueSeq }
+                return lhs.value[0] < rhs.value[0]
             }
+        var bounds: [String: (first: ResiduePosition, last: ResiduePosition)] = [:]
+        for (key, _) in ordered {
+            bounds[key.chainID] = (bounds[key.chainID]?.first ?? key.position, key.position)
         }
         return bounds
     }
@@ -645,7 +764,7 @@ enum Protonation {
         residues.filter {
             $0.key.chainID == key.chainID &&
             $0.key.position == key.position &&
-            !$0.key.residueName.hasPrefix("*")
+            $0.key.residueName != "ACE" && $0.key.residueName != "NME"
         }.map { (key: $0.key, value: $0.value) }
     }
 
@@ -702,14 +821,15 @@ enum Protonation {
         return nil
     }
 
-    /// Maximum S–S distance for a disulfide bond (ideal 2.05 Å).
-    private static let disulfideCutoff: Float = 2.5
+    /// Maximum S–S distance for a disulfide bond, aligned with BondPerception (2 * r_cov(S) * 1.3 ≈ 2.73 Å).
+    private static let disulfideCutoff: Float = 2.73
 
-    /// Cysteines whose SG is within disulfide distance of another cysteine's SG.
+    /// Cysteines whose SG is bonded to another cysteine's SG (explicitly or within disulfideCutoff).
     private static func disulfideBondedCysteines(
         residues: [ResidueKey: [Int]],
         atoms: [Atom],
-        grid: SpatialGrid
+        grid: SpatialGrid,
+        adjacency: BondAdjacency
     ) -> Set<ResidueKey> {
         var sulfurOwners: [Int: ResidueKey] = [:]
         for (key, indices) in residues where key.residueName == "CYS" {
@@ -720,12 +840,211 @@ enum Protonation {
 
         var bonded = Set<ResidueKey>()
         for (sulfurIndex, key) in sulfurOwners {
+            if adjacency.bonded(to: sulfurIndex).contains(where: { partner in
+                sulfurOwners[partner].map { $0 != key } ?? false
+            }) {
+                bonded.insert(key)
+                continue
+            }
             let partners = grid.query(center: atoms[sulfurIndex].position, radius: disulfideCutoff, atoms: atoms)
             if partners.contains(where: { partner in sulfurOwners[partner].map { $0 != key } ?? false }) {
                 bonded.insert(key)
             }
         }
         return bonded
+    }
+
+    private struct StructuralMetalSite {
+        let index: Int
+        let position: SIMD3<Float>
+        let charge: Int
+        let numVolume: Int
+    }
+
+    private static func findStructuralMetalIndices(atoms: [Atom]) -> [(index: Int, charge: Int)] {
+        let divalentMetals: Set<Element> = [.Zn, .Ca, .Mg, .Fe, .Mn, .Cu, .Co, .Ni]
+        var result: [(index: Int, charge: Int)] = []
+        for (index, atom) in atoms.enumerated() {
+            guard divalentMetals.contains(atom.element) else { continue }
+            let charge = atom.formalCharge > 0 ? atom.formalCharge : 2
+            result.append((index: index, charge: charge))
+        }
+        return result
+    }
+
+    // MARK: - Metal GPU Burial & Desolvation
+
+    private struct ProtonationGPUContext {
+        let device: MTLDevice
+        let queue: MTLCommandQueue
+        let pipeline: MTLComputePipelineState
+    }
+
+    private static let gpuLock = NSLock()
+    private nonisolated(unsafe) static var cachedGPU: ProtonationGPUContext?
+    private nonisolated(unsafe) static var gpuInitialized = false
+
+    private static func protonationGPUContext() -> ProtonationGPUContext? {
+        gpuLock.lock()
+        defer { gpuLock.unlock() }
+        if gpuInitialized { return cachedGPU }
+        gpuInitialized = true
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue(),
+              let library = device.makeDefaultLibrary(),
+              let fn = library.makeFunction(name: "computeProtonationBurialAndDesolvation"),
+              let pipeline = try? device.makeComputePipelineState(function: fn) else {
+            return nil
+        }
+        let ctx = ProtonationGPUContext(device: device, queue: queue, pipeline: pipeline)
+        cachedGPU = ctx
+        return ctx
+    }
+
+    private static func propkaVdwVolume(for atom: Atom) -> Float {
+        switch atom.element {
+        case .C:
+            let trimmed = atom.name.trimmingCharacters(in: .whitespaces)
+            if trimmed == "CA" || trimmed == "C" || trimmed == "ca" || trimmed == "c" {
+                return 1.40
+            }
+            return 2.64
+        case .N:  return 1.06
+        case .O:  return 1.00
+        case .S:  return 1.66
+        case .F:  return 0.90
+        case .Cl: return 1.53
+        case .P:  return 1.66
+        default:  return 1.00
+        }
+    }
+
+    private static func computeBurialAndDesolvationGPU(
+        snapshots: [SiteSnapshot],
+        snapshotResidueIndices: [[Int]],
+        metalIndices: [Int],
+        atoms: [Atom],
+        gpu: ProtonationGPUContext
+    ) -> [ProtonationSiteResult]? {
+        let totalSites = snapshots.count + metalIndices.count
+        guard totalSites > 0 else { return [] }
+
+        // Stamp each site's exact residueIndices onto an atom-indexed tag array (exact match to residueSet).
+        var atomResTag = [Int32](repeating: -1, count: atoms.count)
+        var firstIdxToTag: [Int: Int32] = [:]
+        firstIdxToTag.reserveCapacity(totalSites)
+        var nextTag: Int32 = 0
+        var siteQueries = [ProtonationSiteQuery]()
+        siteQueries.reserveCapacity(totalSites)
+
+        for (i, snapshot) in snapshots.enumerated() {
+            let indices = snapshotResidueIndices[i]
+            let tag: Int32
+            if let first = indices.first {
+                if let existing = firstIdxToTag[first] {
+                    tag = existing
+                } else {
+                    tag = nextTag
+                    nextTag += 1
+                    firstIdxToTag[first] = tag
+                    for idx in indices where idx < atoms.count {
+                        atomResTag[idx] = tag
+                    }
+                }
+            } else {
+                tag = -2
+            }
+            siteQueries.append(ProtonationSiteQuery(
+                center: snapshot.center,
+                residueId: tag,
+                _pad0: 0, _pad1: 0, _pad2: 0
+            ))
+        }
+
+        for metalIdx in metalIndices {
+            let tag = nextTag
+            nextTag += 1
+            if metalIdx < atoms.count {
+                atomResTag[metalIdx] = tag
+            }
+            siteQueries.append(ProtonationSiteQuery(
+                center: atoms[metalIdx].position,
+                residueId: tag,
+                _pad0: 0, _pad1: 0, _pad2: 0
+            ))
+        }
+
+        var heavyAtoms = [ProtonationHeavyAtom]()
+        heavyAtoms.reserveCapacity(atoms.count)
+        for (idx, atom) in atoms.enumerated() where atom.element != .H {
+            heavyAtoms.append(ProtonationHeavyAtom(
+                position: atom.position,
+                vdwVolume: propkaVdwVolume(for: atom),
+                residueId: atomResTag[idx],
+                _pad0: 0, _pad1: 0, _pad2: 0
+            ))
+        }
+        guard !heavyAtoms.isEmpty else { return nil }
+
+        var params = ProtonationParams(
+            numSites: UInt32(totalSites),
+            numHeavyAtoms: UInt32(heavyAtoms.count),
+            desolvCutoffSq: PropkaConfig.desolvationCutoff * PropkaConfig.desolvationCutoff,
+            buriedCutoffSq: PropkaConfig.buriedCutoff * PropkaConfig.buriedCutoff,
+            minDistFourth: powf(PropkaConfig.minDistance, 4),
+            _pad0: 0, _pad1: 0, _pad2: 0
+        )
+
+        guard let siteBuf = gpu.device.makeBuffer(
+                bytes: &siteQueries,
+                length: totalSites * MemoryLayout<ProtonationSiteQuery>.stride,
+                options: .storageModeShared),
+              let atomBuf = gpu.device.makeBuffer(
+                bytes: &heavyAtoms,
+                length: heavyAtoms.count * MemoryLayout<ProtonationHeavyAtom>.stride,
+                options: .storageModeShared),
+              let resultBuf = gpu.device.makeBuffer(
+                length: totalSites * MemoryLayout<ProtonationSiteResult>.stride,
+                options: .storageModeShared),
+              let cmdBuf = gpu.queue.makeCommandBuffer(),
+              let enc = cmdBuf.makeComputeCommandEncoder() else {
+            return nil
+        }
+
+        enc.setComputePipelineState(gpu.pipeline)
+        enc.setBuffer(siteBuf, offset: 0, index: 0)
+        enc.setBuffer(atomBuf, offset: 0, index: 1)
+        enc.setBuffer(resultBuf, offset: 0, index: 2)
+        enc.setBytes(&params, length: MemoryLayout<ProtonationParams>.stride, index: 3)
+
+        let tgWidth = min(128, gpu.pipeline.maxTotalThreadsPerThreadgroup)
+        enc.dispatchThreadgroups(
+            MTLSize(width: totalSites, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tgWidth, height: 1, depth: 1)
+        )
+        enc.endEncoding()
+        cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
+        guard cmdBuf.status == .completed else { return nil }
+
+        let ptr = resultBuf.contents().bindMemory(to: ProtonationSiteResult.self, capacity: totalSites)
+        return Array(UnsafeBufferPointer(start: ptr, count: totalSites))
+    }
+
+    private static func desolvationContributionFromPrecomputed(
+        volume: Float,
+        buriedHeavyAtomCount: Int,
+        chargeSign: Int,
+        kind: ChemicalKind
+    ) -> Float {
+        let weight = calculateWeight(numVolume: buriedHeavyAtomCount)
+        let scaleFactor = 1.0 - (1.0 - PropkaConfig.desolvationSurfaceScalingFactor) * (1.0 - weight)
+        let volumeAfterAllowance = max(0, volume - PropkaConfig.desolvationAllowance)
+        let contribution = Float(chargeSign) * PropkaConfig.desolvationPrefactor * volumeAfterAllowance * scaleFactor
+        switch kind {
+        case .acid, .base, .histidine, .nTerminus, .cTerminus:
+            return contribution
+        }
     }
 
     /// True when the residue's `atomName` (backbone N or C) is within peptide-bond
@@ -743,65 +1062,6 @@ enum Protonation {
         let residueSet = Set(residueIndices)
         return grid.query(center: atoms[atomIndex].position, radius: 1.8, atoms: atoms).contains { other in
             !residueSet.contains(other) && atoms[other].element == partnerElement
-        }
-    }
-
-    private static func desolvationContribution(
-        for center: SIMD3<Float>,
-        chargeSign: Int,
-        kind: ChemicalKind,
-        residueIndices: [Int],
-        atoms: [Atom],
-        grid: SpatialGrid
-    ) -> Float {
-        let residueSet = Set(residueIndices)
-        let minDistanceFourth = powf(PropkaConfig.minDistance, 4)
-
-        var volume: Float = 0
-        var buriedHeavyAtomCount = 0
-
-        // Use spatial grid: query at the larger radius, then filter for both cutoffs.
-        let nearby = grid.query(center: center, radius: PropkaConfig.desolvationCutoff, atoms: atoms)
-        for index in nearby {
-            guard !residueSet.contains(index) else { continue }
-            let atom = atoms[index]
-            let distance = simd_distance(atom.position, center)
-            if distance < PropkaConfig.desolvationCutoff {
-                let symbol = atom.element.symbol.uppercased()
-                let atomName = normalize(atom.name)
-                let volumeKey = (symbol == "C" && atomName != "CA" && atomName != "C") ? "C4" : symbol
-                let dvol = PropkaConfig.vanDerWaalsVolume[volumeKey, default: 1.0]
-                let distanceFourth = max(minDistanceFourth, powf(distance, 4))
-                volume += dvol / distanceFourth
-            }
-            if distance < PropkaConfig.buriedCutoff {
-                buriedHeavyAtomCount += 1
-            }
-        }
-
-        let weight = calculateWeight(numVolume: buriedHeavyAtomCount)
-        let scaleFactor = 1.0 - (1.0 - PropkaConfig.desolvationSurfaceScalingFactor) * (1.0 - weight)
-        let volumeAfterAllowance = max(0, volume - PropkaConfig.desolvationAllowance)
-        let contribution = Float(chargeSign) * PropkaConfig.desolvationPrefactor * volumeAfterAllowance * scaleFactor
-
-        switch kind {
-        case .acid, .base, .histidine, .nTerminus, .cTerminus:
-            return contribution
-        }
-    }
-
-    private static func numVolume(
-        for center: SIMD3<Float>,
-        residueIndices: [Int],
-        atoms: [Atom],
-        grid: SpatialGrid
-    ) -> Int {
-        let residueSet = Set(residueIndices)
-        let nearby = grid.query(center: center, radius: PropkaConfig.buriedCutoff, atoms: atoms)
-        return nearby.reduce(into: 0) { count, index in
-            if !residueSet.contains(index) {
-                count += 1
-            }
         }
     }
 
@@ -914,7 +1174,8 @@ enum Protonation {
     }
 
     /// Neutral H-bonding side chains and backbone N/O positions, collected once per
-    /// prediction so the per-site environment scans do not re-derive them for every site.
+    /// prediction with a coarse spatial cell index (16 Å cells) so per-site queries
+    /// visit only local 3×3×3 cells instead of scanning all residues linearly.
     private struct HydrogenBondEnvironment {
         struct SideChain {
             let key: ResidueKey
@@ -930,12 +1191,74 @@ enum Protonation {
             let oxygen: SIMD3<Float>?
         }
 
+        private struct PointGrid {
+            let origin: SIMD3<Float>
+            let invCellSize: Float
+            let nx: Int
+            let ny: Int
+            let nz: Int
+            let cells: [[Int]]
+
+            init(positions: [SIMD3<Float>], cellSize: Float = 16.0) {
+                guard !positions.isEmpty else {
+                    self.origin = .zero; self.invCellSize = 1.0 / cellSize
+                    self.nx = 0; self.ny = 0; self.nz = 0; self.cells = []
+                    return
+                }
+                var lo = positions[0], hi = positions[0]
+                for p in positions {
+                    lo = simd_min(lo, p); hi = simd_max(hi, p)
+                }
+                let origin = lo - SIMD3<Float>(repeating: 1.0)
+                let extent = (hi - origin) + SIMD3<Float>(repeating: 1.0)
+                let inv = 1.0 / cellSize
+                let nx = max(1, Int(ceilf(extent.x * inv)))
+                let ny = max(1, Int(ceilf(extent.y * inv)))
+                let nz = max(1, Int(ceilf(extent.z * inv)))
+                var cells = [[Int]](repeating: [], count: nx * ny * nz)
+                for (i, p) in positions.enumerated() {
+                    let rel = (p - origin) * inv
+                    let cx = min(nx - 1, max(0, Int(floorf(rel.x))))
+                    let cy = min(ny - 1, max(0, Int(floorf(rel.y))))
+                    let cz = min(nz - 1, max(0, Int(floorf(rel.z))))
+                    cells[(cz * ny + cy) * nx + cx].append(i)
+                }
+                self.origin = origin; self.invCellSize = inv
+                self.nx = nx; self.ny = ny; self.nz = nz; self.cells = cells
+            }
+
+            func forEachNearby(center: SIMD3<Float>, body: (Int) -> Void) {
+                guard nx > 0 else { return }
+                let rel = (center - origin) * invCellSize
+                let cx = min(nx - 1, max(0, Int(floorf(rel.x))))
+                let cy = min(ny - 1, max(0, Int(floorf(rel.y))))
+                let cz = min(nz - 1, max(0, Int(floorf(rel.z))))
+                let x0 = max(0, cx - 1), x1 = min(nx - 1, cx + 1)
+                let y0 = max(0, cy - 1), y1 = min(ny - 1, cy + 1)
+                let z0 = max(0, cz - 1), z1 = min(nz - 1, cz + 1)
+                for gz in z0...z1 {
+                    let zOff = gz * ny
+                    for gy in y0...y1 {
+                        let yzOff = (zOff + gy) * nx
+                        for gx in x0...x1 {
+                            for idx in cells[yzOff + gx] {
+                                body(idx)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let sideChains: [SideChain]
         let backbones: [Backbone]
+        private let sideChainGrid: PointGrid
+        private let backboneGrid: PointGrid
 
         init(residues: [ResidueKey: [Int]], atoms: [Atom]) {
             var sideChains: [SideChain] = []
             var backbones: [Backbone] = []
+            var bbPositions: [SIMD3<Float>] = []
             for (key, indices) in residues {
                 // A group whose named heavy atoms are all missing has no interaction atoms.
                 if let group = Protonation.neutralHydrogenBondGroup(for: key.residueName),
@@ -956,11 +1279,25 @@ enum Protonation {
                         default: break
                         }
                     }
-                    backbones.append(Backbone(key: key, residueIndices: indices, nitrogen: nitrogen, oxygen: oxygen))
+                    if let anchor = nitrogen ?? oxygen {
+                        backbones.append(Backbone(key: key, residueIndices: indices, nitrogen: nitrogen, oxygen: oxygen))
+                        bbPositions.append(anchor)
+                    }
                 }
             }
             self.sideChains = sideChains
             self.backbones = backbones
+            // Cell size 16 Å > max prune distance (5.0 + 10.0 = 15.0 Å for sidechains, 4.0 + 8.0 + ~3.5 N-O offset = 15.5 Å for backbones).
+            self.sideChainGrid = PointGrid(positions: sideChains.map(\.center), cellSize: 16.0)
+            self.backboneGrid = PointGrid(positions: bbPositions, cellSize: 16.0)
+        }
+
+        func forEachNearbySideChain(center: SIMD3<Float>, body: (SideChain) -> Void) {
+            sideChainGrid.forEachNearby(center: center) { body(sideChains[$0]) }
+        }
+
+        func forEachNearbyBackbone(center: SIMD3<Float>, body: (Backbone) -> Void) {
+            backboneGrid.forEachNearby(center: center) { body(backbones[$0]) }
         }
     }
 
@@ -977,7 +1314,7 @@ enum Protonation {
         // Precompute snapshot interaction atoms per unique group type to avoid recomputation.
         var snapshotAtomsCache: [String: [InteractionAtom]] = [:]
 
-        for sideChain in environment.sideChains {
+        environment.forEachNearbySideChain(center: snapshot.center) { sideChain in
             let environmentGroup = sideChain.group
             let environmentResidueIndices = sideChain.residueIndices
             guard sideChain.key != snapshot.key,
@@ -985,13 +1322,13 @@ enum Protonation {
                     lhsType: snapshot.definition.groupType,
                     rhsType: environmentGroup.groupType
                   ) else {
-                continue
+                return
             }
 
             // Early distance pruning: skip residues whose centers are too far apart.
             // Max cutoff across all pair types is ~5 Å; residue atoms are typically within ~5 Å of center.
             if simd_distance(snapshot.center, sideChain.center) > cutoffs.y + 10.0 {
-                continue
+                return
             }
 
             let snapshotAtoms = snapshotAtomsCache[environmentGroup.groupType] ?? {
@@ -1115,14 +1452,14 @@ enum Protonation {
             // Distance threshold for early pruning: cutoff + margin for atom offset from center.
             let bbNHPruneDistance = parameters.cutoffs.y + 8.0
 
-            for backbone in environment.backbones {
+            environment.forEachNearbyBackbone(center: snapshot.center) { backbone in
                 let backboneResidueIndices = backbone.residueIndices
                 // Early distance pruning using backbone N position (no N, no interaction atoms).
                 guard backbone.key != snapshot.key,
                       backbone.key.residueName != "PRO",
                       let nitrogen = backbone.nitrogen,
                       simd_distance(snapshot.center, nitrogen) <= bbNHPruneDistance else {
-                    continue
+                    return
                 }
 
                 let backboneAtoms = interactionAtoms(
@@ -1140,7 +1477,7 @@ enum Protonation {
                     rhsAtoms: backboneAtoms,
                     rhsGroupType: backboneGroup.groupType
                 ), interaction.distance < parameters.cutoffs.y else {
-                    continue
+                    return
                 }
 
                 contribution += Float(snapshot.definition.chargeSign) * hydrogenBondEnergy(
@@ -1173,13 +1510,13 @@ enum Protonation {
 
             let bbCOPruneDistance = parameters.cutoffs.y + 8.0
 
-            for backbone in environment.backbones {
+            environment.forEachNearbyBackbone(center: snapshot.center) { backbone in
                 let backboneResidueIndices = backbone.residueIndices
                 // Early distance pruning using backbone O position (no O, no interaction atoms).
                 guard backbone.key != snapshot.key,
                       let oxygen = backbone.oxygen,
                       simd_distance(snapshot.center, oxygen) <= bbCOPruneDistance else {
-                    continue
+                    return
                 }
 
                 let backboneAtoms = interactionAtoms(
@@ -1197,7 +1534,7 @@ enum Protonation {
                     rhsAtoms: backboneAtoms,
                     rhsGroupType: backboneGroup.groupType
                 ), interaction.distance < parameters.cutoffs.y else {
-                    continue
+                    return
                 }
 
                 contribution += Float(snapshot.definition.chargeSign) * hydrogenBondEnergy(
@@ -1343,18 +1680,34 @@ enum Protonation {
             ) * (1 + pairWeight)
         }
 
-        if pairTypes == Set(["COO", "HIS"]),
-           isBuriedInteraction(lhsNumVolume: lhsNumVolume, rhsNumVolume: rhsNumVolume) {
-            return PropkaConfig.cooHisException
-        }
-
-        if pairTypes == Set(["CYS", "HIS"]),
-           isBuriedInteraction(lhsNumVolume: lhsNumVolume, rhsNumVolume: rhsNumVolume) {
-            return PropkaConfig.cysHisException
-        }
-
-        if pairTypes == Set(["CYS", "CYS"]),
-           isBuriedInteraction(lhsNumVolume: lhsNumVolume, rhsNumVolume: rhsNumVolume) {
+        if pairTypes == Set(["COO", "HIS"]) || pairTypes == Set(["CYS", "HIS"]) || pairTypes == Set(["CYS", "CYS"]) {
+            guard isBuriedInteraction(lhsNumVolume: lhsNumVolume, rhsNumVolume: rhsNumVolume) else {
+                return nil
+            }
+            let lhsAtoms = interactionAtoms(
+                for: lhs,
+                residueIndices: lhsResidueIndices,
+                atoms: atoms,
+                bonds: bonds,
+                interactingWith: rhs.definition.groupType,
+                adjacency: adjacency
+            )
+            let rhsAtoms = interactionAtoms(
+                for: rhs,
+                residueIndices: rhsResidueIndices,
+                atoms: atoms,
+                bonds: bonds,
+                interactingWith: lhs.definition.groupType,
+                adjacency: adjacency
+            )
+            guard let interaction = bestInteraction(
+                lhsAtoms: lhsAtoms, lhsGroupType: lhs.definition.groupType,
+                rhsAtoms: rhsAtoms, rhsGroupType: rhs.definition.groupType
+            ), interaction.distance < cutoffs.y else {
+                return nil
+            }
+            if pairTypes == Set(["COO", "HIS"]) { return PropkaConfig.cooHisException }
+            if pairTypes == Set(["CYS", "HIS"]) { return PropkaConfig.cysHisException }
             return PropkaConfig.cysCysException
         }
 
@@ -1485,20 +1838,23 @@ enum Protonation {
             let atomName = normalize(atoms[residueIndex].name)
             guard heavyAtomNames.contains(atomName) else { continue }
 
-            result.append(InteractionAtom(
-                identifier: "atom:\(residueIndex)",
-                position: atoms[residueIndex].position,
-                element: atoms[residueIndex].element,
-                bondedHeavyPosition: nil
-            ))
-
-            guard hydrogenParentNames.contains(atomName) else { continue }
-            result.append(contentsOf: donorHydrogenInteractionAtoms(
-                for: residueIndex,
-                atoms: atoms,
-                bonds: bonds,
-                adjacency: adjacency
-            ))
+            if hydrogenParentNames.contains(atomName) {
+                // For angular donors (HIS, ARG, AMD, TRP, BBN), emit donor H atoms ONLY
+                // so the parent heavy N cannot steal bestInteraction and zero out angleFactor.
+                result.append(contentsOf: donorHydrogenInteractionAtoms(
+                    for: residueIndex,
+                    atoms: atoms,
+                    bonds: bonds,
+                    adjacency: adjacency
+                ))
+            } else {
+                result.append(InteractionAtom(
+                    identifier: "atom:\(residueIndex)",
+                    position: atoms[residueIndex].position,
+                    element: atoms[residueIndex].element,
+                    bondedHeavyPosition: nil
+                ))
+            }
         }
 
         return result
@@ -1570,10 +1926,36 @@ enum Protonation {
         }
 
         let donorAtom = atoms[donorAtomIndex]
-        let neighborPositions = bondedIndices.compactMap { bondedIndex -> SIMD3<Float>? in
-            atoms[bondedIndex].element == .H ? nil : atoms[bondedIndex].position
-        }
+        let heavyNeighborIndices = bondedIndices.filter { atoms[$0].element != .H }
+        let neighborPositions = heavyNeighborIndices.map { atoms[$0].position }
         let bondLength = PropkaConfig.protonBondLengths[donorAtom.element.symbol.uppercased(), default: 1.01]
+
+        // Planar sp2 NH2 donors (ASN ND2, GLN NE2, ARG NH1/NH2) have 1 heavy neighbor:
+        // place TWO virtual hydrogens at 120° in the sp2 plane defined by the parent heavy atom's neighbor.
+        if donorAtom.element == .N && heavyNeighborIndices.count == 1 {
+            let parentIdx = heavyNeighborIndices[0]
+            let parentPos = atoms[parentIdx].position
+            let parentNeighbors = adjacency?.bonded(to: parentIdx) ?? bondedAtomIndices(of: parentIdx, bonds: bonds)
+            let planeRefPos = parentNeighbors
+                .first(where: { $0 != donorAtomIndex && atoms[$0].element != .H })
+                .map { atoms[$0].position }
+
+            let positions = placePlanarSP2VirtualHydrogens(
+                on: donorAtom.position,
+                parent: parentPos,
+                planeReference: planeRefPos,
+                distance: bondLength
+            )
+            return positions.enumerated().map { idx, pos in
+                InteractionAtom(
+                    identifier: "virtual-hydrogen:\(donorAtomIndex):\(idx)",
+                    position: pos,
+                    element: .H,
+                    bondedHeavyPosition: donorAtom.position
+                )
+            }
+        }
+
         let position = placeVirtualHydrogen(on: donorAtom.position, awayFrom: neighborPositions, distance: bondLength)
         return [InteractionAtom(
             identifier: "virtual-hydrogen:\(donorAtomIndex)",
@@ -1581,6 +1963,39 @@ enum Protonation {
             element: .H,
             bondedHeavyPosition: donorAtom.position
         )]
+    }
+
+    /// Places two planar sp2 hydrogens at 120° from the parent–center bond (60° off the outward
+    /// bond extension, lying in the plane defined by `planeReference`–`parent`–`center`).
+    private static func placePlanarSP2VirtualHydrogens(
+        on center: SIMD3<Float>,
+        parent: SIMD3<Float>,
+        planeReference: SIMD3<Float>?,
+        distance: Float
+    ) -> [SIMD3<Float>] {
+        let axisRaw = center - parent
+        let axisLen = simd_length(axisRaw)
+        guard axisLen > 1e-6 else {
+            return [center + SIMD3<Float>(0, distance, 0)]
+        }
+        let u = axisRaw / axisLen
+
+        var perp = SIMD3<Float>.zero
+        if let ref = planeReference {
+            let toRef = ref - parent
+            perp = toRef - simd_dot(toRef, u) * u
+        }
+        if simd_length(perp) < 1e-5 {
+            let basis = abs(u.x) < 0.9 ? SIMD3<Float>(1, 0, 0) : SIMD3<Float>(0, 1, 0)
+            perp = simd_cross(u, basis)
+        }
+        let v = simd_normalize(perp)
+
+        let cos60: Float = 0.5
+        let sin60: Float = 0.8660254
+        let dir1 = simd_normalize(u * cos60 + v * sin60)
+        let dir2 = simd_normalize(u * cos60 - v * sin60)
+        return [center + dir1 * distance, center + dir2 * distance]
     }
 
     private static func bondedAtomIndices(of atomIndex: Int, bonds: [Bond]) -> [Int] {
@@ -1750,9 +2165,76 @@ enum Protonation {
         return abs(PropkaConfig.pKaScaling1 / (dielectric * adjustedDistance) * scale)
     }
 
+    /// First-shell metal-coordinating donor atoms for HIS (ND1/NE2), CYS (SG thiolate),
+    /// and ASP/GLU (OD1/OD2, OE1/OE2 carboxylates).
+    private static func metalBoundSiteAtoms(
+        for snapshot: SiteSnapshot,
+        indices: [Int],
+        atoms: [Atom],
+        grid: SpatialGrid,
+        adjacency: BondAdjacency
+    ) -> Set<String> {
+        switch snapshot.definition.residueName {
+        case "HIS":
+            return metalBoundRingNitrogens(indices: indices, atoms: atoms, grid: grid, adjacency: adjacency)
+        case "CYS", "ASP", "GLU":
+            let metals: Set<Element> = [.Zn, .Cu, .Ni, .Co, .Fe, .Mn, .Mg, .Ca]
+            let targetNames = Set(snapshot.definition.siteAtoms.map(normalize))
+            var donors = Set<String>()
+            for index in indices {
+                let atom = atoms[index]
+                let name = normalize(atom.name)
+                guard targetNames.contains(name) else { continue }
+                if adjacency.bonded(to: index).contains(where: { metals.contains(atoms[$0].element) }) ||
+                    grid.query(center: atom.position, radius: 3.0, atoms: atoms).contains(where: { other in
+                        let metal = atoms[other]
+                        guard metals.contains(metal.element) else { return false }
+                        let cutoff = atom.element.covalentRadius + metal.element.covalentRadius + 0.45
+                        let distance = simd_distance(atom.position, metal.position)
+                        return distance > 0 && distance <= cutoff
+                    }) {
+                    donors.insert(name)
+                }
+            }
+            return donors
+        default:
+            return Set<String>()
+        }
+    }
+
+    /// First-shell imidazole donors. Explicit connectivity takes precedence; most PDB
+    /// receptors omit coordinate bonds, so also accept short metal–N contacts.
+    private static func metalBoundRingNitrogens(
+        indices: [Int], atoms: [Atom], grid: SpatialGrid, adjacency: BondAdjacency
+    ) -> Set<String> {
+        let metals: Set<Element> = [.Zn, .Cu, .Ni, .Co, .Fe, .Mn, .Mg, .Ca]
+        var donors = Set<String>()
+        for index in indices {
+            let atom = atoms[index]
+            let name = normalize(atom.name)
+            guard atom.element == .N, name == "ND1" || name == "NE2" else { continue }
+            let direction = ringLonePairDirection(at: atom, residueIndices: indices, atoms: atoms)
+            if adjacency.bonded(to: index).contains(where: { metals.contains(atoms[$0].element) }) ||
+                grid.query(center: atom.position, radius: 3, atoms: atoms).contains(where: { other in
+                    let metal = atoms[other]
+                    let cutoff = atom.element.covalentRadius + metal.element.covalentRadius + 0.45
+                    guard metals.contains(metal.element) else { return false }
+                    let offset = metal.position - atom.position
+                    let distance = simd_length(offset)
+                    guard distance > 0, distance <= cutoff else { return false }
+                    // Allow distorted coordination within 60° of the sp2 lone pair.
+                    return direction.map { simd_dot($0, offset) >= 0.5 * distance } ?? true
+                }) {
+                donors.insert(name)
+            }
+        }
+        return donors
+    }
+
     private static func determineState(
         for snapshot: SiteSnapshot,
         shiftedPKa: Float,
+        metalBound: Set<String>,
         pH: Float,
         residueIndices: [Int],
         atoms: [Atom],
@@ -1760,10 +2242,15 @@ enum Protonation {
     ) -> StateKind {
         switch snapshot.definition.kind {
         case .acid, .cTerminus:
+            // Metal-coordinating CYS (thiolate) and ASP/GLU (carboxylate) stay deprotonated.
+            if !metalBound.isEmpty { return .deprotonated }
             return shiftedPKa > pH ? .protonated : .deprotonated
         case .base, .nTerminus:
             return shiftedPKa > pH ? .protonated : .deprotonated
         case .histidine:
+            if metalBound.count == 2 { return .histidinate }
+            if metalBound.contains("ND1") { return .histidineEpsilon }
+            if metalBound.contains("NE2") { return .histidineDelta }
             if shiftedPKa > pH {
                 return .histidineDoublyProtonated
             }
@@ -1791,6 +2278,16 @@ enum Protonation {
         "NE2": ["CE1", "CD2"]
     ]
 
+    private static func ringLonePairDirection(at site: Atom, residueIndices: [Int], atoms: [Atom]) -> SIMD3<Float>? {
+        let neighbors = hisRingNeighbors[normalize(site.name), default: []].compactMap { name in
+            residueIndices.first { normalize(atoms[$0].name) == name }.map { atoms[$0].position }
+        }
+        guard neighbors.count == 2 else { return nil }
+        let outward = site.position - (neighbors[0] + neighbors[1]) * 0.5
+        let length = simd_length(outward)
+        return length > 1e-6 ? outward / length : nil
+    }
+
     private static func histidineTautomerScore(
         atomName: String,
         residueIndices: [Int],
@@ -1803,26 +2300,7 @@ enum Protonation {
         let site = atoms[siteIndex]
         let residueSet = Set(residueIndices)
 
-        // Compute the approximate N-H direction (away from the ring center).
-        // This is: normalize(N_pos - midpoint(neighbor1, neighbor2))
-        let neighborNames = hisRingNeighbors[atomName] ?? []
-        let neighborPositions: [SIMD3<Float>] = neighborNames.compactMap { name in
-            guard let idx = residueIndices.first(where: { normalize(atoms[$0].name) == name }) else {
-                return nil
-            }
-            return atoms[idx].position
-        }
-
-        // If we can't find both ring neighbors, fall back to distance-only scoring.
-        let hDirection: SIMD3<Float>?
-        if neighborPositions.count == 2 {
-            let midpoint = (neighborPositions[0] + neighborPositions[1]) * 0.5
-            let raw = site.position - midpoint
-            let len = simd_length(raw)
-            hDirection = len > 1e-6 ? raw / len : nil
-        } else {
-            hDirection = nil
-        }
+        let hDirection = ringLonePairDirection(at: site, residueIndices: residueIndices, atoms: atoms)
 
         // The grid indexes heavy atoms only, matching the hydrogen exclusion below.
         return grid.query(center: site.position, radius: 3.5, atoms: atoms).reduce(Float.zero) { partial, otherIndex in
@@ -1881,11 +2359,12 @@ enum Protonation {
         case "TYR":
             return state == .deprotonated ? ["OH": -1] : [:]
         case "HIS":
+            if state == .histidinate { return ["ND1": -1] }
             return state == .histidineDoublyProtonated ? ["ND1": 1] : [:]
         case "LYS":
             return state == .protonated ? ["NZ": 1] : [:]
         case "ARG":
-            return state == .protonated ? ["NH1": 1] : [:]
+            return state == .protonated ? ["NH2": 1] : [:]
         case "*N-term*":
             return state == .protonated ? ["N": 1] : [:]
         case "*C-term*":
@@ -1895,44 +2374,45 @@ enum Protonation {
         }
     }
 
-    private static func protonatedAtomNames(
+    private static func hydrogenCounts(
         for snapshot: SiteSnapshot,
         state: StateKind,
         residueIndices: [Int],
         atoms: [Atom]
-    ) -> Set<String> {
+    ) -> [String: Int] {
         let atomNames = Set(residueIndices.map { normalize(atoms[$0].name) })
 
         switch snapshot.definition.residueName {
         case "ASP":
-            return state == .protonated ? [selectAvailableAtom(["OD2", "OD1"], available: atomNames)] : []
+            return state == .protonated ? [selectAvailableAtom(["OD2", "OD1"], available: atomNames): 1] : [:]
         case "GLU":
-            return state == .protonated ? [selectAvailableAtom(["OE2", "OE1"], available: atomNames)] : []
+            return state == .protonated ? [selectAvailableAtom(["OE2", "OE1"], available: atomNames): 1] : [:]
         case "CYS":
-            return state == .protonated ? ["SG"] : []
+            return state == .protonated ? ["SG": 1] : [:]
         case "TYR":
-            return state == .protonated ? ["OH"] : []
+            return state == .protonated ? ["OH": 1] : [:]
         case "HIS":
             switch state {
             case .histidineDelta:
-                return ["ND1"]
+                return ["ND1": 1]
             case .histidineEpsilon:
-                return ["NE2"]
+                return ["NE2": 1]
             case .histidineDoublyProtonated:
-                return ["ND1", "NE2"]
+                return ["ND1": 1, "NE2": 1]
             default:
-                return []
+                return [:]
             }
         case "LYS":
-            return state == .protonated ? ["NZ"] : []
+            return ["NZ": state == .protonated ? 3 : 2]
         case "ARG":
-            return state == .protonated ? ["NE", "NH1", "NH2"] : []
+            return ["NE": 1, "NH1": 2, "NH2": state == .protonated ? 2 : 1]
         case "*N-term*":
-            return state == .protonated ? ["N"] : []
+            let neutralCount = residueIndices.contains { atoms[$0].residueName == "PRO" } ? 1 : 2
+            return ["N": neutralCount + (state == .protonated ? 1 : 0)]
         case "*C-term*":
-            return state == .protonated ? [selectAvailableAtom(["OXT", "O"], available: atomNames)] : []
+            return state == .protonated ? [selectAvailableAtom(["OXT", "O"], available: atomNames): 1] : [:]
         default:
-            return []
+            return [:]
         }
     }
 

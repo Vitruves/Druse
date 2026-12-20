@@ -39,7 +39,7 @@ enum LigandPrepMode: String, CaseIterable, Sendable {
     /// Full protomer × tautomer × conformer ensemble at the target pH; every chemical form
     /// becomes its own dockable entry inserted after the (unchanged) source entry.
     case enumerate
-    /// Same ensemble pipeline limited to one protomer and one tautomer: the entry is updated
+    /// Same ensemble search as enumeration: the entry is updated
     /// in place with its most populated form at the target pH and that form's conformers.
     case dominant
     /// Plain RDKit preparation without pH handling: hydrogens, MMFF94 minimisation and
@@ -55,11 +55,21 @@ enum LigandPrepMode: String, CaseIterable, Sendable {
     }
 }
 
+/// Controls stereoisomer expansion (unassigned chiral centers & E/Z bonds) during ligand preparation.
+enum StereoPrepMode: String, CaseIterable, Sendable, Hashable {
+    case unassigned
+    case all
+    case off
+
+    var consoleName: String { rawValue }
+    init?(consoleName: String) { self.init(rawValue: consoleName.lowercased()) }
+}
+
 /// Every tunable parameter of the ligand-preparation pipelines.
 ///
 /// One value is shared by the Ligand Database window (Enumerate sheet) and the console
 /// (`ligand prep set`), so a setting changed in one place applies to the next run in the other.
-struct LigandPrepSettings: Sendable, Equatable {
+struct LigandPrepSettings: Sendable, Equatable, Hashable {
     /// Target pH for protonation states and Henderson–Hasselbalch populations.
     var pH = 7.4
     var pkaMethod: PKaMethod = .gnn
@@ -75,6 +85,11 @@ struct LigandPrepSettings: Sendable, Equatable {
     var minPopulationPercent = 1.0
     /// Boltzmann temperature (K) for form populations.
     var temperature = 298.15
+    /// Stereoisomer enumeration mode (Jalon 4B) and maximum isomers per molecule.
+    var stereoMode: StereoPrepMode = .unassigned
+    var maxStereoisomers = 16
+    /// Conformer budget used when a macrocycle ring (≥ 10 atoms) is present.
+    var macrocycleConformers = 50
     /// Basic pipeline switches (the ensemble pipelines always add H, minimise and charge).
     var addHydrogens = true
     var minimize = true
@@ -89,6 +104,8 @@ struct LigandPrepSettings: Sendable, Equatable {
     static let conformersRange: ClosedRange<Int> = 1...500
     static let minPopulationRange: ClosedRange<Double> = 0...100
     static let temperatureRange: ClosedRange<Double> = 100...1000
+    static let maxStereoisomersRange: ClosedRange<Int> = 1...128
+    static let macrocycleConformersRange: ClosedRange<Int> = 1...500
 }
 
 // MARK: - Results
@@ -168,7 +185,11 @@ final class LigandPreparationService {
         runTask?.cancel()
         generation += 1
         let runGeneration = generation
-        let toProcess = entries.filter { !$0.originalSMILES.isEmpty || !$0.name.isEmpty }
+        let sourceIDs = Set(entries.filter { !$0.isEnumerated }.map(\.id))
+        let toProcess = entries.filter { entry in
+            if let parent = entry.parentID, sourceIDs.contains(parent) { return false }
+            return !entry.originalSMILES.isEmpty || !entry.name.isEmpty
+        }
         let runSettings = override ?? settings
 
         isRunning = !toProcess.isEmpty
@@ -217,9 +238,51 @@ final class LigandPreparationService {
     private enum Computation: Sendable {
         case basic(MoleculeData, LigandDescriptors?, swappedNameAndSMILES: Bool)
         /// Generated forms (empty on failure, with `error` set), most stable first.
-        case ensemble([ChemicalForm], error: String, pka: [PKaGNNPredictor.SitePrediction])
+        case ensemble(
+            [ChemicalForm],
+            error: String,
+            pka: [PKaGNNPredictor.SitePrediction],
+            pkaSites: [PredictedPKaSite],
+            parentDescriptors: LigandDescriptors?,
+            formDescriptors: [String: LigandDescriptors]
+        )
         case failed(String)
     }
+
+    /// Key for the lightweight in-memory preparation cache (bypassed when a 3D crystal template is present).
+    private struct PrepCacheKey: Hashable, Sendable {
+        let smiles: String
+        let mode: LigandPrepMode
+        let settings: LigandPrepSettings
+    }
+
+    private final class PrepCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [PrepCacheKey: Computation] = [:]
+        private var order: [PrepCacheKey] = []
+        private let capacity = 512
+
+        func get(_ key: PrepCacheKey) -> Computation? {
+            lock.lock()
+            defer { lock.unlock() }
+            return entries[key]
+        }
+
+        func set(_ key: PrepCacheKey, value: Computation) {
+            lock.lock()
+            defer { lock.unlock() }
+            if entries[key] == nil {
+                order.append(key)
+                if order.count > capacity {
+                    let evicted = order.removeFirst()
+                    entries.removeValue(forKey: evicted)
+                }
+            }
+            entries[key] = value
+        }
+    }
+
+    private nonisolated static let prepCache = PrepCache()
 
     /// One ligand's computation with the entry it was computed for and the time it took.
     private struct Outcome: Sendable {
@@ -228,7 +291,7 @@ final class LigandPreparationService {
         let seconds: Double
     }
 
-    /// Prepares every entry with bounded parallelism, writing each result as it arrives.
+    /// Prepares every entry with bounded parallelism, batching database writes via `storePreparations`.
     private func run(
         _ entries: [LigandEntry],
         mode: LigandPrepMode,
@@ -242,14 +305,69 @@ final class LigandPreparationService {
         let verb = mode == .enumerate ? "Enumerating" : "Preparing"
         let maxConcurrency = max(AppSettings.shared.maxConcurrentTasks, 1)
 
-        func handle(_ outcome: Outcome) {
-            let result = apply(outcome, mode: mode, settings: settings)
-            results.append(result)
-            if generation == runGeneration {
-                progress = (results.count, entries.count)
-                message = "\(verb) \(results.count)/\(entries.count): \(outcome.entry.name)"
+        // Pre-compute MicrostateGPS thermodynamic pKa & microstate ensembles in a single GPU batch.
+        let batchMicroMap: [String: PKaGNNPredictor.MoleculePKaResult]
+        if mode != .basic && settings.pkaMethod == .gnn && entries.count > 1 && PKaGNNPredictor.isAvailable {
+            var uniqueSMILES: [String] = []
+            var seen = Set<String>()
+            for entry in entries {
+                let smi = entry.originalSMILES.isEmpty ? entry.name : entry.originalSMILES
+                let cacheKey = PrepCacheKey(smiles: smi, mode: mode, settings: settings)
+                let hasTemplate = Self.experimentalTemplate(of: entry) != nil
+                if !hasTemplate, Self.prepCache.get(cacheKey) != nil { continue }
+                if !smi.isEmpty, seen.insert(smi).inserted {
+                    uniqueSMILES.append(smi)
+                }
             }
-            onItem?(result, results.count)
+            if !uniqueSMILES.isEmpty {
+                let targetPH = settings.pH
+                batchMicroMap = await Task.detached(priority: .userInitiated) {
+                    let predicted = PKaGNNPredictor.predictMicrostatesBatch(smiles: uniqueSMILES, pH: targetPH)
+                    var map: [String: PKaGNNPredictor.MoleculePKaResult] = [:]
+                    map.reserveCapacity(uniqueSMILES.count)
+                    for (smi, res) in zip(uniqueSMILES, predicted) {
+                        if let res { map[smi] = res }
+                    }
+                    return map
+                }.value
+            } else {
+                batchMicroMap = [:]
+            }
+        } else {
+            batchMicroMap = [:]
+        }
+
+        // Batch database mutations to avoid N individual didSet / save / UI refresh cycles.
+        let flushThreshold = entries.count <= 4 ? 1 : min(max(entries.count / 16, 4), 24)
+        var pendingWrites: [(source: LigandEntry, forms: [LigandEntry])] = []
+        var pendingCallbacks: [(LigandPrepItemResult, Int)] = []
+
+        func flushPending() {
+            if !pendingWrites.isEmpty {
+                database.storePreparations(pendingWrites)
+                pendingWrites.removeAll(keepingCapacity: true)
+            }
+            if !pendingCallbacks.isEmpty {
+                for (res, count) in pendingCallbacks {
+                    onItem?(res, count)
+                }
+                pendingCallbacks.removeAll(keepingCapacity: true)
+            }
+        }
+
+        func handle(_ outcome: Outcome) {
+            guard !Task.isCancelled, generation == runGeneration else { return }
+            let (result, write) = prepareApply(outcome, mode: mode, settings: settings)
+            if let write {
+                pendingWrites.append(write)
+            }
+            results.append(result)
+            progress = (results.count, entries.count)
+            message = "\(verb) \(results.count)/\(entries.count): \(outcome.entry.name)"
+            pendingCallbacks.append((result, results.count))
+            if pendingWrites.count >= flushThreshold {
+                flushPending()
+            }
         }
 
         await withTaskGroup(of: Outcome?.self) { group in
@@ -259,10 +377,12 @@ final class LigandPreparationService {
                     handle(outcome)
                 }
                 guard !Task.isCancelled else { break }
+                let smi = entry.originalSMILES.isEmpty ? entry.name : entry.originalSMILES
+                let precomputedMicro = batchMicroMap[smi]
                 group.addTask {
                     guard !Task.isCancelled else { return nil }
                     return await Task.detached(priority: .userInitiated) {
-                        Self.compute(entry, mode: mode, settings: settings)
+                        Self.compute(entry, mode: mode, settings: settings, precomputedMicro: precomputedMicro)
                     }.value
                 }
                 enqueued += 1
@@ -274,6 +394,8 @@ final class LigandPreparationService {
             }
         }
 
+        flushPending()
+
         let elapsed = clock.now - start
         return LigandPrepReport(
             mode: mode, requested: entries.count, results: results,
@@ -282,46 +404,198 @@ final class LigandPreparationService {
         )
     }
 
-    /// The RDKit / C++ / pKa-GNN work for one ligand. Runs off the main actor.
-    private nonisolated static func compute(_ entry: LigandEntry, mode: LigandPrepMode,
-                                            settings: LigandPrepSettings) -> Outcome {
+    /// The RDKit / C++ / MicrostateGPS pKa work for one ligand. Runs off the main actor.
+    private nonisolated static func compute(
+        _ entry: LigandEntry,
+        mode: LigandPrepMode,
+        settings: LigandPrepSettings,
+        precomputedMicro: PKaGNNPredictor.MoleculePKaResult? = nil
+    ) -> Outcome {
         let clock = ContinuousClock()
         let start = clock.now
+        let template = experimentalTemplate(of: entry)
+        let cacheSMILES = entry.originalSMILES.isEmpty ? entry.name : entry.originalSMILES
+        let cacheKey = PrepCacheKey(smiles: cacheSMILES, mode: mode, settings: settings)
+
+        if template == nil, let cached = prepCache.get(cacheKey) {
+            let elapsed = clock.now - start
+            return Outcome(entry: entry, computation: cached,
+                           seconds: Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18)
+        }
+
         let computation: Computation
         switch mode {
         case .basic:
-            computation = computeBasic(entry, settings: settings)
+            computation = computeBasic(entry, settings: settings, template: template)
         case .dominant, .enumerate:
-            let smiles = entry.originalSMILES.isEmpty ? entry.name : entry.originalSMILES
-            let predictions = settings.pkaMethod == .gnn ? PKaGNNPredictor.predict(smiles: smiles) : []
+            let smiles = cacheSMILES
+            let microResult: PKaGNNPredictor.MoleculePKaResult?
+            if settings.pkaMethod == .gnn && PKaGNNPredictor.isAvailable {
+                microResult = precomputedMicro ?? PKaGNNPredictor.predictMicrostates(smiles: smiles, pH: settings.pH)
+            } else {
+                microResult = nil
+            }
+            let predictions = microResult?.sitePredictions ?? []
+
+            // Build persisted [PredictedPKaSite] labels off the main actor.
+            let smartsSites = RDKitBridge.detectIonizableSites(smiles: smiles)
+            let smartsLabelByAtom = Dictionary(uniqueKeysWithValues: smartsSites.map { ($0.atomIdx, $0.groupName) })
+            let pkaSites: [PredictedPKaSite]
+            if let microResult {
+                var built: [PredictedPKaSite] = []
+                for tr in microResult.transitions where tr.inWaterWindow {
+                    let atomIdx = tr.siteAtomIdx ?? -1
+                    let isAcid = tr.fromLevel <= 0
+                    let lbl = (atomIdx >= 0 ? smartsLabelByAtom[atomIdx] : nil) ?? "\(tr.label) (Q \(tr.fromCharge)→\(tr.toCharge))"
+                    built.append(PredictedPKaSite(atomIndex: max(atomIdx, 0), pKa: tr.pKa, isAcid: isAcid, label: lbl))
+                }
+                pkaSites = built
+            } else {
+                pkaSites = smartsSites.map { s in
+                    PredictedPKaSite(atomIndex: s.atomIdx, pKa: s.defaultPKa, isAcid: s.isAcid, label: s.groupName)
+                }
+            }
+
             let isDominant = mode == .dominant
-            let minPopulation = settings.minPopulationPercent / 100
-            // With no population floor every site is enumerated regardless of its pKa.
+            let minPopulation = settings.minPopulationPercent / 100.0
             let pkaThreshold = !isDominant && minPopulation <= 0 ? 100.0 : settings.pkaThreshold
-            let result = RDKitBridge.prepareEnsembleWithSites(
-                smiles: smiles, name: entry.name,
-                pH: settings.pH, pkaThreshold: pkaThreshold,
-                maxTautomers: isDominant ? 1 : settings.maxTautomers,
-                maxProtomers: isDominant ? 1 : settings.maxProtomers,
-                energyCutoff: settings.energyCutoff, conformersPerForm: settings.conformersPerForm,
-                temperature: settings.temperature,
-                sites: predictions
-            )
-            let forms = result.success ? RDKitBridge.ensembleResultToForms(result) : []
-            let template = experimentalTemplate(of: entry)
-            computation = .ensemble(
-                forms.map { form in
-                    // Ensemble members are always minimised and Gasteiger-charged.
-                    guard let template, let placed = onTemplate(template, atoms: form.atoms, bonds: form.bonds, name: entry.name,
-                                                                minimize: true, computeCharges: true) else { return form }
+            let requestedConformers = template != nil ? 0 : settings.conformersPerForm
+
+            let isomerSMILESList: [String]
+            if !isDominant && settings.stereoMode != .off && template == nil {
+                isomerSMILESList = RDKitBridge.enumerateStereoisomers(
+                    smiles: smiles,
+                    onlyUnassigned: settings.stereoMode == .unassigned,
+                    maxIsomers: settings.maxStereoisomers
+                )
+            } else {
+                isomerSMILESList = [smiles]
+            }
+
+            var formDescriptors: [String: LigandDescriptors] = [:]
+            var rawForms: [ChemicalForm] = []
+            var lastError: String? = nil
+
+            for (isoIdx, isoSMILES) in isomerSMILESList.enumerated() {
+                let isoMicro: PKaGNNPredictor.MoleculePKaResult? =
+                    (isomerSMILESList.count == 1) ? microResult
+                    : (settings.pkaMethod == .gnn && PKaGNNPredictor.isAvailable
+                       ? PKaGNNPredictor.predictMicrostates(smiles: isoSMILES, pH: settings.pH) : nil)
+
+                let isoResult: RDKitBridge.EnsembleResult
+                if let isoMicro, !isoMicro.microstates.isEmpty {
+                    // Direct thermodynamic microstate path — zero SMARTS override
+                    let maxForms = isDominant ? 1 : max(1, settings.maxProtomers * max(1, settings.maxTautomers))
+                    let floorPop = isDominant ? 0.0 : max(minPopulation, 0.005)
+                    var selected: [(smiles: String, label: String, population: Double, kind: Int)] = []
+                    for (idx, ms) in isoMicro.microstates.enumerated() {
+                        if idx > 0 && (ms.population < floorPop || selected.count >= maxForms) { break }
+                        let chargeTag = ms.formalCharge == 0 ? "Q0" : (ms.formalCharge > 0 ? "Q+\(ms.formalCharge)" : "Q\(ms.formalCharge)")
+                        let kind = idx == 0 ? 0 : (ms.level == isoMicro.microstates[0].level ? 2 : 1)
+                        let lbl = idx == 0 ? "Dominant_\(chargeTag)" : "Micro\(idx + 1)_\(chargeTag)"
+                        selected.append((smiles: ms.smiles, label: lbl, population: ms.population, kind: kind))
+                    }
+                    isoResult = RDKitBridge.prepareMicrostateEnsemble(
+                        name: entry.name,
+                        forms: selected,
+                        energyCutoff: settings.energyCutoff,
+                        conformersPerForm: requestedConformers,
+                        temperature: settings.temperature
+                    )
+                } else {
+                    isoResult = RDKitBridge.prepareEnsembleWithSites(
+                        smiles: isoSMILES, name: entry.name,
+                        pH: settings.pH, pkaThreshold: pkaThreshold,
+                        maxTautomers: settings.maxTautomers,
+                        maxProtomers: settings.maxProtomers,
+                        energyCutoff: settings.energyCutoff,
+                        conformersPerForm: requestedConformers,
+                        temperature: settings.temperature,
+                        sites: isomerSMILESList.count == 1 ? predictions : [],
+                        minPopulation: isDominant ? 0.0 : minPopulation,
+                        dominantOnly: isDominant
+                    )
+                }
+                for member in isoResult.members {
+                    if formDescriptors[member.smiles] == nil, let desc = member.descriptors {
+                        formDescriptors[member.smiles] = desc
+                    }
+                }
+                if isoResult.success {
+                    var forms = RDKitBridge.ensembleResultToForms(isoResult)
+                    if isomerSMILESList.count > 1 {
+                        let prefix = "Stereo\(isoIdx + 1)_"
+                        let scale = 1.0 / Double(isomerSMILESList.count)
+                        for idx in forms.indices {
+                            forms[idx].label = prefix + forms[idx].label
+                            forms[idx].boltzmannWeight *= scale
+                        }
+                    }
+                    rawForms.append(contentsOf: forms)
+                } else if lastError == nil {
+                    lastError = isoResult.errorMessage
+                }
+            }
+            let resultError = rawForms.isEmpty ? lastError : nil
+            let placedForms: [ChemicalForm] = rawForms.compactMap { form in
+                guard let template else { return form }
+                if let placed = onTemplate(template, atoms: form.atoms, bonds: form.bonds, name: entry.name,
+                                           minimize: true, computeCharges: true) {
                     var updated = form
                     updated.conformers = [Conformer3D(id: 0, atoms: placed.molecule.atoms,
                                                       bonds: placed.molecule.bonds, energy: placed.energy)]
                     return updated
-                },
-                error: result.errorMessage, pka: predictions
+                }
+                // Rare fallback: template heavy-atom graph differed from this form, so generate
+                // a real 3D conformer instead of leaving zero-coordinate topology atoms.
+                let fallback = RDKitBridge.prepareLigand(
+                    smiles: form.smiles, name: entry.name,
+                    numConformers: max(settings.conformersPerForm, 1),
+                    addHydrogens: true, minimize: true, computeCharges: true
+                )
+                guard let fallbackMol = fallback.molecule else { return nil }
+                var updated = form
+                updated.conformers = [Conformer3D(id: 0, atoms: fallbackMol.atoms,
+                                                  bonds: fallbackMol.bonds, energy: .nan)]
+                return updated
+            }
+
+            // Compute parent descriptors off @MainActor when the entry doesn't have them yet.
+            let parentDescriptors: LigandDescriptors? = entry.descriptors == nil
+                ? RDKitBridge.computeDescriptors(smiles: smiles)
+                : nil
+
+            // Fill in any missing per-form descriptors off @MainActor (for enumerate mode).
+            if !isDominant {
+                for form in placedForms where formDescriptors[form.smiles] == nil {
+                    if let desc = RDKitBridge.computeDescriptors(smiles: form.smiles) {
+                        formDescriptors[form.smiles] = desc
+                    }
+                }
+            }
+
+            computation = .ensemble(
+                placedForms,
+                error: resultError ?? "",
+                pka: predictions,
+                pkaSites: pkaSites,
+                parentDescriptors: parentDescriptors,
+                formDescriptors: formDescriptors
             )
         }
+
+        // Cache successful non-template preparations
+        if template == nil {
+            switch computation {
+            case .basic:
+                prepCache.set(cacheKey, value: computation)
+            case .ensemble(let forms, _, _, _, _, _) where !forms.isEmpty:
+                prepCache.set(cacheKey, value: computation)
+            default:
+                break
+            }
+        }
+
         let elapsed = clock.now - start
         return Outcome(entry: entry, computation: computation,
                        seconds: Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18)
@@ -330,7 +604,11 @@ final class LigandPreparationService {
     /// Basic RDKit preparation: one embedded, minimised conformer (the result keeps a single 3D
     /// structure, so `conformersPerForm` does not apply). Imports sometimes swap the name and SMILES
     /// columns, so when the SMILES fails the name is tried as SMILES.
-    private nonisolated static func computeBasic(_ entry: LigandEntry, settings: LigandPrepSettings) -> Computation {
+    private nonisolated static func computeBasic(
+        _ entry: LigandEntry,
+        settings: LigandPrepSettings,
+        template: (atoms: [Atom], bonds: [Bond])?
+    ) -> Computation {
         let candidates: [(smiles: String, name: String)] = entry.smiles.isEmpty
             ? [(entry.name, "Ligand")]
             : [(entry.smiles, entry.name), (entry.name, entry.smiles)]
@@ -343,7 +621,7 @@ final class LigandPreparationService {
             )
             if let molecule {
                 let swapped = candidate.smiles == entry.name && !entry.smiles.isEmpty
-                let placed = experimentalTemplate(of: entry).flatMap {
+                let placed = template.flatMap {
                     onTemplate($0, atoms: molecule.atoms, bonds: molecule.bonds, name: entry.name,
                                minimize: settings.minimize, computeCharges: settings.computeCharges)
                 }
@@ -379,10 +657,21 @@ final class LigandPreparationService {
 
     // MARK: Writing results
 
-    /// Writes one ligand's result into the database (failures are logged and, for dominant mode, recorded on the entry).
-    private func apply(_ outcome: Outcome, mode: LigandPrepMode, settings: LigandPrepSettings) -> LigandPrepItemResult {
+    /// Prepares one ligand's database update without mutating `database.entries` directly,
+    /// so the caller can flush many results in a single `database.storePreparations` batch.
+    private func prepareApply(
+        _ outcome: Outcome,
+        mode: LigandPrepMode,
+        settings: LigandPrepSettings
+    ) -> (result: LigandPrepItemResult, write: (source: LigandEntry, forms: [LigandEntry])?) {
         // Work on the current copy: the entry may have been renamed or edited while it was prepared.
-        let entry = database.entries.first { $0.id == outcome.entry.id } ?? outcome.entry
+        guard let entry = database.entries.first(where: { $0.id == outcome.entry.id }) else {
+            return (
+                LigandPrepItemResult(name: outcome.entry.name, succeeded: false, formCount: 0,
+                                     conformerCount: 0, error: "Entry removed", seconds: outcome.seconds),
+                nil
+            )
+        }
         func result(_ ok: Bool, forms: Int = 0, conformers: Int = 0, error: String? = nil) -> LigandPrepItemResult {
             LigandPrepItemResult(name: entry.name, succeeded: ok, formCount: forms,
                                  conformerCount: conformers, error: error, seconds: outcome.seconds)
@@ -391,7 +680,7 @@ final class LigandPreparationService {
         switch outcome.computation {
         case .failed(let error):
             ActivityLog.shared.error("Failed to prepare \(entry.name): \(error)", category: .molecule)
-            return result(false, error: error)
+            return (result(false, error: error), nil)
 
         case .basic(let molecule, let descriptors, let swapped):
             var updated = entry
@@ -403,13 +692,14 @@ final class LigandPreparationService {
             updated.bonds = molecule.bonds
             updated.descriptors = descriptors
             updated.isPrepared = true
+            updated.preparationDate = Date()
+            updated.preparationError = nil
             updated.conformerCount = 1
             updated.conformers = []
-            database.update(updated)
             ActivityLog.shared.success("Prepared \(updated.name)", category: .molecule)
-            return result(true, forms: 1, conformers: 1)
+            return (result(true, forms: 1, conformers: 1), (source: updated, forms: []))
 
-        case .ensemble(let forms, let ensembleError, let pka):
+        case .ensemble(let forms, let ensembleError, let pka, let pkaSites, let parentDescriptors, let formDescriptors):
             if mode == .enumerate, !pka.isEmpty {
                 let pkaLog = pka.map { p in
                     "\(p.isAcid ? "acid" : "base")[\(p.atomIdx)]: \(String(format: "%.1f", p.pKa)) (p=\(String(format: "%.2f", p.ionizableProbability)))"
@@ -421,29 +711,35 @@ final class LigandPreparationService {
                 if mode == .dominant {
                     var failed = entry
                     failed.preparationError = error
-                    database.update(failed)
+                    failed.predictedPKaSites = pkaSites
                     ActivityLog.shared.error("Failed to prepare \(entry.name): \(error)", category: .molecule)
+                    return (result(false, error: error), (source: failed, forms: []))
                 } else {
                     ActivityLog.shared.error("Failed to enumerate \(entry.name): \(error)", category: .molecule)
+                    return (result(false, error: error), nil)
                 }
-                return result(false, error: error)
             }
             return mode == .dominant
-                ? applyDominant(forms, to: entry, result: result)
-                : applyEnumeration(forms, of: entry, minPopulation: settings.minPopulationPercent / 100, result: result)
+                ? prepareDominant(forms, to: entry, pkaSites: pkaSites, parentDescriptors: parentDescriptors, result: result)
+                : prepareEnumeration(forms, of: entry, pkaSites: pkaSites, formDescriptors: formDescriptors,
+                                     minPopulation: settings.minPopulationPercent / 100, result: result)
         }
     }
 
-    /// Updates the entry in place with its most populated form.
-    private func applyDominant(
-        _ forms: [ChemicalForm], to entry: LigandEntry,
+    /// Updates the entry in place with its most populated form while preserving `originalSMILES`.
+    private func prepareDominant(
+        _ forms: [ChemicalForm],
+        to entry: LigandEntry,
+        pkaSites: [PredictedPKaSite],
+        parentDescriptors: LigandDescriptors?,
         result: (Bool, Int, Int, String?) -> LigandPrepItemResult
-    ) -> LigandPrepItemResult {
+    ) -> (result: LigandPrepItemResult, write: (source: LigandEntry, forms: [LigandEntry])?) {
         guard let best = forms.max(by: { $0.boltzmannWeight < $1.boltzmannWeight }) else {
-            return result(false, 0, 0, "no forms generated")
+            return (result(false, 0, 0, "no forms generated"), nil)
         }
         var updated = entry
-        updated.originalSMILES = best.smiles
+        updated.preparedSMILES = best.smiles
+        updated.predictedPKaSites = pkaSites
         updated.atoms = best.atoms
         updated.bonds = best.bonds
         updated.isPrepared = true
@@ -452,25 +748,26 @@ final class LigandPreparationService {
         updated.conformers = best.conformers
         updated.preparationError = nil
         // Drug-likeness descriptors (Crippen logP, HBD/HBA, Ro5, Veber) are defined on the
-        // neutral parent. The dominant form at pH is often ionized, which would shift logP by
-        // several units and inflate HBD — keep the parent's descriptors and only compute them
-        // (from the input SMILES) when the entry has none.
+        // neutral parent and were computed off @MainActor when missing.
         if updated.descriptors == nil {
-            updated.descriptors = RDKitBridge.computeDescriptors(smiles: entry.originalSMILES)
+            updated.descriptors = parentDescriptors
         }
-        database.update(updated)
-        return result(true, 1, best.conformerCount, nil)
+        return (result(true, 1, best.conformerCount, nil), (source: updated, forms: []))
     }
 
-    /// Inserts one entry per form after the source entry (which is kept), replacing the forms of
+    /// Prepares one entry per form after the source entry (which is kept), replacing the forms of
     /// any earlier enumeration. Forms below `minPopulation` are dropped (the dominant one is kept)
     /// and the remaining populations renormalised.
-    private func applyEnumeration(
-        _ allForms: [ChemicalForm], of entry: LigandEntry, minPopulation: Double,
+    private func prepareEnumeration(
+        _ allForms: [ChemicalForm],
+        of entry: LigandEntry,
+        pkaSites: [PredictedPKaSite],
+        formDescriptors: [String: LigandDescriptors],
+        minPopulation: Double,
         result: (Bool, Int, Int, String?) -> LigandPrepItemResult
-    ) -> LigandPrepItemResult {
+    ) -> (result: LigandPrepItemResult, write: (source: LigandEntry, forms: [LigandEntry])?) {
         var forms = allForms
-        guard !forms.isEmpty else { return result(false, 0, 0, "no forms generated") }
+        guard !forms.isEmpty else { return (result(false, 0, 0, "no forms generated"), nil) }
         if minPopulation > 0 && forms.count > 1 {
             forms = forms.enumerated().filter { index, form in
                 index == 0 || form.boltzmannWeight >= minPopulation
@@ -481,6 +778,9 @@ final class LigandPreparationService {
             }
         }
 
+        var updatedSource = entry
+        updatedSource.predictedPKaSites = pkaSites
+
         let newEntries = forms.map { form -> LigandEntry in
             var formEntry = LigandEntry(
                 name: form.kind == .parent ? entry.name : "\(entry.name)_\(form.label)",
@@ -489,26 +789,23 @@ final class LigandPreparationService {
             )
             formEntry.preparationDate = Date()
             formEntry.parentName = entry.name
+            formEntry.parentID = entry.id
             formEntry.populationWeight = form.boltzmannWeight
             formEntry.formKind = form.kind
             formEntry.relativeEnergy = form.relativeEnergy
             formEntry.conformers = form.conformers
-            formEntry.descriptors = RDKitBridge.computeDescriptors(smiles: form.smiles)
+            formEntry.descriptors = formDescriptors[form.smiles]
+            formEntry.predictedPKaSites = pkaSites
             formEntry.ki = entry.ki
             formEntry.pKi = entry.pKi
             formEntry.ic50 = entry.ic50
             return formEntry
         }
 
-        database.batchMutate { entries in
-            entries.removeAll { $0.parentName == entry.name }
-            if let index = entries.firstIndex(where: { $0.id == entry.id }) {
-                entries.insert(contentsOf: newEntries, at: index + 1)
-            } else {
-                entries.append(contentsOf: newEntries)
-            }
-        }
-        return result(true, newEntries.count, newEntries.reduce(0) { $0 + $1.conformerCount }, nil)
+        return (
+            result(true, newEntries.count, newEntries.reduce(0) { $0 + $1.conformerCount }, nil),
+            (source: updatedSource, forms: newEntries)
+        )
     }
 
     /// Activity-log line for a finished (not cancelled) run, as the window always logged.

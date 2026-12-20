@@ -14,20 +14,33 @@ struct LeadOptimizationTabView: View {
     private static let visibleAnalogLimit = 40
 
     @State private var showAllAnalogs = false
+    @State private var editingGeneration = false
+    @State private var showAllowedGroups = false
+    @State private var showExcludedGroups = false
 
     var body: some View {
         if viewModel.leadOpt.hasReference {
             DSStepScaffold {
                 referenceCard
-                generationCard
-                admetFiltersCard
-                // Results follow the settings that produced them.
-                if !viewModel.leadOpt.analogs.isEmpty {
-                    analogsCard
+                if viewModel.leadOpt.analogs.isEmpty {
+                    generationCard
+                    admetFiltersCard
+                } else {
+                    DisclosureGroup("Generation & Filters", isExpanded: $editingGeneration) {
+                        generationCard
+                        admetFiltersCard
+                    }
+                    .disabled(viewModel.leadOpt.isDocking)
                     dockAndDeliverCard
+                    analogsCard
+                    if viewModel.leadOpt.dockedAnalogCount > 0 { hitsCard }
                 }
             } footer: {
                 footer
+            }
+            .onChange(of: viewModel.leadOpt.analogs.isEmpty) { _, _ in
+                editingGeneration = false
+                showAllAnalogs = false
             }
             .sheet(isPresented: Binding(
                 get: { viewModel.leadOpt.showComparison },
@@ -48,8 +61,8 @@ struct LeadOptimizationTabView: View {
                     "No Reference Yet",
                     systemImage: "arrow.triangle.branch",
                     description: hasPoses
-                        ? "Pick a docked pose in Results and click its Optimize button to generate and rank analogs."
-                        : "Lead optimization starts from a docked pose. Run docking, then pick a pose in Results to optimize."
+                        ? "Click Optimize on the best pose in Results to generate and rank analogs of the docked ligand."
+                        : "Lead optimization starts from a docked pose. Run docking, then optimize its best pose from Results."
                 ) {
                     Button {
                         target.request(in: viewModel)
@@ -65,7 +78,7 @@ struct LeadOptimizationTabView: View {
 
     private var selectedAnalog: LeadOptAnalog? {
         guard let idx = viewModel.leadOpt.selectedAnalogIndex,
-              idx < viewModel.leadOpt.analogs.count else { return nil }
+              viewModel.leadOpt.analogs.indices.contains(idx) else { return nil }
         return viewModel.leadOpt.analogs[idx]
     }
 
@@ -75,7 +88,7 @@ struct LeadOptimizationTabView: View {
     private var referenceCard: some View {
         let lead = viewModel.leadOpt
         PanelCard(
-            "Reference",
+            lead.referenceIsTopPose ? "Reference · Pose #1" : "Reference",
             icon: "target",
             accessory: {
                 if let score = lead.referenceScore {
@@ -120,7 +133,7 @@ struct LeadOptimizationTabView: View {
                 }
 
                 if let desc = lead.referenceDescriptors {
-                    DSMetricGrid(columns: 4) {
+                    DSMetricStrip {
                         DSMetric("MW", value: String(format: "%.1f", desc.molecularWeight))
                         DSMetric("LogP", value: String(format: "%.1f", desc.logP))
                         DSMetric("TPSA", value: String(format: "%.0f", desc.tpsa))
@@ -179,13 +192,156 @@ struct LeadOptimizationTabView: View {
                         .accessibilityIdentifier(AccessibilityID.leadScaffoldToggle)
                 }
 
+                PanelLabeledDivider(title: "Edits", icon: "wand.and.stars")
+                ForEach(AnalogEditFamily.allCases, id: \.self) { family in
+                    PanelToggleRow(title: family.title, subtitle: family.summary, isOn: editBinding(family))
+                }
+                if vm.leadOpt.editFamilies.contains(.scan) || vm.leadOpt.editFamilies.contains(.swap) {
+                    PanelLabeledRow("Groups", help: "Functional groups the substituent edits may add; hydrogen allows removing a substituent") {
+                        chooserButton("Allowed groups", allowedGroupsSummary, isPresented: $showAllowedGroups) {
+                            FunctionalGroupPopover(
+                                title: "Allowed Groups",
+                                footnote: "Substituent scan and swap add only the ticked groups. Hydrogen lets a swap remove a substituent instead of replacing it.",
+                                selection: $vm.leadOpt.allowedGroupIDs,
+                                defaultSelection: FunctionalGroupCatalog.defaultAllowIDs
+                            )
+                        }
+                    }
+                }
+                PanelLabeledRow("Exclude", help: "Analogs containing a ticked group are dropped, unless the reference already has it") {
+                    chooserButton("Excluded groups", excludedGroupsSummary, isPresented: $showExcludedGroups) {
+                        FunctionalGroupPopover(
+                            title: "Excluded Groups",
+                            footnote: "Analogs containing a ticked group are dropped, unless the reference already contains it.",
+                            selection: $vm.leadOpt.deniedGroupIDs,
+                            defaultSelection: [],
+                            hidden: ["H"]
+                        )
+                    }
+                }
+
                 PanelLabeledDivider(title: "Property Direction", icon: "slider.horizontal.3")
                 directionSlider("Polarity",      value: $vm.leadOpt.polarityDirection,      low: "Less",        high: "More")
                 directionSlider("Rigidity",      value: $vm.leadOpt.rigidityDirection,      low: "Flexible",    high: "Rigid")
                 directionSlider("Lipophilicity", value: $vm.leadOpt.lipophilicityDirection, low: "Hydrophilic", high: "Lipophilic")
                 directionSlider("Size",          value: $vm.leadOpt.sizeDirection,          low: "Smaller",     high: "Larger")
+
+                if !vm.leadOpt.exitVectors.isEmpty {
+                    PanelLabeledDivider(title: "3D Pocket Exit Vectors", icon: "arrow.up.right.circle")
+                    PanelToggleRow(
+                        title: "Show 3D vector arrows",
+                        subtitle: "Display open/tight/BUPA-facing exit vectors in the 3D viewport",
+                        isOn: Binding(
+                            get: { viewModel.leadOpt.showExitVectorsIn3D },
+                            set: { on in
+                                viewModel.leadOpt.showExitVectorsIn3D = on
+                                viewModel.syncExitVectorIndicatorsIn3D()
+                            }
+                        )
+                    )
+                    PanelToggleRow(
+                        title: "Pocket-guided edits",
+                        subtitle: "Filter blocked vectors and rank substituents by 3D clearance & subpocket polarity",
+                        isOn: $vm.leadOpt.pocketGuidedEdits
+                    )
+                    if vm.leadOpt.pocketGuidedEdits {
+                        PanelSliderRow(
+                            label: "Min clearance",
+                            value: $vm.leadOpt.minVectorClearance,
+                            range: 1.5...5.5, step: 0.25,
+                            format: { String(format: "%.2f Å", $0) }
+                        )
+                    }
+                    VStack(alignment: .leading, spacing: DS.Space.xs) {
+                        HStack {
+                            Text(vm.leadOpt.selectedExitVectorAtoms.isEmpty
+                                 ? "Target sites (all open vectors)"
+                                 : "\(vm.leadOpt.selectedExitVectorAtoms.count) targeted site(s)")
+                                .font(DS.Font.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            if !vm.leadOpt.selectedExitVectorAtoms.isEmpty {
+                                Button("Clear") { viewModel.leadOpt.selectedExitVectorAtoms.removeAll() }
+                                    .buttonStyle(.borderless)
+                                    .font(DS.Font.caption)
+                            }
+                        }
+                        ForEach(vm.leadOpt.exitVectors.prefix(8)) { site in
+                            let selected = vm.leadOpt.selectedExitVectorAtoms.contains(site.id)
+                            let tone: DSTone = site.clearanceClass == .open ? .success
+                                : (site.clearanceClass == .tight ? .warning : .neutral)
+                            Button {
+                                if selected { viewModel.leadOpt.selectedExitVectorAtoms.remove(site.id) }
+                                else { viewModel.leadOpt.selectedExitVectorAtoms.insert(site.id) }
+                                viewModel.syncExitVectorIndicatorsIn3D()
+                            } label: {
+                                HStack(spacing: DS.Space.xs) {
+                                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(selected ? DS.Color.accent : .secondary)
+                                    Text(site.atomLabel)
+                                        .font(DS.Font.monoSmall.weight(.medium))
+                                    Text(site.kind.rawValue)
+                                        .font(DS.Font.caption)
+                                        .foregroundStyle(.secondary)
+                                    Spacer(minLength: 0)
+                                    DSTag(String(format: "%.1f Å · %@", site.clearanceAngstrom, site.polarityLabel),
+                                          tone: tone, monospaced: true)
+                                }
+                                .padding(.vertical, DS.Space.xxs)
+                                .padding(.horizontal, DS.Space.xs)
+                                .background(RoundedRectangle(cornerRadius: DS.Radius.xs)
+                                    .fill(selected ? DS.Color.accentSoft : Color.clear))
+                            }
+                            .buttonStyle(.plain)
+                            .help(site.recommendedGroups.isEmpty
+                                  ? "Blocked vector"
+                                  : "Suggested groups: \(site.recommendedGroups.joined(separator: ", "))")
+                        }
+                    }
+                }
             }
         }
+    }
+
+    private func editBinding(_ family: AnalogEditFamily) -> Binding<Bool> {
+        Binding(
+            get: { viewModel.leadOpt.editFamilies.contains(family) },
+            set: { on in
+                if on { viewModel.leadOpt.editFamilies.insert(family) } else { viewModel.leadOpt.editFamilies.remove(family) }
+            }
+        )
+    }
+
+    private var allowedGroupsSummary: String {
+        let known = Set(FunctionalGroupCatalog.all.map(\.id))
+        return "\(viewModel.leadOpt.allowedGroupIDs.intersection(known).count) of \(known.count)"
+    }
+
+    private var excludedGroupsSummary: String {
+        let count = viewModel.leadOpt.deniedGroupIDs.count
+        return count == 0 ? "None" : "\(count) group\(count == 1 ? "" : "s")"
+    }
+
+    private func chooserButton<Content: View>(
+        _ label: String,
+        _ summary: String,
+        isPresented: Binding<Bool>,
+        @ViewBuilder content: @escaping () -> Content
+    ) -> some View {
+        Button {
+            isPresented.wrappedValue = true
+        } label: {
+            HStack(spacing: DS.Space.xs) {
+                Text(summary).monospacedDigit()
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .accessibilityLabel("\(label): \(summary)")
+        .popover(isPresented: isPresented, arrowEdge: .leading, content: content)
     }
 
     @ViewBuilder
@@ -239,12 +395,34 @@ struct LeadOptimizationTabView: View {
                                    isOn: $vm.leadOpt.filterHERG)
                     PanelToggleRow(title: "CYP safe", subtitle: "Drop predicted CYP2D6 / CYP3A4 inhibitors",
                                    isOn: $vm.leadOpt.filterCYP)
+                    PanelToggleRow(title: "PAINS-free", subtitle: "Reject RDKit PAINS (A/B/C) assay-interference motifs",
+                                   isOn: $vm.leadOpt.filterPAINS)
+                    PanelToggleRow(title: "Brenk-free", subtitle: "Reject reactive / toxic Brenk structural alerts",
+                                   isOn: $vm.leadOpt.filterBrenk)
                 }
                 PanelSliderRow(
                     label: "Max LogP",
                     value: $vm.leadOpt.maxLogP,
                     range: 1...8, step: 0.5,
                     format: { String(format: "%.1f", $0) }
+                )
+                PanelSliderRow(
+                    label: "Min QED",
+                    value: $vm.leadOpt.minQED,
+                    range: 0...0.9, step: 0.05,
+                    format: { $0 <= 0.01 ? "Off" : String(format: "%.2f", $0) }
+                )
+                PanelSliderRow(
+                    label: "Max SA Score",
+                    value: $vm.leadOpt.maxSAScore,
+                    range: 2...10, step: 0.5,
+                    format: { $0 >= 9.9 ? "Off" : String(format: "%.1f", $0) }
+                )
+                PanelSliderRow(
+                    label: "Min Fsp³",
+                    value: $vm.leadOpt.minFsp3,
+                    range: 0...0.8, step: 0.05,
+                    format: { $0 <= 0.01 ? "Off" : String(format: "%.2f", $0) }
                 )
             }
         }
@@ -254,33 +432,63 @@ struct LeadOptimizationTabView: View {
 
     @ViewBuilder
     private var analogsCard: some View {
-        let analogs = viewModel.leadOpt.analogs
-        let passed = viewModel.leadOpt.passedFilterCount
+        let lead = viewModel.leadOpt
+        let analogs = lead.analogs
+        let passed = lead.passedFilterCount
         let filtered = analogs.filter { $0.status == .filtered }.count
         let failed = analogs.filter { $0.status == .failed }.count
-        let refScore = viewModel.leadOpt.referenceScore
+        let refScore = lead.referenceScore
+        let listed = lead.listedAnalogs
 
         PanelCard(
             "Analogs",
             icon: "list.bullet",
-            accessory: { DSTag("\(analogs.count)", monospaced: true) }
+            accessory: {
+                HStack(spacing: DS.Space.m) {
+                    DSTag(listed.count == analogs.count ? "\(analogs.count)" : "\(listed.count) of \(analogs.count)",
+                          monospaced: true)
+                    Button(role: .destructive) {
+                        viewModel.clearLeadOptimizationAnalogs()
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(DS.Font.secondary.weight(.medium))
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .disabled(lead.isGenerating || lead.isDocking)
+                    .help("Remove all generated analogs and their docking results")
+                    .accessibilityLabel("Clear All Analogs")
+                    .accessibilityIdentifier(AccessibilityID.leadClear)
+                }
+            }
         ) {
             VStack(alignment: .leading, spacing: DS.Space.m) {
-                DSMetricGrid(columns: 3) {
+                DSMetricStrip {
                     DSMetric("Passed", value: "\(passed)", tone: passed > 0 ? .success : .neutral)
                     DSMetric("Filtered", value: "\(filtered)", tone: filtered > 0 ? .warning : .neutral)
                     DSMetric("Failed", value: "\(failed)", tone: failed > 0 ? .danger : .neutral)
                 }
 
-                let visible = showAllAnalogs ? analogs.count : Self.visibleAnalogLimit
+                let selectedPosition = listed.firstIndex { $0.index == lead.selectedAnalogIndex } ?? 0
+                let shown = showAllAnalogs ? listed : Array(listed.prefix(max(Self.visibleAnalogLimit, selectedPosition + 1)))
                 VStack(spacing: DS.Space.xxs) {
-                    ForEach(Array(analogs.prefix(visible).enumerated()), id: \.element.id) { idx, analog in
-                        analogRow(index: idx, analog: analog, refScore: refScore)
+                    ForEach(shown) { row in
+                        analogRow(index: row.index, analog: row.analog, refScore: refScore)
+                        if lead.selectedAnalogIndex == row.index {
+                            selectionSummary(analog: row.analog, refScore: refScore)
+                                .padding(.vertical, DS.Space.s)
+                        }
                     }
-                    if analogs.count > Self.visibleAnalogLimit {
+                    if listed.isEmpty {
+                        PanelHint(text: "No hits yet. Lower the minimum gain or dock more analogs.", icon: "star")
+                    }
+                    if listed.count > Self.visibleAnalogLimit {
                         Button(showAllAnalogs
                                ? "Show top \(Self.visibleAnalogLimit)"
-                               : "Show all \(analogs.count) analogs") {
+                               : "Show all \(listed.count) analogs") {
+                            if showAllAnalogs, selectedPosition >= Self.visibleAnalogLimit {
+                                viewModel.leadOpt.selectedAnalogIndex = nil
+                            }
                             showAllAnalogs.toggle()
                         }
                         .buttonStyle(.borderless)
@@ -290,9 +498,6 @@ struct LeadOptimizationTabView: View {
                     }
                 }
 
-                if let analog = selectedAnalog {
-                    selectionSummary(analog: analog, refScore: refScore)
-                }
             }
         }
     }
@@ -325,6 +530,18 @@ struct LeadOptimizationTabView: View {
                     if analog.status == .filtered || analog.status == .failed {
                         DSTag(analog.status.label, tone: analog.status.tone)
                     }
+                    if let rmsd = analog.coreRMSD {
+                        let tone: DSTone = rmsd <= 1.0 ? .success : rmsd <= 2.0 ? .neutral : .warning
+                        DSTag(String(format: "Core %.2f Å", rmsd), tone: tone, monospaced: true)
+                            .help("MCS core RMSD versus the docked reference pose\(analog.matchedCoreAtoms.map { " (\($0) core atoms)" } ?? "")")
+                    }
+                    if let mc = analog.medChem {
+                        DSTag(String(format: "QED %.2f · SA %.1f", mc.qed, mc.saScore),
+                              tone: mc.hasStructuralAlerts ? .warning : .neutral, monospaced: true)
+                            .help(mc.hasStructuralAlerts
+                                  ? "Alerts: \((mc.painsNames + mc.brenkNames).joined(separator: ", "))"
+                                  : "Bickerton QED & Synthetic Accessibility Score (1=easy, 10=hard)")
+                    }
                 }
             }
 
@@ -334,16 +551,15 @@ struct LeadOptimizationTabView: View {
                 VStack(alignment: .trailing, spacing: DS.Space.xxs) {
                     DSScoreBadge(score, method: method)
                     if let ref = refScore {
-                        deltaScoreText(score, reference: ref, method: method)
+                        deltaScoreText(analog, score: score, reference: ref, method: method)
                     }
                 }
             }
 
-            if analog.status != .failed {
-                let isDocked = analog.status == .docked
+            if analog.status == .docked {
                 Button {
                     viewModel.leadOpt.selectedAnalogIndex = index
-                    if isDocked { viewModel.applyAnalogPose(at: index) }
+                    viewModel.applyAnalogPose(at: index)
                 } label: {
                     Image(systemName: "eye")
                         .font(DS.Font.secondary.weight(.medium))
@@ -352,9 +568,7 @@ struct LeadOptimizationTabView: View {
                 }
                 .buttonStyle(.borderless)
                 .foregroundStyle(isSelected ? AnyShapeStyle(DS.Color.accent) : AnyShapeStyle(.secondary))
-                .help(isDocked
-                      ? "Show the docked pose of \(analog.name) as an overlay in the viewer"
-                      : "Show the structure of \(analog.name) (dock it to see its pose)")
+                .help("Overlay the best pose of \(analog.name) on the reference")
                 .accessibilityLabel("View \(analog.name)")
                 .accessibilityIdentifier(AccessibilityID.leadViewAnalog(index))
             }
@@ -368,20 +582,50 @@ struct LeadOptimizationTabView: View {
         .contentShape(Rectangle())
         .onTapGesture { viewModel.leadOpt.selectedAnalogIndex = index }
         .accessibilityElement(children: .contain)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityAddTraits(isSelected ? [.isSelected, .isButton] : .isButton)
+        .accessibilityAction { viewModel.leadOpt.selectedAnalogIndex = index }
     }
 
-    /// Δ vs the reference in the method's units: improvement → success, regression → scorePoor.
+    /// Δ vs the reference in the method's units (improvement → success, regression → scorePoor),
+    /// starred when the analog is a hit by the current criteria.
     @ViewBuilder
-    private func deltaScoreText(_ score: Float, reference: Float, method: ScoringMethod) -> some View {
+    private func deltaScoreText(_ analog: LeadOptAnalog, score: Float, reference: Float, method: ScoringMethod) -> some View {
         let delta = score - reference
+        let verdict = viewModel.leadOpt.verdict(of: analog)
         let color: Color = abs(delta) <= 0.05 ? .secondary
             : method.ranks(score, before: reference) ? DS.Color.success : DS.Color.scorePoor
-        Text("Δ \(String(format: "%+.1f", delta))")
-            .font(DS.Font.monoSmall)
-            .monospacedDigit()
-            .foregroundStyle(color)
-            .accessibilityLabel("Change versus reference \(String(format: "%+.1f", delta)) \(method.unitLabel)")
+        let change = "\(String(format: "%+.1f", delta)) \(method.unitLabel)"
+        HStack(spacing: DS.Space.xxs) {
+            if verdict == .hit {
+                Image(systemName: "star.fill")
+                    .font(DS.Font.caption)
+                    .foregroundStyle(DS.Color.success)
+            }
+            Text("Δ \(String(format: "%+.1f", delta))")
+                .font(DS.Font.monoSmall)
+                .monospacedDigit()
+                .foregroundStyle(color)
+        }
+        .help(verdictHelp(for: analog, verdict: verdict))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Change versus reference \(change)\(verdict == .hit ? ", hit" : "")")
+    }
+
+    /// Why an analog is, or is not, a hit.
+    private func verdictHelp(for analog: LeadOptAnalog, verdict: LeadOptimizationState.HitVerdict?) -> String {
+        let lead = viewModel.leadOpt
+        let unit = lead.scoringMethod.unitLabel
+        guard let verdict, let gain = lead.gain(of: analog) else { return "Change versus the reference score" }
+        switch verdict {
+        case .hit:
+            return String(format: "Hit: %.2f %@ better than the reference", gain, unit)
+        case .belowGain:
+            return gain > 0
+                ? String(format: "%.2f %@ better than the reference, below the %.2f minimum gain", gain, unit, lead.minGain)
+                : "Does not improve on the reference"
+        case .overLimit:
+            return String(format: "%.2f %@ better than the reference, but heavier or more lipophilic than the limits allow", gain, unit)
+        }
     }
 
     /// "MW +16 · LogP −0.3": property deltas carry no good/bad meaning, so they stay neutral.
@@ -395,7 +639,15 @@ struct LeadOptimizationTabView: View {
     @ViewBuilder
     private func selectionSummary(analog: LeadOptAnalog, refScore: Float?) -> some View {
         VStack(alignment: .leading, spacing: DS.Space.s) {
-            PanelLabeledDivider(title: "Selected Analog", icon: "hexagon")
+            if analog.status == .docked && !analog.dockingResults.isEmpty {
+                let isCurrent = viewModel.molecules.protein?.id == viewModel.leadOpt.referenceProteinID
+                PanelSecondaryButton(title: "Interaction Diagram…", icon: "point.3.connected.trianglepath.dotted",
+                                     isDisabled: !isCurrent || viewModel.leadOpt.isDocking,
+                                     help: isCurrent ? "Inspect the saved poses of \(analog.name)" : "Restore the reference receptor first") {
+                    openWindow(id: AnalogInteractionDiagramWindow.id)
+                }
+                .accessibilityIdentifier(AccessibilityID.leadDiagram)
+            }
             LigandDepictionView(smiles: analog.smiles)
                 .frame(height: 170)
                 .frame(maxWidth: .infinity)
@@ -439,73 +691,139 @@ struct LeadOptimizationTabView: View {
 
     @ViewBuilder
     private var dockAndDeliverCard: some View {
+        @Bindable var vm = viewModel
         let lead = viewModel.leadOpt
-        let canDockAll = lead.analogs.contains { $0.status == .generated }
         let prog = lead.dockingProgress
-
-        PanelCard(
-            "Dock & Deliver",
-            icon: "paperplane",
-            accessory: {
-                if lead.dockedAnalogCount > 0 {
-                    DSTag("\(lead.dockedAnalogCount) docked", tone: .success, monospaced: true)
-                }
+        let pending = lead.pendingAnalogs.count
+        let blocker = viewModel.analogDockingBlocker
+        PanelCard("Redock Analogs", icon: "arrow.triangle.2.circlepath", accessory: {
+            if lead.dockedAnalogCount > 0 {
+                DSTag("\(lead.dockedAnalogCount) docked", tone: .success, monospaced: true)
             }
-        ) {
+        }) {
             VStack(alignment: .leading, spacing: DS.Space.m) {
-                if !canDockAll && !lead.isDocking && lead.dockedAnalogCount > 0 {
-                    PanelHint(text: "Every analog that passed the filters is docked. Generate new analogs to dock more.",
-                              icon: "checkmark.circle.fill", color: DS.Color.success)
-                } else {
-                HStack(spacing: DS.Space.s) {
-                    PanelSecondaryButton(
-                        title: lead.isDocking ? "Docking…" : "Dock All Analogs",
-                        icon: "arrow.down.right.and.arrow.up.left",
-                        isDisabled: lead.isDocking || !canDockAll,
-                        help: "Mini-dock analogs into the reference pocket with the reference's scoring method"
-                    ) { viewModel.dockAnalogs() }
-                    .accessibilityIdentifier(AccessibilityID.leadDockAll)
-
-                    if lead.isDocking {
-                        PanelSecondaryButton(
-                            title: "Stop",
-                            icon: "stop.fill",
-                            tint: DS.Color.danger,
-                            help: "Stop analog docking"
-                        ) { viewModel.cancelLeadOptimization() }
-                        .accessibilityIdentifier(AccessibilityID.leadStop)
-                        .fixedSize()
+                if lead.referenceResult != nil {
+                    PanelLabeledRow("Core constraint", help: lead.coreConstraintMode.help) {
+                        Picker("Core constraint", selection: $vm.leadOpt.coreConstraintMode) {
+                            ForEach(TemplateDockingMode.allCases, id: \.self) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .disabled(lead.isDocking)
+                    }
+                    if lead.coreConstraintMode != .off {
+                        PanelSliderRow(
+                            label: "Flat-bottom radius",
+                            value: $vm.leadOpt.coreFlatBottomRadius,
+                            range: 0.0...2.0, step: 0.1,
+                            format: { String(format: "%.1f Å", $0) }
+                        )
+                        .disabled(lead.isDocking)
+                        PanelSliderRow(
+                            label: "Tether stiffness (k)",
+                            value: $vm.leadOpt.coreTetherForceConstant,
+                            range: 1...60, step: 5,
+                            format: { String(format: "%.0f kcal/mol/Å²", $0) }
+                        )
+                        .disabled(lead.isDocking)
                     }
                 }
-                }
-
+                PanelToggleRow(
+                    title: "pH protomers & stereoisomers",
+                    subtitle: "Enumerate dominant protonation state at receptor pH and unassigned chiral centers",
+                    isOn: $vm.leadOpt.enumerateStates
+                )
+                .disabled(lead.isDocking)
                 if lead.isDocking {
-                    VStack(alignment: .leading, spacing: DS.Space.xs) {
-                        ProgressView(value: Double(prog.current), total: Double(max(prog.total, 1)))
-                            .controlSize(.small)
+                    ProgressView(value: Double(prog.current), total: Double(max(prog.total, 1))) {
                         Text("Docking \(prog.current) of \(prog.total)")
-                            .font(DS.Font.secondary)
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
                     }
-                }
-
-                PanelLabeledDivider(title: "Send")
-                PanelChoiceGrid(columns: 2) {
-                    PanelSecondaryButton(
-                        title: "Ligand Database",
-                        icon: "tray.full",
-                        help: "Open the Ligand Database, where generated analogs are added automatically"
-                    ) { openWindow(id: "ligand-database") }
-                    PanelSecondaryButton(
-                        title: "To Docking",
-                        icon: "arrow.right.circle",
-                        isDisabled: lead.isDocking,
-                        help: "Add to the Ligand Database and switch to the Docking step"
-                    ) { viewModel.sendAnalogsToDocking() }
+                    .controlSize(.small)
+                    PanelSecondaryButton(title: "Stop", icon: "stop.fill", tint: DS.Color.danger,
+                                         help: "Stop analog docking") { viewModel.cancelLeadOptimization() }
+                        .accessibilityIdentifier(AccessibilityID.leadStop)
+                } else {
+                    if pending > 0 {
+                        PanelSecondaryButton(title: "Dock Remaining (\(pending))", icon: "play.fill",
+                                             isDisabled: blocker != nil,
+                                             help: "Run only new analogs that passed the filters") {
+                            viewModel.dockAnalogs()
+                        }
+                        .accessibilityIdentifier(AccessibilityID.leadDockPending)
+                    }
+                    Button {
+                        viewModel.addAnalogsToLigandDatabase()
+                        viewModel.leadOpt.requestAnalogSelection = true
+                        openWindow(id: "ligand-database")
+                    } label: {
+                        Label("Choose in Ligand Database…", systemImage: "tray.full")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(lead.isGenerating || !lead.analogs.contains(where: \.canRedock))
+                    .accessibilityIdentifier(AccessibilityID.leadDockAll)
+                    PanelHint(text: blocker ?? "Select an analog below to dock it with \(lead.scoringMethod.shortLabel) in the reference pocket. Select several in the database.",
+                              icon: blocker == nil ? "info.circle" : "exclamationmark.triangle")
                 }
             }
         }
+    }
+
+    // MARK: - Hits
+
+    @ViewBuilder
+    private var hitsCard: some View {
+        @Bindable var vm = viewModel
+        let lead = viewModel.leadOpt
+        PanelCard("Hits", icon: "star", accessory: {
+            if lead.referenceScore != nil {
+                DSTag("\(lead.hitCount) of \(lead.dockedAnalogCount)", tone: lead.hitCount > 0 ? .success : .neutral,
+                      monospaced: true)
+            }
+        }) {
+            VStack(alignment: .leading, spacing: DS.Space.m) {
+                if lead.referenceScore == nil {
+                    PanelHint(text: "The reference has no \(lead.scoringMethod.shortLabel) pose score, so analogs cannot be compared with it.",
+                              icon: "exclamationmark.triangle")
+                } else {
+                    PanelSliderRow(
+                        label: "Min gain",
+                        value: $vm.leadOpt.minGain,
+                        range: 0...3, step: 0.25,
+                        format: { $0 == 0 ? "Any" : String(format: "≥ %.2f", $0) }
+                    )
+                    PanelToggleRow(title: "Limit growth", subtitle: "Hits may not gain more weight or lipophilicity than this",
+                                   isOn: $vm.leadOpt.limitGrowth)
+                    if lead.limitGrowth {
+                        PanelSliderRow(
+                            label: "Max ΔMW",
+                            value: $vm.leadOpt.maxDeltaMW,
+                            range: 0...150, step: 10,
+                            format: { String(format: "+%.0f Da", $0) }
+                        )
+                        PanelSliderRow(
+                            label: "Max ΔLogP",
+                            value: $vm.leadOpt.maxDeltaLogP,
+                            range: 0...3, step: 0.25,
+                            format: { String(format: "+%.2f", $0) }
+                        )
+                    }
+                    PanelToggleRow(title: "Hits only", subtitle: "Hide analogs that are not hits", isOn: $vm.leadOpt.hitsOnly)
+                    PanelHint(text: hitSummary(lead), icon: "info.circle")
+                }
+            }
+        }
+    }
+
+    private func hitSummary(_ lead: LeadOptimizationState) -> String {
+        var text = "\(lead.hitCount) of \(lead.dockedAnalogCount) docked analogs beat the reference"
+        if lead.minGain > 0 { text += String(format: " by at least %.2f %@", lead.minGain, lead.scoringMethod.unitLabel) }
+        if lead.limitGrowth {
+            text += String(format: " and stay within +%.0f Da and +%.2f LogP of it", lead.maxDeltaMW, lead.maxDeltaLogP)
+        }
+        return text + "."
     }
 
     // MARK: - Footer
@@ -513,14 +831,29 @@ struct LeadOptimizationTabView: View {
     @ViewBuilder
     private var footer: some View {
         let lead = viewModel.leadOpt
-        PanelRunButton(
-            title: lead.isGenerating ? "Generating…" : "Generate Analogs",
-            icon: "sparkles",
-            isDisabled: lead.isGenerating
-        ) {
-            viewModel.generateOptimizedAnalogs()
+        if lead.isGenerating || lead.analogs.isEmpty || editingGeneration {
+            PanelRunButton(
+                title: lead.isGenerating ? "Generating…" : (lead.analogs.isEmpty ? "Generate Analogs" : "Generate New Set"),
+                icon: "sparkles",
+                isDisabled: lead.isGenerating || lead.isDocking || lead.editFamilies.isEmpty
+            ) {
+                viewModel.generateOptimizedAnalogs()
+            }
+            .help(lead.analogs.isEmpty ? "Generate analogs of the reference" : "Replace the current analogs and their results")
+            .accessibilityIdentifier(AccessibilityID.leadGenerate)
+        } else if let analog = selectedAnalog, analog.canRedock, !lead.isDocking {
+            let blocker = viewModel.analogDockingBlocker
+            PanelRunButton(title: analog.status == .docked ? "Redock Selected" : "Dock Selected",
+                           icon: "scope", isDisabled: blocker != nil) {
+                let entry = lead.redockEntries(in: viewModel.ligandDB.entries)
+                    .first { $0.smiles == analog.smiles }
+                viewModel.dockAnalogs(selectedEntries: [
+                    entry ?? LigandEntry(name: analog.name, smiles: analog.smiles)
+                ])
+            }
+            .help(blocker ?? "Run only \(analog.name) in the reference pocket")
+            .accessibilityIdentifier(AccessibilityID.leadDockSelected)
         }
-        .accessibilityIdentifier(AccessibilityID.leadGenerate)
 
         if lead.isGenerating {
             ProgressView(value: Double(lead.generationProgress))
@@ -528,38 +861,17 @@ struct LeadOptimizationTabView: View {
         }
 
         if !lead.analogs.isEmpty {
-            HStack(spacing: DS.Space.s) {
-                PanelSecondaryButton(
-                    title: "Compare with Reference…",
-                    icon: "arrow.left.arrow.right",
-                    isDisabled: selectedAnalog == nil,
-                    help: selectedAnalog == nil
-                        ? "Select an analog to compare it with the reference"
-                        : "Open the full reference vs analog comparison"
-                ) {
-                    viewModel.leadOpt.showComparison = true
-                }
-                .accessibilityIdentifier(AccessibilityID.leadComparison)
-
-                Menu {
-                    Button("Clear All Analogs", role: .destructive) {
-                        viewModel.leadOpt.analogs.removeAll()
-                        viewModel.leadOpt.selectedAnalogIndex = nil
-                    }
-                    .disabled(lead.isGenerating || lead.isDocking)
-                    .accessibilityIdentifier(AccessibilityID.leadClear)
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(DS.Font.label.weight(.medium))
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .frame(width: DS.Size.buttonHeight, height: DS.Size.buttonHeight)
-                .background(RoundedRectangle(cornerRadius: DS.Radius.s, style: .continuous).fill(DS.Color.controlFill))
-                .overlay(RoundedRectangle(cornerRadius: DS.Radius.s, style: .continuous).strokeBorder(DS.Color.hairline, lineWidth: 0.5))
-                .help("More analog actions")
-                .accessibilityLabel("More analog actions")
+            PanelSecondaryButton(
+                title: lead.referenceIsTopPose ? "Compare with Best Pose…" : "Compare with Reference…",
+                icon: "arrow.left.arrow.right",
+                isDisabled: selectedAnalog == nil,
+                help: selectedAnalog == nil
+                    ? "Select an analog to compare it with the reference"
+                    : "Open the full reference vs analog comparison"
+            ) {
+                viewModel.leadOpt.showComparison = true
             }
+            .accessibilityIdentifier(AccessibilityID.leadComparison)
         }
     }
 }

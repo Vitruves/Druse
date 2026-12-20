@@ -27,7 +27,7 @@ struct DemoOverlay: View {
 
             if isRunning || isComplete {
                 narrationCard(step: step, isComplete: isComplete)
-                    .frame(maxWidth: 420)
+                    .frame(maxWidth: 520)
                     .padding(.horizontal, DS.Space.xl)
                     .padding(.bottom, Self.clusterClearance)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -63,7 +63,6 @@ struct DemoOverlay: View {
                         Text(viewModel.demoNarration)
                             .font(DS.Font.secondary)
                             .foregroundStyle(.secondary)
-                            .lineLimit(3)
                             .fixedSize(horizontal: false, vertical: true)
                     }
 

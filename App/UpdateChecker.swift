@@ -104,7 +104,18 @@ final class UpdateChecker {
             if r > l { return true }
             if r < l { return false }
         }
+        // Numeric components equal: stable release (no prerelease suffix) is newer than a prerelease.
+        let rPre = prereleaseSuffix(remote)
+        let lPre = prereleaseSuffix(local)
+        if rPre == nil && lPre != nil { return true }
+        if let rPre, let lPre { return rPre.compare(lPre, options: .numeric) == .orderedDescending }
         return false
+    }
+
+    private func prereleaseSuffix(_ version: String) -> String? {
+        guard let dash = version.firstIndex(of: "-") else { return nil }
+        let suffix = version[version.index(after: dash)...]
+        return suffix.isEmpty ? nil : String(suffix)
     }
 
     /// Extracts numeric version components, stripping suffixes like "-beta".

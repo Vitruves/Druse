@@ -177,7 +177,7 @@ Other conventions the project depends on:
 - **Strict concurrency** — `SWIFT_STRICT_CONCURRENCY: complete`. New types that cross task boundaries need real isolation or a justified `@unchecked Sendable` with a comment explaining why it holds, as `SurfaceGenerator` and `SurfaceResult` do.
 - **Version** — the `VERSION` file at the repository root is the source of truth (e.g. `0.1.1`). `project.yml`'s `MARKETING_VERSION` (without any `-beta` suffix) and the README badge and download links mirror it. `./update_readme_version.sh` syncs them; `./update_readme_version.sh --version X.Y.Z-beta` bumps and syncs.
 - **Other build settings** — `ACCELERATE_NEW_LAPACK=1`, `MTL_FAST_MATH: YES`, Debug at `-Onone` with Metal debug info, Release at `-O` without.
-- **Packaging** — `scripts/bundle_dmg.sh [Druse.app]` makes a portable DMG by copying the Homebrew dylibs into `Contents/Frameworks` and rewriting the load paths. `Tools/render_icon.swift` renders the app icon.
+- **Packaging** — `scripts/bundle_dmg.sh [Druse.app]` makes a portable DMG by copying the Homebrew dylibs into `Contents/Frameworks` and rewriting the load paths.
 
 ### Targets
 

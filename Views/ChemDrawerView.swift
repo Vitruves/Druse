@@ -19,6 +19,18 @@ import WebKit
 ///     print(smiles, smarts)
 /// }
 /// ```
+/// Lightweight handle letting a parent view flush the latest Ketcher drawing
+/// on demand (e.g. when the user clicks "Use Structure" within the 800 ms poll window).
+@MainActor
+final class ChemDrawerController {
+    weak var coordinator: ChemDrawerView.Coordinator?
+
+    func getStructure() async -> (smiles: String, smarts: String) {
+        guard let coordinator else { return ("", "") }
+        return await coordinator.getStructure()
+    }
+}
+
 struct ChemDrawerView: NSViewRepresentable {
     /// Optional SMILES to pre-load into the editor.
     var initialSmiles: String?
@@ -32,6 +44,9 @@ struct ChemDrawerView: NSViewRepresentable {
     }
 
     var mode: Mode = .molecule
+
+    /// Optional handle for on-demand structure export.
+    var controller: ChemDrawerController? = nil
 
     /// Called when the drawn structure changes. Provides (smiles, smarts).
     var onStructureChanged: ((String, String) -> Void)?
@@ -73,6 +88,7 @@ struct ChemDrawerView: NSViewRepresentable {
         context.coordinator.mode = mode
         context.coordinator.onStructureChanged = onStructureChanged
         context.coordinator.onScaffoldChanged = onScaffoldChanged
+        controller?.coordinator = context.coordinator
         // If initialSmiles changed after Ketcher is ready, reload
         if let smiles = initialSmiles, smiles != context.coordinator.lastLoadedSmiles,
            context.coordinator.isReady {
@@ -83,6 +99,7 @@ struct ChemDrawerView: NSViewRepresentable {
     func makeCoordinator() -> Coordinator {
         let c = Coordinator(initialSmiles: initialSmiles, mode: mode, onChanged: onStructureChanged)
         c.onScaffoldChanged = onScaffoldChanged
+        controller?.coordinator = c
         return c
     }
 
@@ -139,24 +156,37 @@ struct ChemDrawerView: NSViewRepresentable {
             """)
         }
 
-        /// Retrieve the current structure. Completion provides (smiles, smarts).
-        func getStructure(completion: @escaping (String, String) -> Void) {
-            guard isReady, let wv = webView else { completion("", ""); return }
-            wv.evaluateJavaScript("""
-                (async () => {
+        /// Retrieve the current structure directly from Ketcher, awaiting JS promises
+        /// so strokes made within the 800 ms polling window are never missed.
+        func getStructure() async -> (smiles: String, smarts: String) {
+            guard isReady, let wv = webView else { return ("", "") }
+            do {
+                let result = try await wv.callAsyncJavaScript("""
                     try {
                         const smiles = await window.ketcher.getSmiles();
-                        const smarts = await window.ketcher.getSmarts();
-                        return JSON.stringify({ smiles, smarts });
-                    } catch(e) { return JSON.stringify({ smiles: '', smarts: '' }); }
-                })();
-            """) { result, _ in
-                guard let json = result as? String,
-                      let data = json.data(using: .utf8),
-                      let dict = try? JSONSerialization.jsonObject(with: data) as? [String: String] else {
-                    completion("", ""); return
+                        let smarts = '';
+                        try { smarts = await window.ketcher.getSmarts(); } catch(e) {}
+                        return JSON.stringify({ smiles: smiles || '', smarts: smarts || '' });
+                    } catch(e) {
+                        return JSON.stringify({ smiles: '', smarts: '' });
+                    }
+                """, arguments: [:], in: nil, contentWorld: .page)
+                if let json = result as? String,
+                   let data = json.data(using: .utf8),
+                   let dict = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
+                    return (dict["smiles"] ?? "", dict["smarts"] ?? "")
                 }
-                completion(dict["smiles"] ?? "", dict["smarts"] ?? "")
+            } catch {
+                // Caller falls back to last polled values
+            }
+            return ("", "")
+        }
+
+        /// Completion-based convenience wrapper for `getStructure()`.
+        func getStructure(completion: @escaping @MainActor (String, String) -> Void) {
+            Task { @MainActor in
+                let result = await getStructure()
+                completion(result.smiles, result.smarts)
             }
         }
     }
@@ -220,94 +250,138 @@ struct ChemDrawerView: NSViewRepresentable {
 /// Used from both the pharmacophore editor and the ligand database.
 struct ChemDrawerSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     let title: String
     let initialSmiles: String
     let mode: ChemDrawerView.Mode
     let onConfirm: (String, String) -> Void
 
+    @State private var controller = ChemDrawerController()
     @State private var currentSmiles: String = ""
     @State private var currentSmarts: String = ""
+    @State private var isConfirming: Bool = false
+    @State private var emptyWarning: Bool = false
 
     var body: some View {
-        VStack(spacing: 0) {
-            // Header
-            HStack(spacing: DS.Space.m) {
-                Image(systemName: "pencil.and.outline")
-                    .font(.title3)
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(DS.Color.accent)
-                Text(title)
-                    .font(DS.Font.stepTitle)
-                    .lineLimit(1)
-                Spacer(minLength: DS.Space.l)
-
-                if currentSmiles.isEmpty {
-                    Text("Draw a structure — its SMILES appears here as you edit.")
-                        .font(DS.Font.secondary)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                } else {
-                    Text(currentSmiles)
-                        .font(DS.Font.monoSmall)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: 360, alignment: .trailing)
-                        .help(currentSmiles)
+        DSSheetScaffold(
+            title: title,
+            subtitle: mode == .scaffold
+                ? "Sketch a query scaffold or substructure; SMARTS is exported automatically."
+                : "Sketch or edit a 2D chemical structure; SMILES updates live below.",
+            systemImage: "pencil.and.outline"
+        ) {
+            VStack(spacing: DS.Space.m) {
+                // Framed Ketcher canvas (clean paper border in Dark Mode so the light sketcher sits neatly)
+                let frameShape = RoundedRectangle(cornerRadius: DS.Radius.m, style: .continuous)
+                ChemDrawerView(
+                    initialSmiles: initialSmiles.isEmpty ? nil : initialSmiles,
+                    mode: mode,
+                    controller: controller
+                ) { smiles, smarts in
+                    currentSmiles = smiles
+                    currentSmarts = smarts
+                    if !smiles.isEmpty { emptyWarning = false }
                 }
-            }
-            .padding(.horizontal, DS.Space.xl)
-            .padding(.vertical, DS.Space.m)
+                .background(Color.white)
+                .clipShape(frameShape)
+                .overlay(
+                    frameShape.strokeBorder(
+                        colorScheme == .dark ? Color.white.opacity(0.16) : DS.Color.hairline,
+                        lineWidth: 1
+                    )
+                )
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.06), radius: 8, y: 2)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            Divider()
+                // Live SMILES / SMARTS caption bar
+                HStack(spacing: DS.Space.m) {
+                    if emptyWarning {
+                        Label("Draw at least one atom before confirming.", systemImage: "exclamationmark.triangle.fill")
+                            .font(DS.Font.secondary)
+                            .foregroundStyle(DS.Color.warning)
+                    } else if currentSmiles.isEmpty {
+                        Text("Ketcher 2D Editor · Draw a structure to generate SMILES")
+                            .font(DS.Font.secondary)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        HStack(spacing: DS.Space.xs) {
+                            Text("SMILES")
+                                .font(DS.Font.eyebrow)
+                                .tracking(0.6)
+                                .foregroundStyle(.tertiary)
+                            Text(currentSmiles)
+                                .font(DS.Font.monoSmall)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                                .help(currentSmiles)
+                        }
+                    }
 
-            // Ketcher editor
-            ChemDrawerView(
-                initialSmiles: initialSmiles.isEmpty ? nil : initialSmiles,
-                mode: mode
-            ) { smiles, smarts in
-                currentSmiles = smiles
-                currentSmarts = smarts
-            }
+                    Spacer(minLength: DS.Space.m)
 
-            Divider()
-
-            // Footer
-            HStack(spacing: DS.Space.m) {
-                if mode == .scaffold && !currentSmarts.isEmpty {
-                    HStack(spacing: DS.Space.xs) {
-                        Text("SMARTS")
-                            .font(DS.Font.eyebrow)
-                            .tracking(0.6)
-                            .foregroundStyle(.tertiary)
-                        Text(currentSmarts)
-                            .font(DS.Font.monoSmall)
-                            .foregroundStyle(DS.Color.pocket)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: 320, alignment: .leading)
-                            .help(currentSmarts)
+                    if mode == .scaffold && !currentSmarts.isEmpty {
+                        HStack(spacing: DS.Space.xs) {
+                            Text("SMARTS")
+                                .font(DS.Font.eyebrow)
+                                .tracking(0.6)
+                                .foregroundStyle(.tertiary)
+                            Text(currentSmarts)
+                                .font(DS.Font.monoSmall)
+                                .foregroundStyle(DS.Color.pocket)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: 280, alignment: .trailing)
+                                .help(currentSmarts)
+                        }
                     }
                 }
-                Spacer()
-                Button("Cancel") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button(mode == .scaffold ? "Use as Scaffold" : "Use Structure") {
-                    onConfirm(currentSmiles, currentSmarts)
-                    dismiss()
-                }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-                .disabled(currentSmiles.isEmpty)
+                .padding(.horizontal, DS.Space.m)
+                .padding(.vertical, DS.Space.s)
+                .background(
+                    RoundedRectangle(cornerRadius: DS.Radius.s, style: .continuous)
+                        .fill(DS.Color.cardFill)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: DS.Radius.s, style: .continuous)
+                        .strokeBorder(DS.Color.hairline, lineWidth: 0.5)
+                )
             }
-            .padding(DS.Space.l)
+            .padding(.horizontal, DS.Space.xl)
+            .padding(.bottom, DS.Space.m)
+        } footer: {
+            Button("Cancel") { dismiss() }
+                .keyboardShortcut(.cancelAction)
+            Button(mode == .scaffold ? "Use as Scaffold" : "Use Structure") {
+                confirmStructure()
+            }
+            .buttonStyle(.borderedProminent)
+            .keyboardShortcut(.defaultAction)
+            .disabled(isConfirming)
         }
-        .frame(minWidth: 900, minHeight: 650)
+        .frame(minWidth: 920, minHeight: 680)
         .onAppear {
             currentSmiles = initialSmiles
+        }
+    }
+
+    private func confirmStructure() {
+        guard !isConfirming else { return }
+        isConfirming = true
+        Task {
+            let live = await controller.getStructure()
+            let finalSmiles = live.smiles.isEmpty ? currentSmiles : live.smiles
+            let finalSmarts = live.smarts.isEmpty ? currentSmarts : live.smarts
+            isConfirming = false
+            guard !finalSmiles.isEmpty else {
+                emptyWarning = true
+                return
+            }
+            onConfirm(finalSmiles, finalSmarts)
+            dismiss()
         }
     }
 }

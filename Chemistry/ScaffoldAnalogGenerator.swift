@@ -335,7 +335,7 @@ enum ScaffoldAnalogGenerator {
             }
 
             let groups = counter.map { allowed[$0] }
-            let candidate = template.assemble(groups.map(\.attachmentSMILES))
+            let candidate = template.assemble(groups.map { $0.attachment(avoidingRingLabelsOf: template.hostRingLabels) })
             let labelParts = groups.map(\.id)
 
             if !seen.contains(candidate),
@@ -379,6 +379,9 @@ enum ScaffoldAnalogGenerator {
         /// Site index → ring-closure label (e.g. "%90") for leading attachment points.
         let ringClosureLabels: [Int: String]
         let siteCount: Int
+        /// Ring labels the scaffold uses. A group spliced in must not reuse one: `c1ccccc1` inside
+        /// `c1ccc({R0})cc1` would close the scaffold's ring on the group's first atom.
+        let hostRingLabels: Set<Int>
 
         func assemble(_ substituents: [String]) -> String {
             var core = sentinel
@@ -425,7 +428,8 @@ enum ScaffoldAnalogGenerator {
         }
         sentinel += scaffoldSmiles[cursor...]
 
-        return DecorationTemplate(sentinel: sentinel, ringClosureLabels: labels, siteCount: attachmentRanges.count)
+        return DecorationTemplate(sentinel: sentinel, ringClosureLabels: labels, siteCount: attachmentRanges.count,
+                                  hostRingLabels: SMILESAtomGraph.ringLabels(in: scaffoldSmiles))
     }
 
     /// The atom bonded to a leading attachment point: optional bond symbol, then one

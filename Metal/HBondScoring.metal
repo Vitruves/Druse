@@ -26,7 +26,8 @@ kernel void scoreHBondCandidates(
     device const HBondEnvAtom *envAtoms         [[buffer(1)]],
     device HBondAtomScore *scores               [[buffer(2)]],
     constant HBondScoringParams &params         [[buffer(3)]],
-    device const uint32_t *excludeMask          [[buffer(4)]],
+    device const uint32_t *cellStart            [[buffer(4)]],
+    device const uint32_t *cellCount            [[buffer(5)]],
     uint tid [[thread_position_in_grid]]
 ) {
     if (tid >= params.numCandidates) return;
@@ -36,6 +37,7 @@ kernel void scoreHBondCandidates(
     float cRad = candidate.vdwRadius;
     uint cFlags = candidate.flags;
     int cCharge = candidate.formalCharge;
+    int cResidueId = candidate.residueId;
 
     bool cIsDonor    = (cFlags & HBNET_FLAG_DONOR) != 0;
     bool cIsAcceptor = (cFlags & HBNET_FLAG_ACCEPTOR) != 0;
@@ -47,75 +49,87 @@ kernel void scoreHBondCandidates(
     float contactAccum = 0.0f;
     bool hasBadBump = false;
 
-    // Exclude mask: one bit per env atom, packed as uint32_t array
-    // Bit j of excludeMask[tid * maskStride + j/32] indicates env atom j is excluded
-    uint maskStride = (params.numEnvAtoms + 31u) / 32u;
+    int nx = int(params.gridDims.x);
+    int ny = int(params.gridDims.y);
+    int nz = int(params.gridDims.z);
+    float3 rel = (cPos - params.gridOrigin) * params.invCellSize;
+    int cx = clamp(int(floor(rel.x)), 0, nx - 1);
+    int cy = clamp(int(floor(rel.y)), 0, ny - 1);
+    int cz = clamp(int(floor(rel.z)), 0, nz - 1);
 
-    for (uint ei = 0; ei < params.numEnvAtoms; ei++) {
-        // Check exclusion mask (bonded atoms within same residue)
-        uint maskWord = excludeMask[tid * maskStride + ei / 32u];
-        if ((maskWord >> (ei & 31u)) & 1u) continue;
+    int x0 = max(0, cx - 1), x1 = min(nx - 1, cx + 1);
+    int y0 = max(0, cy - 1), y1 = min(ny - 1, cy + 1);
+    int z0 = max(0, cz - 1), z1 = min(nz - 1, cz + 1);
+    float invGapScale = 1.0f / params.gapScale;
 
-        HBondEnvAtom envAtom = envAtoms[ei];
-        float3 ePos = envAtom.position;
-        float eRad = envAtom.vdwRadius;
-        uint eFlags = envAtom.flags;
-        int eCharge = envAtom.formalCharge;
+    for (int gz = z0; gz <= z1; gz++) {
+        int zOff = gz * ny;
+        for (int gy = y0; gy <= y1; gy++) {
+            int yzOff = (zOff + gy) * nx;
+            for (int gx = x0; gx <= x1; gx++) {
+                uint cellIdx = uint(yzOff + gx);
+                uint start = cellStart[cellIdx];
+                uint count = cellCount[cellIdx];
+                for (uint k = 0; k < count; k++) {
+                    HBondEnvAtom envAtom = envAtoms[start + k];
+                    // Skip same-residue atoms (matches findSameResidueEnvIndices on CPU)
+                    if (cResidueId >= 0 && envAtom.residueId == cResidueId) continue;
 
-        float d = distance(cPos, ePos);
-        float sumRadii = cRad + eRad;
+                    float3 ePos = envAtom.position;
+                    float sumRadii = cRad + envAtom.vdwRadius;
+                    float maxDist = sumRadii + 1.0f;
+                    float r2 = distance_squared(cPos, ePos);
+                    if (r2 > maxDist * maxDist) continue;
 
-        // Skip atoms too far for any interaction
-        if (d > sumRadii + 1.0f) continue;
+                    float d = sqrt(r2);
+                    // Gap: positive = separated, negative = overlap
+                    float gap = d - sumRadii;
 
-        // Gap: positive = separated, negative = overlap
-        float gap = d - sumRadii;
+                    uint eFlags = envAtom.flags;
+                    int eCharge = envAtom.formalCharge;
 
-        // Determine if this is an H-bond interaction
-        bool eIsDonor    = (eFlags & HBNET_FLAG_DONOR) != 0;
-        bool eIsAcceptor = (eFlags & HBNET_FLAG_ACCEPTOR) != 0;
-        bool eIsCharged  = (eFlags & HBNET_FLAG_CHARGED) != 0;
+                    // Only polar hydrogens carry HBNET_FLAG_DONOR, and only lone-pair atoms carry
+                    // HBNET_FLAG_ACCEPTOR, so H...H and nonpolar C-H...A never match.
+                    bool eIsDonor    = (eFlags & HBNET_FLAG_DONOR) != 0;
+                    bool eIsAcceptor = (eFlags & HBNET_FLAG_ACCEPTOR) != 0;
+                    bool eIsHydrogen = (eFlags & HBNET_FLAG_HYDROGEN) != 0;
+                    bool eIsCharged  = (eFlags & HBNET_FLAG_CHARGED) != 0;
 
-        bool isaHB = false;
-        if ((cIsDonor && eIsAcceptor) || (cIsAcceptor && eIsDonor) ||
-            (cIsHydrogen && eIsAcceptor) || (eFlags & HBNET_FLAG_HYDROGEN && (cIsAcceptor || cIsDonor))) {
-            // Check charge compatibility: don't count H-bond if same-sign charges
-            bool sameSign = (cCharge > 0 && eCharge > 0) || (cCharge < 0 && eCharge < 0);
-            if (!sameSign) {
-                isaHB = true;
-            }
-        }
+                    bool isaHB = false;
+                    if ((cIsDonor && eIsAcceptor) || (cIsAcceptor && eIsDonor) ||
+                        (cIsHydrogen && cIsDonor && eIsAcceptor) || (eIsHydrogen && eIsDonor && cIsAcceptor)) {
+                        bool sameSign = (cCharge > 0 && eCharge > 0) || (cCharge < 0 && eCharge < 0);
+                        if (!sameSign) {
+                            isaHB = true;
+                        }
+                    }
 
-        // Determine H-bond minimum distance threshold
-        bool bothCharged = cIsCharged && eIsCharged && (cCharge * eCharge < 0);
-        float hbMindist = bothCharged ? params.minChargedHBGap : params.minRegHBGap;
+                    bool bothCharged = cIsCharged && eIsCharged && (cCharge * eCharge < 0);
+                    float hbMindist = bothCharged ? params.minChargedHBGap : params.minRegHBGap;
 
-        if (gap > 0.0f) {
-            // Contact: Gaussian decay for favorable VDW contact
-            float scaledGap = gap / params.gapScale;
-            float contactScore = exp(-scaledGap * scaledGap);
-            contactAccum += contactScore;
-        } else if (isaHB) {
-            bool tooClose = (gap < -hbMindist);
-            if (tooClose) {
-                // Too-close H-bond becomes a bump
-                float adjustedGap = gap + hbMindist;
-                float overlap = -0.5f * adjustedGap;
-                bumpAccum -= params.bumpWeight * overlap;
-                if (-adjustedGap >= params.badBumpGapCut) {
-                    hasBadBump = true;
+                    if (gap > 0.0f) {
+                        float scaledGap = gap * invGapScale;
+                        contactAccum += exp(-scaledGap * scaledGap);
+                    } else if (isaHB) {
+                        if (gap < -hbMindist) {
+                            float adjustedGap = gap + hbMindist;
+                            float overlap = -0.5f * adjustedGap;
+                            bumpAccum -= params.bumpWeight * overlap;
+                            if (-adjustedGap >= params.badBumpGapCut) {
+                                hasBadBump = true;
+                            }
+                        } else {
+                            float overlap = -0.5f * gap;
+                            hbondAccum += params.hbondWeight * overlap;
+                        }
+                    } else {
+                        float overlap = -0.5f * gap;
+                        bumpAccum -= params.bumpWeight * overlap;
+                        if (-gap >= params.badBumpGapCut) {
+                            hasBadBump = true;
+                        }
+                    }
                 }
-            } else {
-                // Good H-bond: reward proportional to overlap
-                float overlap = -0.5f * gap;
-                hbondAccum += params.hbondWeight * overlap;
-            }
-        } else {
-            // Non-H-bond clash: steric penalty
-            float overlap = -0.5f * gap;
-            bumpAccum -= params.bumpWeight * overlap;
-            if (-gap >= params.badBumpGapCut) {
-                hasBadBump = true;
             }
         }
     }

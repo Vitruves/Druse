@@ -10,8 +10,7 @@ import Foundation
 ///   Header: "PIG2" magic, version, numTensors, totalFloats, offset table
 ///   Data:   concatenated float32 weights
 ///
-/// Produces a single weight `MTLBuffer` + a `DruseAFWeightEntry` offset buffer
-/// (reuses the same entry struct as DruseAF).
+/// Produces a single weight `MTLBuffer` + a `ModelWeightEntry` offset buffer
 struct PIGNet2WeightLoader {
 
     struct LoadedWeights: Sendable {
@@ -81,17 +80,16 @@ struct PIGNet2WeightLoader {
             return nil
         }
 
-        // Build weight entry array (reuses DruseAFWeightEntry struct)
-        var entries = [DruseAFWeightEntry]()
+        var entries = [ModelWeightEntry]()
         entries.reserveCapacity(numTensors)
         for i in 0..<numTensors {
             let entryOffset = headerSize + i * 8
             let offset = data.withUnsafeBytes { $0.load(fromByteOffset: entryOffset, as: UInt32.self) }
             let count = data.withUnsafeBytes { $0.load(fromByteOffset: entryOffset + 4, as: UInt32.self) }
-            entries.append(DruseAFWeightEntry(offset: offset, count: count))
+            entries.append(ModelWeightEntry(offset: offset, count: count))
         }
 
-        guard DruseAFWeightLoader.validateEntries(
+        guard ModelWeightEntry.validateEntries(
             entries, totalFloats: totalFloats, expectedCounts: expectedCounts, tag: "PIGNet2"
         ) else { return nil }
 
@@ -104,7 +102,7 @@ struct PIGNet2WeightLoader {
             return nil
         }
 
-        let entryBytes = entries.count * MemoryLayout<DruseAFWeightEntry>.stride
+        let entryBytes = entries.count * MemoryLayout<ModelWeightEntry>.stride
         guard let entryBuffer = device.makeBuffer(bytes: &entries, length: entryBytes, options: .storageModeShared) else {
             print("[PIGNet2] Failed to create entry MTLBuffer")
             return nil

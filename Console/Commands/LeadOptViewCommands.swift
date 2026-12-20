@@ -25,31 +25,42 @@ extension DruseInterpreter {
                 forms: [
                     ConsoleForm(path: ["reference"], summary: "Set the optimization reference: a docked pose (default best; the active ligand when nothing is docked) or a ligand by name",
                                 options: [
-                                    ConsoleParameter(name: "pose", type: .int, summary: "1-based pose rank from 'results' (default 1)"),
+                                    ConsoleParameter(name: "pose", type: .int, summary: "1-based pose rank from 'results' (default 1)", completion: .pose()),
                                     ConsoleParameter(name: "ligand", type: .string,
-                                                     summary: "Active ligand or Ligand Database entry name, used without a pose score")
+                                                     summary: "Active ligand or Ligand Database entry name, used without a pose score",
+                                                     completion: .ligand)
                                 ]) { inv in
                         try selectReference(inv)
                     },
-                    ConsoleForm(path: ["set"], summary: "Change generation parameters, property directions and ADMET filters (kept for later runs)",
-                                options: leadOptParameterOptions) { inv in
-                        guard leadOptParameterOptions.contains(where: { inv.has($0.name) }) else {
+                    ConsoleForm(path: ["set"], summary: "Change generation parameters, property directions, hit criteria and ADMET filters (kept for later runs)",
+                                options: leadOptParameterOptions + leadOptHitOptions) { inv in
+                        let options = leadOptParameterOptions + leadOptHitOptions
+                        guard options.contains(where: { inv.has($0.name) }) else {
                             throw ConsoleError("leadopt set needs at least one option: "
-                                               + leadOptParameterOptions.map { $0.name + "=" }.joined(separator: " "))
+                                               + options.map { $0.name + "=" }.joined(separator: " "))
                         }
                         try applyLeadOptParameters(inv)
                         inv.emit(.success, "Lead-optimization settings updated — 'leadopt config' shows them")
                     },
-                    ConsoleForm(path: ["config"], summary: "Show the reference, generation parameters and ADMET filters") { inv in
+                    ConsoleForm(path: ["config"], summary: "Show the reference, generation parameters, hit criteria and ADMET filters") { inv in
                         inv.emit(.output, leadOptConfig(inv.viewModel))
                     },
-                    ConsoleForm(path: ["defaults"], summary: "Restore every generation parameter and filter to its default") { inv in
+                    ConsoleForm(path: ["groups"], summary: "List the functional groups of the catalogue with the ids 'groups=' and 'exclude=' take, and which are allowed or excluded") { inv in
+                        inv.emit(.output, leadOptGroups(inv.viewModel))
+                    },
+                    ConsoleForm(path: ["vectors"], summary: "Analyze 3D pocket exit vectors on the docked reference pose (clearance, polarity, nearby protein BUPA)",
+                                options: [
+                                    ConsoleParameter(name: "view", type: .bool, summary: "Display or hide 3D exit-vector arrows in the viewport")
+                                ]) { inv in
+                        try listExitVectors(inv)
+                    },
+                    ConsoleForm(path: ["defaults"], summary: "Restore every generation parameter, hit criterion and filter to its default") { inv in
                         try requireLeadOptIdle(inv.viewModel)
                         inv.viewModel.leadOpt.resetParameters()
                         inv.emit(.output, leadOptConfig(inv.viewModel))
                         inv.emit(.success, "Lead-optimization settings reset to defaults")
                     },
-                    ConsoleForm(path: ["generate"], summary: "Generate property-directed analogs (options as in 'leadopt set'); passing analogs go to the Ligand Database",
+                    ConsoleForm(path: ["generate"], summary: "Generate property-directed analogs (generation options as in 'leadopt set'); passing analogs go to the Ligand Database",
                                 options: leadOptParameterOptions) { inv in
                         try await generateAnalogs(inv)
                     },
@@ -57,12 +68,14 @@ extension DruseInterpreter {
                                 options: [
                                     ConsoleParameter(name: "status", type: .choice(["all"] + AnalogStatusName.all.map(\.name)),
                                                      summary: "Only analogs with this status (default all)"),
+                                    ConsoleParameter(name: "hits", type: .bool,
+                                                     summary: "on: only the hits by the current criteria (see 'leadopt set min-gain=')"),
                                     ConsoleParameter(name: "top", type: .int, summary: "Show at most N rows")
                                 ]) { inv in
                         try listAnalogs(inv)
                     },
                     ConsoleForm(path: ["show"], summary: "Details of one analog: SMILES, descriptors and deltas, ADMET predictions, docking score",
-                                arguments: [ConsoleParameter(name: "n", type: .int, summary: "1-based row from 'leadopt list'")]) { inv in
+                                arguments: [ConsoleParameter(name: "n", type: .int, summary: "1-based row from 'leadopt list'", completion: .analog)]) { inv in
                         try await showAnalog(inv)
                     },
                     ConsoleForm(path: ["dock"], summary: "Mini-dock the new analogs with the reference's scoring function and pocket (reduced budget)") { inv in
@@ -106,9 +119,13 @@ extension DruseInterpreter {
                 examples: [
                     "leadopt reference pose=1",
                     "leadopt reference ligand=imatinib",
-                    "leadopt set count=25 similarity=0.6 polarity=0.5 herg=on max-logp=5",
+                    "leadopt vectors view=on",
+                    "leadopt set count=25 similarity=0.6 polarity=0.5 pains=on brenk=on min-qed=0.5 max-sa=4.5",
+                    "leadopt set edits=scan,swap,fluorine-scan,escape-flatness pocket-guided=on min-clearance=2.5",
+                    "leadopt set core-mode=tethered core-radius=0.5 core-k=10 enumerate-states=on",
                     "leadopt generate count=30 keep-scaffold=off",
-                    "leadopt list status=docked top=10",
+                    "leadopt set min-gain=1 limit-growth=on max-dmw=40",
+                    "leadopt list hits=on top=10",
                     "leadopt show 1",
                     "leadopt dock",
                     "leadopt send database"
@@ -125,6 +142,15 @@ extension DruseInterpreter {
         ConsoleParameter(name: "count", type: .int, summary: "Maximum number of analogs to generate (1–500, default 50)"),
         ConsoleParameter(name: "similarity", type: .float, summary: "Minimum Tanimoto similarity to the reference (0–1, default 0.7)"),
         ConsoleParameter(name: "keep-scaffold", type: .bool, summary: "Edit R-groups only, never ring atoms (default on)"),
+        ConsoleParameter(name: "edits", type: .string,
+                         summary: "Types of edit, comma-separated: scan (aromatic/sp³ C–H & N–H), swap, bioisostere, fluorine-scan, escape-flatness, ring-closure; or all (default all)",
+                         completion: .editFamilies),
+        ConsoleParameter(name: "groups", type: .string,
+                         summary: "Groups scan and swap may add: comma-separated ids from 'leadopt groups', or default / all (hydrogen allows removing substituents)",
+                         completion: .functionalGroups(presets: ["default", "all"])),
+        ConsoleParameter(name: "exclude", type: .string,
+                         summary: "Groups no analog may contain unless the reference does: comma-separated ids from 'leadopt groups', or none (default none)",
+                         completion: .functionalGroups(presets: ["none"])),
         ConsoleParameter(name: "polarity", type: .float, summary: "Polarity direction: -1 less polar … +1 more polar (default 0)"),
         ConsoleParameter(name: "rigidity", type: .float, summary: "Rigidity direction: -1 more flexible … +1 more rigid (default 0)"),
         ConsoleParameter(name: "lipophilicity", type: .float, summary: "Lipophilicity direction: -1 hydrophilic … +1 lipophilic (default 0)"),
@@ -133,7 +159,38 @@ extension DruseInterpreter {
         ConsoleParameter(name: "veber", type: .bool, summary: "Reject analogs violating Veber's rules (default off)"),
         ConsoleParameter(name: "herg", type: .bool, summary: "Reject analogs with predicted hERG liability > 0.5 (default off)"),
         ConsoleParameter(name: "cyp", type: .bool, summary: "Reject analogs with predicted CYP2D6 or CYP3A4 inhibition > 0.5 (default off)"),
-        ConsoleParameter(name: "max-logp", type: .float, summary: "Reject analogs with logP above this value (default 7)")
+        ConsoleParameter(name: "bbb", type: .bool, summary: "Reject analogs with predicted BBB permeability < 0.5 (default off)"),
+        ConsoleParameter(name: "max-logp", type: .float, summary: "Reject analogs with logP above this value (default 7)"),
+        ConsoleParameter(name: "max-mw", type: .float, summary: "Reject analogs with molecular weight above this value in Da (1000 = off, default 1000)"),
+        ConsoleParameter(name: "max-tpsa", type: .float, summary: "Reject analogs with TPSA above this value in Å² (250 = off, default 250)"),
+        ConsoleParameter(name: "max-rotb", type: .int, summary: "Reject analogs with rotatable bonds above this count (20 = off, default 20)"),
+        ConsoleParameter(name: "min-logs", type: .float, summary: "Reject analogs with predicted aqueous solubility (logS) below this value (-10 = off, default -10)"),
+        ConsoleParameter(name: "pains", type: .bool, summary: "Reject analogs matching RDKit PAINS (A/B/C) structural alerts (default off)"),
+        ConsoleParameter(name: "brenk", type: .bool, summary: "Reject analogs matching RDKit Brenk structural alerts (default off)"),
+        ConsoleParameter(name: "min-qed", type: .float, summary: "Minimum Bickerton QED score 0–1 (default 0)"),
+        ConsoleParameter(name: "max-sa", type: .float, summary: "Maximum Synthetic Accessibility score 1–10 (default 10)"),
+        ConsoleParameter(name: "min-fsp3", type: .float, summary: "Minimum sp³ carbon fraction 0–1 (default 0)"),
+        ConsoleParameter(name: "enumerate-states", type: .bool, summary: "Enumerate dominant pH protomer & unassigned stereoisomers before mini-docking (default on)"),
+        ConsoleParameter(name: "pocket-guided", type: .bool, summary: "Filter blocked 3D exit vectors and rank substituents by clearance & subpocket polarity (default off)"),
+        ConsoleParameter(name: "min-clearance", type: .float, summary: "Minimum 3D exit-vector clearance in Å when pocket-guided=on (default 2.5)"),
+        ConsoleParameter(name: "sites", type: .string, summary: "Comma-separated 1-based atom numbers from 'leadopt vectors' to target, or 'all'")
+    ]
+
+    /// Hit criteria. Only `leadopt set` takes them: they judge analogs after docking instead of
+    /// steering generation.
+    private static let leadOptHitOptions: [ConsoleParameter] = [
+        ConsoleParameter(name: "min-gain", type: .float,
+                         summary: "Smallest improvement over the reference score that makes a hit, in kcal/mol or pKi (0 = any improvement, default 0.5)"),
+        ConsoleParameter(name: "limit-growth", type: .bool,
+                         summary: "Hits may not exceed max-dmw and max-dlogp over the reference (default off)"),
+        ConsoleParameter(name: "max-dmw", type: .float, summary: "Largest molecular-weight increase of a hit, in Da (default 50)"),
+        ConsoleParameter(name: "max-dlogp", type: .float, summary: "Largest logP increase of a hit (default 1)"),
+        ConsoleParameter(name: "core-mode", type: .choice(["off", "tethered", "hard"]),
+                         summary: "Core-constrained mini-docking against the reference pose: off, tethered (default) or hard"),
+        ConsoleParameter(name: "core-k", type: .float, summary: "Core tether harmonic constant in kcal/mol/Å² (1–200, default 10)"),
+        ConsoleParameter(name: "core-radius", type: .float, summary: "Core tether flat-bottom free radius in Å (0–2.5, default 0.5)"),
+        ConsoleParameter(name: "mini-budget", type: .choice(["fast", "balanced", "thorough"]),
+                         summary: "In-panel mini-docking search budget: fast, balanced (default), or thorough")
     ]
 
     /// Validates every given parameter option first, then writes them all, so a bad value
@@ -155,9 +212,71 @@ extension DruseInterpreter {
         if let maxLogP = inv.double("max-logp"), !(-5...15).contains(maxLogP) {
             throw ConsoleError("max-logp must be between -5 and 15")
         }
+        if let maxMW = inv.double("max-mw"), !(100...2000).contains(maxMW) {
+            throw ConsoleError("max-mw must be between 100 and 2000")
+        }
+        if let maxTPSA = inv.double("max-tpsa"), !(20...500).contains(maxTPSA) {
+            throw ConsoleError("max-tpsa must be between 20 and 500")
+        }
+        if let maxRotB = inv.int("max-rotb"), !(0...50).contains(maxRotB) {
+            throw ConsoleError("max-rotb must be between 0 and 50")
+        }
+        if let minLogS = inv.double("min-logs"), !(-12...2).contains(minLogS) {
+            throw ConsoleError("min-logs must be between -12 and 2")
+        }
+        if let gain = inv.double("min-gain"), !(0...20).contains(gain) {
+            throw ConsoleError("min-gain must be between 0 and 20")
+        }
+        let families = try inv.string("edits").map(parseEditFamilies)
+        let allowedGroups = try inv.string("groups").map {
+            try parseGroupIDs($0, option: "groups", presets: ["default": FunctionalGroupCatalog.defaultAllowIDs,
+                                                               "all": Set(FunctionalGroupCatalog.all.map(\.id))])
+        }
+        let excludedGroups = try inv.string("exclude").map { text -> Set<String> in
+            let ids = try parseGroupIDs(text, option: "exclude", presets: ["none": []])
+            if ids.contains("H") {
+                throw ConsoleError("hydrogen cannot be excluded — to stop swaps removing substituents, leave H out of groups=")
+            }
+            return ids
+        }
+        if let dMW = inv.double("max-dmw"), !(0...500).contains(dMW) {
+            throw ConsoleError("max-dmw must be between 0 and 500")
+        }
+        if let dLogP = inv.double("max-dlogp"), !(0...10).contains(dLogP) {
+            throw ConsoleError("max-dlogp must be between 0 and 10")
+        }
+        if let coreK = inv.double("core-k"), !(1...200).contains(coreK) {
+            throw ConsoleError("core-k must be between 1 and 200")
+        }
+        if let coreRadius = inv.double("core-radius"), !(0...2.5).contains(coreRadius) {
+            throw ConsoleError("core-radius must be between 0 and 2.5")
+        }
+        if let minQED = inv.double("min-qed"), !(0...1).contains(minQED) {
+            throw ConsoleError("min-qed must be between 0 and 1")
+        }
+        if let maxSA = inv.double("max-sa"), !(1...10).contains(maxSA) {
+            throw ConsoleError("max-sa must be between 1 and 10")
+        }
+        if let minFsp3 = inv.double("min-fsp3"), !(0...1).contains(minFsp3) {
+            throw ConsoleError("min-fsp3 must be between 0 and 1")
+        }
+        if let minClear = inv.double("min-clearance"), !(0.5...8.0).contains(minClear) {
+            throw ConsoleError("min-clearance must be between 0.5 and 8.0 Å")
+        }
+        let parsedSites: Set<Int>? = try inv.string("sites").map { text in
+            if text.trimmingCharacters(in: .whitespaces).lowercased() == "all" { return [] }
+            let parts = commaSeparated(text)
+            return Set(try parts.map { tok in
+                guard let n = Int(tok), n >= 1 else { throw ConsoleError("invalid site index '\(tok)' — use 1-based atom numbers from 'leadopt vectors'") }
+                return n - 1
+            })
+        }
         if let count = inv.int("count") { vm.leadOpt.analogCount = count }
         if let similarity = inv.double("similarity") { vm.leadOpt.similarityThreshold = Float(similarity) }
         if let keep = inv.bool("keep-scaffold") { vm.leadOpt.keepScaffold = keep }
+        if let families { vm.leadOpt.editFamilies = families }
+        if let allowedGroups { vm.leadOpt.allowedGroupIDs = allowedGroups }
+        if let excludedGroups { vm.leadOpt.deniedGroupIDs = excludedGroups }
         if let value = inv.double("polarity") { vm.leadOpt.polarityDirection = Float(value) }
         if let value = inv.double("rigidity") { vm.leadOpt.rigidityDirection = Float(value) }
         if let value = inv.double("lipophilicity") { vm.leadOpt.lipophilicityDirection = Float(value) }
@@ -166,13 +285,49 @@ extension DruseInterpreter {
         if let on = inv.bool("veber") { vm.leadOpt.filterVeber = on }
         if let on = inv.bool("herg") { vm.leadOpt.filterHERG = on }
         if let on = inv.bool("cyp") { vm.leadOpt.filterCYP = on }
+        if let on = inv.bool("bbb") { vm.leadOpt.filterBBB = on }
         if let maxLogP = inv.double("max-logp") { vm.leadOpt.maxLogP = Float(maxLogP) }
+        if let maxMW = inv.double("max-mw") { vm.leadOpt.maxMW = Float(maxMW) }
+        if let maxTPSA = inv.double("max-tpsa") { vm.leadOpt.maxTPSA = Float(maxTPSA) }
+        if let maxRotB = inv.int("max-rotb") { vm.leadOpt.maxRotBonds = maxRotB }
+        if let minLogS = inv.double("min-logs") { vm.leadOpt.minSolubilityLogS = Float(minLogS) }
+        if let budget = inv.string("mini-budget") {
+            switch budget.lowercased() {
+            case "fast": vm.leadOpt.miniDockBudget = .fast
+            case "balanced": vm.leadOpt.miniDockBudget = .balanced
+            case "thorough": vm.leadOpt.miniDockBudget = .thorough
+            default: break
+            }
+        }
+        if let gain = inv.double("min-gain") { vm.leadOpt.minGain = Float(gain) }
+        if let on = inv.bool("limit-growth") { vm.leadOpt.limitGrowth = on }
+        if let dMW = inv.double("max-dmw") { vm.leadOpt.maxDeltaMW = Float(dMW) }
+        if let dLogP = inv.double("max-dlogp") { vm.leadOpt.maxDeltaLogP = Float(dLogP) }
+        if let coreMode = inv.string("core-mode") {
+            switch coreMode.lowercased() {
+            case "off": vm.leadOpt.coreConstraintMode = .off
+            case "tethered": vm.leadOpt.coreConstraintMode = .tethered
+            case "hard": vm.leadOpt.coreConstraintMode = .hard
+            default: break
+            }
+        }
+        if let coreK = inv.double("core-k") { vm.leadOpt.coreTetherForceConstant = Float(coreK) }
+        if let coreRadius = inv.double("core-radius") { vm.leadOpt.coreFlatBottomRadius = Float(coreRadius) }
+        if let on = inv.bool("pains") { vm.leadOpt.filterPAINS = on }
+        if let on = inv.bool("brenk") { vm.leadOpt.filterBrenk = on }
+        if let v = inv.double("min-qed") { vm.leadOpt.minQED = Float(v) }
+        if let v = inv.double("max-sa") { vm.leadOpt.maxSAScore = Float(v) }
+        if let v = inv.double("min-fsp3") { vm.leadOpt.minFsp3 = Float(v) }
+        if let on = inv.bool("enumerate-states") { vm.leadOpt.enumerateStates = on }
+        if let on = inv.bool("pocket-guided") { vm.leadOpt.pocketGuidedEdits = on }
+        if let v = inv.double("min-clearance") { vm.leadOpt.minVectorClearance = Float(v) }
+        if let parsedSites { vm.leadOpt.selectedExitVectorAtoms = parsedSites }
         if (vm.leadOpt.filterHERG || vm.leadOpt.filterCYP), !vm.admetPredictor.isAvailable {
             inv.emit(.warning, "ADMET models are not loaded — the hERG/CYP filters cannot reject anything")
         }
     }
 
-    /// The `leadopt config` report: reference, parameters in console option spelling, filters.
+    /// The `leadopt config` report: reference, parameters in console option spelling, hit criteria, filters.
     private static func leadOptConfig(_ vm: AppViewModel) -> String {
         let lead = vm.leadOpt
         let onOff = { (on: Bool) in on ? "on" : "off" }
@@ -187,19 +342,114 @@ extension DruseInterpreter {
             ["count", "\(lead.analogCount)"],
             ["similarity", String(format: "%.2f", lead.similarityThreshold)],
             ["keep-scaffold", onOff(lead.keepScaffold)],
+            ["edits", AnalogEditFamily.allCases.filter(lead.editFamilies.contains).map(\.rawValue).joined(separator: ",")],
+            ["groups", lead.allowedGroupIDs == FunctionalGroupCatalog.defaultAllowIDs ? "default"
+                : "\(lead.allowedGroupIDs.count) of \(FunctionalGroupCatalog.all.count) ('leadopt groups' lists them)"],
+            ["exclude", lead.deniedGroupIDs.isEmpty ? "none"
+                : FunctionalGroupCatalog.all.map(\.id).filter(lead.deniedGroupIDs.contains).joined(separator: ",")],
             ["polarity", direction(lead.polarityDirection)],
             ["rigidity", direction(lead.rigidityDirection)],
             ["lipophilicity", direction(lead.lipophilicityDirection)],
             ["size", direction(lead.sizeDirection)],
             ["lipinski", onOff(lead.filterLipinski)],
             ["veber", onOff(lead.filterVeber)],
-            ["herg", onOff(lead.filterHERG)],
-            ["cyp", onOff(lead.filterCYP)],
-            ["max-logp", String(format: "%.1f", lead.maxLogP)],
+            ["herg / cyp / bbb", "\(onOff(lead.filterHERG)) / \(onOff(lead.filterCYP)) / \(onOff(lead.filterBBB))"],
+            ["max-logp / max-mw", String(format: "%.1f / %@", lead.maxLogP, lead.maxMW >= 999 ? "off" : String(format: "%.0f", lead.maxMW))],
+            ["max-tpsa / max-rotb", "\(lead.maxTPSA >= 249 ? "off" : String(format: "%.0f", lead.maxTPSA)) / \(lead.maxRotBonds >= 20 ? "off" : "\(lead.maxRotBonds)")"],
+            ["mini-budget", lead.miniDockBudget.rawValue.lowercased()],
+            ["pains / brenk", "\(onOff(lead.filterPAINS)) / \(onOff(lead.filterBrenk))"],
+            ["min-qed / max-sa / min-fsp3", String(format: "%.2f / %.1f / %.2f", lead.minQED, lead.maxSAScore, lead.minFsp3)],
+            ["enumerate-states", onOff(lead.enumerateStates)],
+            ["pocket-guided", onOff(lead.pocketGuidedEdits) + (lead.pocketGuidedEdits ? String(format: " (≥ %.1f Å)", lead.minVectorClearance) : "")],
+            ["sites", lead.selectedExitVectorAtoms.isEmpty ? "all" : lead.selectedExitVectorAtoms.sorted().map { "\($0 + 1)" }.joined(separator: ",")],
+            ["min-gain", String(format: "%.2f %@", lead.minGain, lead.scoringMethod.unitLabel)],
+            ["limit-growth", onOff(lead.limitGrowth)],
+            ["max-dmw", String(format: "%.0f", lead.maxDeltaMW)],
+            ["max-dlogp", String(format: "%.2f", lead.maxDeltaLogP)],
+            ["core-mode", lead.coreConstraintMode.rawValue.lowercased()
+                + (lead.coreConstraintMode == .off ? "" : String(format: " (k=%.0f, r=%.1f Å)", lead.coreTetherForceConstant, lead.coreFlatBottomRadius))],
             ["analogs", lead.analogs.isEmpty ? "none"
-                : "\(lead.analogs.count) (\(lead.passedFilterCount) passed filters, \(lead.dockedAnalogCount) docked)"]
+                : "\(lead.analogs.count) (\(lead.passedFilterCount) passed filters, \(lead.dockedAnalogCount) docked"
+                + (lead.referenceScore == nil || lead.dockedAnalogCount == 0 ? "" : ", \(lead.hitCount) hits") + ")"]
         ]
         return ConsoleTable.render(["Setting", "Value"], rows)
+    }
+
+    /// The edit types of an `edits=` value: comma-separated names, or `all`.
+    private static func parseEditFamilies(_ text: String) throws -> Set<AnalogEditFamily> {
+        let words = commaSeparated(text).map { $0.lowercased() }
+        if words == ["all"] { return Set(AnalogEditFamily.allCases) }
+        guard !words.isEmpty else { throw ConsoleError("edits needs at least one of: scan, swap, bioisostere, all") }
+        return Set(try words.map { word in
+            guard let family = AnalogEditFamily(rawValue: word) else {
+                throw ConsoleError("unknown edit type '\(word)' — use scan, swap, bioisostere or all")
+            }
+            return family
+        })
+    }
+
+    /// Group ids of a `groups=` or `exclude=` value: comma-separated catalogue ids (any case), or a preset name.
+    private static func parseGroupIDs(_ text: String, option: String, presets: [String: Set<String>]) throws -> Set<String> {
+        if let preset = presets[text.trimmingCharacters(in: .whitespaces).lowercased()] { return preset }
+        let words = commaSeparated(text)
+        guard !words.isEmpty else {
+            throw ConsoleError("\(option) needs group ids from 'leadopt groups', or \(presets.keys.sorted().joined(separator: " / "))")
+        }
+        return Set(try words.map { word in
+            guard let group = FunctionalGroupCatalog.all.first(where: { $0.id.lowercased() == word.lowercased() }) else {
+                throw ConsoleError("unknown group '\(word)' — 'leadopt groups' lists the ids")
+            }
+            return group.id
+        })
+    }
+
+    private static func commaSeparated(_ text: String) -> [String] {
+        text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    /// The `leadopt groups` report: every catalogue group with its console id and its allow / exclude state.
+    private static func leadOptGroups(_ vm: AppViewModel) -> String {
+        let lead = vm.leadOpt
+        let rows = FunctionalGroupCatalog.all.map { group -> [String] in
+            [group.id, group.displayName, group.category.rawValue,
+             lead.allowedGroupIDs.contains(group.id) ? "yes" : "",
+             lead.deniedGroupIDs.contains(group.id) ? "yes" : ""]
+        }
+        return ConsoleTable.render(["Id", "Group", "Category", "Allowed", "Excluded"], rows)
+    }
+
+    private static func listExitVectors(_ inv: ConsoleInvocation) throws {
+        let vm = inv.viewModel
+        guard vm.leadOpt.hasReference else {
+            throw ConsoleError("no reference — run 'leadopt reference' first")
+        }
+        vm.refreshLeadOptExitVectors()
+        let sites = vm.leadOpt.exitVectors
+        guard !sites.isEmpty else {
+            throw ConsoleError("no 3D exit vectors available — set a docked reference pose with a loaded receptor")
+        }
+        let rows = sites.map { s in
+            [
+                "\(s.id + 1)",
+                s.atomLabel,
+                s.kind.rawValue,
+                String(format: "%.2f", s.clearanceAngstrom),
+                s.clearanceClass.rawValue,
+                s.polarityLabel,
+                s.nearbyProteinBUPA ?? "—",
+                s.recommendedGroups.isEmpty ? "—" : s.recommendedGroups.joined(separator: ",")
+            ]
+        }
+        inv.emit(.output, ConsoleTable.render(
+            ["Site", "Atom", "Type", "Clear Å", "Class", "Subpocket", "Nearby BUPA", "Suggested"],
+            rows, rightAligned: [0, 3]
+        ))
+        let openCount = sites.filter { $0.clearanceClass == .open }.count
+        if let show = inv.bool("view") {
+            vm.leadOpt.showExitVectorsIn3D = show
+            vm.syncExitVectorIndicatorsIn3D()
+        }
+        inv.emit(.success, "\(sites.count) exit vectors analyzed (\(openCount) open ≥ 3.8 Å) — target with 'leadopt set sites=<n> pocket-guided=on'")
     }
 
     // MARK: leadopt reference
@@ -254,6 +504,11 @@ extension DruseInterpreter {
             if let hint = ConsoleSuggest.closest(name.lowercased(), in: names.map { $0.lowercased() }),
                let original = names.first(where: { $0.lowercased() == hint }) {
                 message += " — did you mean '\(original)'?"
+            } else if !names.isEmpty {
+                let preview = names.prefix(8).joined(separator: ", ")
+                message += " — available: \(preview)\(names.count > 8 ? ", …" : "")"
+            } else {
+                message += " — add a ligand with 'ligand smiles \"…\"' or 'load <file.sdf>'"
             }
             throw ConsoleError(message)
         }
@@ -271,7 +526,7 @@ extension DruseInterpreter {
         try applyLeadOptParameters(inv)
         let databaseBefore = vm.ligandDB.entries.count
         guard let task = vm.generateOptimizedAnalogs() else {
-            throw ConsoleError("analog generation could not start: the reference SMILES of \(vm.leadOpt.referenceName) could not be tokenized")
+            throw ConsoleError(vm.workspace.statusMessage)
         }
         await inv.withProgress({
             guard vm.leadOpt.isGenerating else { return nil }
@@ -282,7 +537,7 @@ extension DruseInterpreter {
         let active = vm.leadOpt.analogs.filter { $0.status == .generated }.count
         guard active > 0 else {
             throw ConsoleError(vm.leadOpt.analogs.isEmpty
-                ? "no analogs could be generated — try keep-scaffold=off or a lower similarity"
+                ? vm.workspace.statusMessage
                 : "all \(vm.leadOpt.analogs.count) analogs were filtered out — loosen the ADMET filters ('leadopt config')")
         }
         let filtered = vm.leadOpt.analogs.count - active
@@ -297,19 +552,13 @@ extension DruseInterpreter {
         let vm = inv.viewModel
         try requireAnalogs(vm)
         try requireLeadOptIdle(vm)
-        let pending = vm.leadOpt.analogs.filter { $0.status == .generated }.count
-        guard pending > 0 else {
+        let pending = Set(vm.leadOpt.pendingAnalogs.map(\.id))
+        guard !pending.isEmpty else {
             throw ConsoleError("every analog is already docked or filtered — run 'leadopt generate' for new ones")
-        }
-        guard vm.docking.dockingEngine != nil, vm.docking.selectedPocket != nil else {
-            throw ConsoleError("dock the reference ligand first — analog docking reuses its receptor and pocket")
-        }
-        if vm.docking.isDocking || vm.docking.isBatchDocking {
-            throw ConsoleError("a docking run is in progress — wait for it or 'dock stop'")
         }
         let start = Date()
         guard let task = vm.dockAnalogs() else {
-            throw ConsoleError("analog docking could not start — see the activity log")
+            throw ConsoleError(vm.workspace.statusMessage)
         }
         await inv.withProgress({
             let progress = vm.leadOpt.dockingProgress
@@ -320,12 +569,12 @@ extension DruseInterpreter {
         }) {
             await task.value
         }
-        let docked = vm.leadOpt.analogs.filter { $0.status == .docked }
+        let docked = vm.leadOpt.analogs.filter { pending.contains($0.id) && $0.status == .docked }
         guard let best = docked.first, let bestScore = best.bestScore else {
             throw ConsoleError("no analog produced a pose — see the activity log")
         }
         let method = vm.leadOpt.scoringMethod
-        var line = "Docked \(docked.count)/\(pending) analogs in \(ConsoleFormat.seconds(Date().timeIntervalSince(start))); "
+        var line = "Docked \(docked.count)/\(pending.count) analogs in \(ConsoleFormat.seconds(Date().timeIntervalSince(start))) · "
             + "best \(best.name) \(String(format: "%.2f", bestScore)) \(method.unitLabel)"
         if let reference = vm.leadOpt.referenceScore {
             line += String(format: " (reference %.2f)", reference)
@@ -351,6 +600,16 @@ extension DruseInterpreter {
         guard !rows.isEmpty else {
             inv.emit(.output, "No analog has status '\(inv.string("status") ?? "")'")
             return
+        }
+        if inv.bool("hits") == true {
+            guard vm.leadOpt.referenceScore != nil else {
+                throw ConsoleError("the reference has no pose score, so there are no hits to select ('leadopt reference pose=N')")
+            }
+            rows = rows.filter { vm.leadOpt.verdict(of: $0.element) == .hit }
+            guard !rows.isEmpty else {
+                inv.emit(.output, "No hit — lower min-gain or dock more analogs ('leadopt config' shows the criteria)")
+                return
+            }
         }
         let shown = Array(rows.prefix(inv.int("top") ?? rows.count))
         inv.emit(.output, analogTable(vm, analogs: shown)
@@ -381,8 +640,21 @@ extension DruseInterpreter {
         var score = analog.bestScore.map { String(format: "%.2f %@", $0, method.unitLabel) } ?? "not docked"
         if let s = analog.bestScore, let ref = vm.leadOpt.referenceScore {
             score += String(format: " (reference %.2f, Δ %+.2f)", ref, s - ref)
+            if vm.leadOpt.verdict(of: analog) == .hit { score += " — hit" }
         }
         lines.append("Score      \(score)")
+        if let rmsd = analog.coreRMSD {
+            let coreAtoms = analog.matchedCoreAtoms.map { " (\($0) MCS atoms)" } ?? ""
+            lines.append(String(format: "Core RMSD  %.2f Å%@", rmsd, coreAtoms))
+        }
+        if let stateLabel = analog.dockedStateLabel {
+            lines.append("State      \(stateLabel)")
+        }
+        if let mc = analog.medChem {
+            let alerts = (mc.painsNames + mc.brenkNames).isEmpty ? "none" : (mc.painsNames + mc.brenkNames).joined(separator: ", ")
+            lines.append(String(format: "MedChem    QED %.2f · SA %.1f · PAINS %d · Brenk %d (%@)",
+                                mc.qed, mc.saScore, mc.painsCount, mc.brenkCount, alerts))
+        }
         if let d = analog.descriptors {
             let delta = { (value: Float, ref: Float?) in ref.map { String(format: " (%+.1f)", value - $0) } ?? "" }
             let deltaInt = { (value: Int, ref: Int?) in ref.map { String(format: " (%+d)", value - $0) } ?? "" }
@@ -441,17 +713,21 @@ extension DruseInterpreter {
     /// Analog rows numbered by their position in `leadOpt.analogs` (the numbering `show` takes).
     private static func analogTable(_ vm: AppViewModel, analogs: [(offset: Int, element: LeadOptAnalog)]) -> String {
         let f = { (value: Float?) in value.map { String(format: "%+.1f", $0) } ?? "—" }
+        let lead = vm.leadOpt
         let rows = analogs.map { i, analog -> [String] in
             [
                 "\(i + 1)", analog.name, AnalogStatusName.name(of: analog.status),
                 analog.bestScore.map { String(format: "%.2f", $0) } ?? "—",
+                lead.referenceScore.flatMap { ref in analog.bestScore.map { String(format: "%+.2f", $0 - ref) } } ?? "—",
+                analog.coreRMSD.map { String(format: "%.2f", $0) } ?? "—",
+                lead.verdict(of: analog) == .hit ? "hit" : "",
                 f(analog.deltaMW), f(analog.deltaLogP), f(analog.deltaTPSA),
                 analog.deltaRotBonds.map { String(format: "%+d", $0) } ?? "—",
                 analog.smiles.count > 40 ? String(analog.smiles.prefix(39)) + "…" : analog.smiles
             ]
         }
-        return ConsoleTable.render(["#", "Name", "Status", vm.leadOpt.scoringMethod.unitLabel, "ΔMW", "ΔlogP", "ΔTPSA", "ΔRotB", "SMILES"],
-                                   rows, rightAligned: [0, 3, 4, 5, 6, 7])
+        return ConsoleTable.render(["#", "Name", "Status", lead.scoringMethod.unitLabel, "Δscore", "CoreÅ", "Hit", "ΔMW", "ΔlogP", "ΔTPSA", "ΔRotB", "SMILES"],
+                                   rows, rightAligned: [0, 3, 4, 5, 7, 8, 9, 10])
     }
 
     // MARK: - view
@@ -473,6 +749,7 @@ extension DruseInterpreter {
                                     ConsoleParameter(name: "ligand-mode", type: .choice(ligandModes), summary: "Render mode of the ligand; auto follows the protein (ball-and-stick under ribbon)"),
                                     ConsoleParameter(name: "hydrogens", type: .bool, summary: "Show hydrogen atoms"),
                                     ConsoleParameter(name: "lighting", type: .choice(["uniform", "directional"]), summary: "Uniform or directional lighting"),
+                                    ConsoleParameter(name: "depth-cue", type: .bool, summary: "Dim atoms behind the view centre so the far side recedes"),
                                     ConsoleParameter(name: "scheme", type: .choice(ViewNames.names(ViewNames.colorSchemes)), summary: "Colour scheme: element (CPK), ligand-focus (grey protein, gold ligand) or chain"),
                                     ConsoleParameter(name: "surface", type: .bool, summary: "Show the molecular surface"),
                                     ConsoleParameter(name: "side-chains", type: .choice(ViewNames.names(ViewNames.sideChains)), summary: "Side chains drawn in ribbon mode")
@@ -483,7 +760,8 @@ extension DruseInterpreter {
                                 options: [
                                     ConsoleParameter(name: "visible", type: .bool, summary: "Show the protein"),
                                     ConsoleParameter(name: "mode", type: .choice(renderModes), summary: "Render mode (also resets ligand-mode to auto)"),
-                                    ConsoleParameter(name: "color", type: .string, summary: "element, chain, or a colour (name, #rrggbb or r,g,b) for every chain"),
+                                    ConsoleParameter(name: "color", type: .string, summary: "element, chain, or a colour (name, #rrggbb or r,g,b) for every chain",
+                                                     completion: .color(extras: ["element", "chain"])),
                                     ConsoleParameter(name: "scope", type: .choice(["carbons", "all"]), summary: "Colour carbons only or every atom (default carbons)"),
                                     ConsoleParameter(name: "side-chains", type: .choice(ViewNames.names(ViewNames.sideChains)), summary: "Side chains drawn in ribbon mode")
                                 ]) { inv in
@@ -493,16 +771,18 @@ extension DruseInterpreter {
                                 options: [
                                     ConsoleParameter(name: "visible", type: .bool, summary: "Show the ligand"),
                                     ConsoleParameter(name: "mode", type: .choice(ligandModes), summary: "Render mode; auto follows the protein"),
-                                    ConsoleParameter(name: "carbon-color", type: .string, summary: "Ligand carbon colour (name, #rrggbb or r,g,b), or default"),
+                                    ConsoleParameter(name: "carbon-color", type: .string, summary: "Ligand carbon colour (name, #rrggbb or r,g,b), or default",
+                                                     completion: .color(extras: ["default"])),
                                     ConsoleParameter(name: "carbons-only", type: .bool, summary: "Apply carbon-color to carbons only (on) or to every atom (off)")
                                 ]) { inv in
                         try setLigandView(inv)
                     },
                     ConsoleForm(path: ["chain"], summary: "One chain: visibility and colour",
-                                arguments: [ConsoleParameter(name: "id", type: .string, summary: "Chain identifier, e.g. A")],
+                                arguments: [ConsoleParameter(name: "id", type: .string, summary: "Chain identifier, e.g. A", completion: .chain())],
                                 options: [
                                     ConsoleParameter(name: "visible", type: .bool, summary: "Show the chain"),
-                                    ConsoleParameter(name: "color", type: .string, summary: "cpk, chain (palette colour) or a colour (name, #rrggbb or r,g,b)"),
+                                    ConsoleParameter(name: "color", type: .string, summary: "cpk, chain (palette colour) or a colour (name, #rrggbb or r,g,b)",
+                                                     completion: .color(extras: ["cpk", "chain"])),
                                     ConsoleParameter(name: "scope", type: .choice(["carbons", "all"]), summary: "Colour carbons only or every atom")
                                 ]) { inv in
                         try setChainView(inv)
@@ -539,7 +819,8 @@ extension DruseInterpreter {
                                 arguments: [ConsoleParameter(name: "show", type: .bool, summary: "on or off (default on)", isOptional: true)],
                                 options: [
                                     ConsoleParameter(name: "width", type: .float, summary: "Line width in screen pixels (0.5–10)"),
-                                    ConsoleParameter(name: "color", type: .string, summary: "Line colour (name, #rrggbb or r,g,b)")
+                                    ConsoleParameter(name: "color", type: .string, summary: "Line colour (name, #rrggbb or r,g,b)",
+                                                     completion: .color())
                                 ],
                                 isGUIOnly: true) { inv in
                         try setGridBox(inv)
@@ -583,11 +864,13 @@ extension DruseInterpreter {
                             throw ConsoleError("zoom factor must be between 0.05 and 20")
                         }
                         guard let renderer = inv.viewModel.renderer else { throw ConsoleError("the 3D view is not ready") }
+                        renderer.camera.settle()
                         renderer.camera.distance = max(0.5, renderer.camera.distance / Float(factor))
                         renderer.setNeedsRedraw()
                     },
                     ConsoleForm(path: ["snapshot"], summary: "Render the 3D view offscreen to an image (.png, .jpg or .tiff); also works headless",
-                                arguments: [ConsoleParameter(name: "file", type: .path, summary: "Output image file")],
+                                arguments: [ConsoleParameter(name: "file", type: .path, summary: "Output image file",
+                                                             completion: .path(extensions: ["png", "jpg", "jpeg", "tiff"]))],
                                 options: [
                                     ConsoleParameter(name: "width", type: .int, summary: "Width in pixels (default: the viewport, or 1600)"),
                                     ConsoleParameter(name: "height", type: .int, summary: "Height in pixels (default: the viewport, or 1200)"),
@@ -641,10 +924,10 @@ extension DruseInterpreter {
         }
     }
 
-    /// Applies the global display options of `view` (render mode, ligand mode, hydrogens, lighting, colour scheme, surface, side chains).
+    /// Applies the global display options of `view` (render mode, ligand mode, hydrogens, lighting, depth cueing, colour scheme, surface, side chains).
     private static func setGeneralView(_ inv: ConsoleInvocation) throws {
         let vm = inv.viewModel
-        let names = ["mode", "ligand-mode", "hydrogens", "lighting", "scheme", "surface", "side-chains"]
+        let names = ["mode", "ligand-mode", "hydrogens", "lighting", "depth-cue", "scheme", "surface", "side-chains"]
         guard names.contains(where: inv.has) else {
             throw ConsoleError("view needs at least one option (\(names.map { $0 + "=" }.joined(separator: " "))) "
                                + "or a subcommand — see 'help view'")
@@ -666,6 +949,10 @@ extension DruseInterpreter {
             if (lighting == "directional") != vm.workspace.useDirectionalLighting { vm.toggleLighting() }
             changes.append("\(lighting) lighting")
         }
+        if let enabled = inv.bool("depth-cue") {
+            vm.setDepthCueing(enabled)
+            changes.append("depth cueing \(enabled ? "on" : "off")")
+        }
         if let scheme = ViewNames.lookup(inv.string("scheme"), in: ViewNames.colorSchemes) {
             vm.workspace.colorScheme = scheme
             vm.pushToRenderer()
@@ -677,7 +964,8 @@ extension DruseInterpreter {
             changes.append("side chains \(mode.rawValue.lowercased())")
         }
         if let show = inv.bool("surface") {
-            if show != vm.workspace.showSurface { vm.toggleSurface() }
+            if show, vm.molecules.surfaceMolecule == nil { throw ConsoleError("no protein or ligand loaded") }
+            vm.setSurfaceVisible(show)
             changes.append("surface \(show ? "on" : "off")")
         }
         reportViewChange(inv, "View: " + changes.joined(separator: ", "))
@@ -715,7 +1003,7 @@ extension DruseInterpreter {
         }
         let scope: WorkspaceState.ChainColorScope? = inv.string("scope").map { $0 == "all" ? .allAtoms : .carbonsOnly }
         for chain in protein.chains {
-            if let color { color.apply(toChain: chain.id, in: &vm.workspace) }
+            if let color { color.apply(toChain: chain.id, in: vm.workspace) }
             if let scope { vm.workspace.chainColorScopes[chain.id] = scope }
         }
         if let text = inv.string("color") { changes.append("colour \(text.lowercased())") }
@@ -779,7 +1067,7 @@ extension DruseInterpreter {
             changes.append(visible ? "shown" : "hidden")
         }
         if let color {
-            color.apply(toChain: chain.id, in: &vm.workspace)
+            color.apply(toChain: chain.id, in: vm.workspace)
             changes.append("colour \(inv.string("color")?.lowercased() ?? "")")
         }
         if let scope = inv.string("scope") {
@@ -800,7 +1088,7 @@ extension DruseInterpreter {
         if let probe = inv.double("probe"), !(0.5...5).contains(probe) { throw ConsoleError("probe must be between 0.5 and 5 Å") }
         if let spacing = inv.double("spacing"), !(0.2...2).contains(spacing) { throw ConsoleError("spacing must be between 0.2 and 2 Å") }
         if inv.bool("show") == true || (inv.bool("show") == nil && vm.workspace.showSurface) {
-            guard vm.molecules.protein != nil else { throw ConsoleError("no protein loaded — the surface is computed on the protein") }
+            guard vm.molecules.surfaceMolecule != nil else { throw ConsoleError("no protein or ligand loaded") }
         }
         var changes: [String] = []
         var regenerate = false
@@ -825,7 +1113,7 @@ extension DruseInterpreter {
             changes.append("\(mode.rawValue.lowercased()) colouring")
         }
         if let show = inv.bool("show"), show != vm.workspace.showSurface {
-            vm.toggleSurface()
+            vm.setSurfaceVisible(show)
             regenerate = false
             changes.insert(show ? "shown" : "hidden", at: 0)
         } else if regenerate {
@@ -916,6 +1204,8 @@ extension DruseInterpreter {
         guard ["x", "y", "z"].contains(where: inv.has) else { throw ConsoleError("view rotate needs x=, y= or z= (degrees)") }
         guard let renderer = inv.viewModel.renderer else { throw ConsoleError("the 3D view is not ready") }
         let camera = renderer.camera
+        // Turn from where a `view fit` in flight is heading, not from midway.
+        camera.settle()
         let radians = { (name: String) in Float(inv.double(name) ?? 0) * .pi / 180 }
         // Same axes as mouse orbiting: turn around global Y, tilt around the camera's right
         // axis, roll around the viewing axis.
@@ -965,10 +1255,11 @@ extension DruseInterpreter {
             renderer.backgroundOpacity = vm.workspace.backgroundOpacity
             renderer.surfaceOpacity = vm.workspace.surfaceOpacity
             renderer.lightingMode = vm.workspace.useDirectionalLighting ? 1 : 0
+            renderer.depthCueing = vm.workspace.depthCueing
             vm.pushToRenderer()
             if let pocket = vm.docking.selectedPocket { vm.showGridBoxForPocket(pocket) }
             if !vm.docking.currentInteractions.isEmpty { renderer.updateInteractionLines(vm.docking.currentInteractions) }
-            if vm.workspace.showSurface, vm.molecules.protein != nil {
+            if vm.workspace.showSurface, vm.molecules.surfaceMolecule != nil {
                 vm.generateSurface()
                 await ConsoleObservation.wait { !vm.workspace.isGeneratingSurface }
                 try Task.checkCancellation()
@@ -1024,6 +1315,7 @@ extension DruseInterpreter {
             ["ligand", onOff(w.showLigand)],
             ["hydrogens", onOff(w.showHydrogens)],
             ["lighting", w.useDirectionalLighting ? "directional" : "uniform"],
+            ["depth-cue", onOff(w.depthCueing)],
             ["scheme", ViewNames.name(of: w.colorScheme, in: ViewNames.colorSchemes)],
             ["chains", chainColors],
             ["ligand carbon-color", w.ligandCarbonColor.map(ConsoleColor.describe) ?? "default"],
@@ -1081,7 +1373,7 @@ private enum ViewNames {
 
 /// Colours typed on the console: a name, `#rrggbb`, or `r,g,b` (0–1, or 0–255 when any
 /// component is above 1).
-private enum ConsoleColor {
+enum ConsoleColor {
     static let named: [(String, SIMD3<Float>)] = [
         ("white", SIMD3(1, 1, 1)), ("black", SIMD3(0, 0, 0)), ("gray", SIMD3(0.55, 0.55, 0.55)),
         ("lightgray", SIMD3(0.75, 0.75, 0.75)), ("red", SIMD3(0.90, 0.20, 0.20)), ("green", SIMD3(0.25, 0.75, 0.35)),
@@ -1132,7 +1424,7 @@ private enum ChainColor {
     }
 
     /// Stores this colouring for one chain in the workspace the renderer reads.
-    func apply(toChain id: String, in workspace: inout WorkspaceState) {
+    func apply(toChain id: String, in workspace: WorkspaceState) {
         switch self {
         case .cpk:
             workspace.chainColorModes[id] = .cpk

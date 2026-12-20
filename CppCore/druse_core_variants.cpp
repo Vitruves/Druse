@@ -12,7 +12,7 @@
 #include <map>
 #include <mutex>
 #include <set>
-#include <tbb/parallel_for.h>
+#include "druse_parallel.h"
 
 static std::vector<double> tautomer_population_weights(const std::vector<int> &scores) {
     std::vector<double> weights(scores.size(), 0.0);
@@ -149,30 +149,20 @@ DruseVariantSet* druse_enumerate_protomers(
         std::unique_ptr<RWMol> mol(SmilesToMol(smiles));
         if (!mol) return set;
 
+        MolStandardize::Uncharger().unchargeInPlace(*mol);
         struct IonizableSite {
             int groupIdx;
             int atomIdx;
             std::string label;
         };
         std::vector<IonizableSite> ambiguousSites;
-        std::set<int> seenAtomIdx;
-
-        const auto &patterns = getCompiledPatterns();
-        for (int g = 0; g < kNumIonizableGroups; g++) {
-            if (!patterns[g]) continue;
-
-            std::vector<MatchVectType> matches;
-            SubstructMatch(*mol, *patterns[g], matches);
-            for (const auto &match : matches) {
-                if (match.empty()) continue;
-                int aidx = match[0].second;
-                if (seenAtomIdx.count(aidx)) continue;
-
-                double deltaPKa = std::abs(pH - kIonizableGroups[g].pKa);
-                if (deltaPKa < pkaThreshold) {
-                    ambiguousSites.push_back({g, aidx, kIonizableGroups[g].name});
-                    seenAtomIdx.insert(aidx);
-                }
+        for (const auto &[index, group, isAcid, pKa] : detectIonSitesInternal(*mol)) {
+            if (std::abs(pH - pKa) <= pkaThreshold) {
+                ambiguousSites.push_back({group, index, kIonizableGroups[group].name});
+            } else if (isAcid && pH > pKa) {
+                deprotonateAcidSite(*mol, index);
+            } else if (!isAcid && pH < pKa) {
+                protonateBaseSite(*mol, index);
             }
         }
 
@@ -220,19 +210,8 @@ DruseVariantSet* druse_enumerate_protomers(
 
                 const auto &site = ambiguousSites[s];
                 const auto &grp = kIonizableGroups[site.groupIdx];
-                Atom *atom = rw->getAtomWithIdx(site.atomIdx);
-
-                if (grp.isAcid) {
-                    int nH = atom->getTotalNumHs();
-                    if (nH > 0) {
-                        atom->setNumExplicitHs(nH - 1);
-                        atom->setFormalCharge(atom->getFormalCharge() - 1);
-                    }
-                } else {
-                    int nH = atom->getTotalNumHs();
-                    atom->setNumExplicitHs(nH + 1);
-                    atom->setFormalCharge(atom->getFormalCharge() + 1);
-                }
+                if (grp.isAcid) deprotonateAcidSite(*rw, site.atomIdx);
+                else protonateBaseSite(*rw, site.atomIdx);
 
                 if (!comboLabel.empty()) comboLabel += ", ";
                 comboLabel += std::string(grp.isAcid ? "deprot " : "prot ") + grp.name;
@@ -303,6 +282,23 @@ DruseEnsembleResult* druse_prepare_ligand_ensemble(
     double energyCutoff, int32_t conformersPerForm,
     double temperature
 ) {
+    return druse_prepare_ligand_ensemble_smarts_filtered(
+        smiles, name, pH, pkaThreshold,
+        maxTautomers, maxProtomers,
+        energyCutoff, conformersPerForm, temperature,
+        /*minPopulation=*/0.0, /*dominantOnly=*/false
+    );
+}
+
+DruseEnsembleResult* druse_prepare_ligand_ensemble_smarts_filtered(
+    const char *smiles, const char *name,
+    double pH, double pkaThreshold,
+    int32_t maxTautomers, int32_t maxProtomers,
+    double energyCutoff, int32_t conformersPerForm,
+    double temperature,
+    double minPopulation,
+    bool dominantOnly
+) {
     auto *result = new DruseEnsembleResult();
     memset(result, 0, sizeof(DruseEnsembleResult));
     result->numConformersPerForm = conformersPerForm;
@@ -321,6 +317,11 @@ DruseEnsembleResult* druse_prepare_ligand_ensemble(
             return result;
         }
 
+        // The site logic starts from the neutral molecule: a ligand file that already carries charges (PDBbind
+        // writes ammonium and carboxylate as they are in the complex) would otherwise fail its sanitisation
+        // when a proton is added to an N+, and every site would silently keep the state of the file.
+        MolStandardize::Uncharger().unchargeInPlace(*parentMol);
+
         struct ChemicalForm {
             std::string smi;
             std::unique_ptr<RWMol> mol;
@@ -331,142 +332,30 @@ DruseEnsembleResult* druse_prepare_ligand_ensemble(
         std::vector<ChemicalForm> allForms;
         std::set<std::string> seenSMILES;
 
+        std::vector<IonizableSiteEntry> coupledSites;
+        for (const auto &[index, group, isAcid, pKa] : detectIonSitesInternal(*parentMol))
+            coupledSites.push_back({index, group, isAcid, pKa});
+
+        applySiteProximityCoupling(*parentMol, coupledSites);
+
         struct IonSite { int groupIdx; int atomIdx; bool isAcid; double groupPKa; };
         std::vector<IonSite> allSites;
-        std::set<int> seenAtomIdx;
-        const auto &cachedPats = getCompiledPatterns();
-        for (int g = 0; g < kNumIonizableGroups; g++) {
-            if (!cachedPats[g]) continue;
-            std::vector<MatchVectType> matches;
-            SubstructMatch(*parentMol, *cachedPats[g], matches);
-            for (const auto &m : matches) {
-                if (m.empty()) continue;
-                int aIdx = m[0].second;
-
-                if (!seenAtomIdx.count(aIdx)) {
-                    seenAtomIdx.insert(aIdx);
-                    allSites.push_back({g, aIdx, kIonizableGroups[g].isAcid, kIonizableGroups[g].pKa});
-                }
-
-                if (m.size() > 2) {
-                    const Atom *primaryAtom = parentMol->getAtomWithIdx(aIdx);
-                    const auto *ri = parentMol->getRingInfo();
-                    if (ri && ri->numAtomRings(aIdx) > 0) {
-                        int primaryAN = primaryAtom->getAtomicNum();
-                        bool primaryArom = primaryAtom->getIsAromatic();
-                        unsigned primaryDeg = primaryAtom->getDegree();
-                        unsigned primaryH = primaryAtom->getTotalNumHs();
-                        unsigned primaryFP = neighborEnvironmentFingerprint(*parentMol, aIdx);
-                        for (size_t mi = 1; mi < m.size(); mi++) {
-                            int otherIdx = m[mi].second;
-                            if (seenAtomIdx.count(otherIdx)) continue;
-                            const Atom *other = parentMol->getAtomWithIdx(otherIdx);
-                            if (other->getAtomicNum() == primaryAN &&
-                                ri->numAtomRings(otherIdx) > 0 &&
-                                other->getIsAromatic() == primaryArom &&
-                                other->getDegree() == primaryDeg &&
-                                other->getTotalNumHs() == primaryH &&
-                                neighborEnvironmentFingerprint(*parentMol, otherIdx) == primaryFP) {
-                                seenAtomIdx.insert(otherIdx);
-                                allSites.push_back({g, otherIdx, kIonizableGroups[g].isAcid,
-                                                    kIonizableGroups[g].pKa});
-                            }
-                        }
-                    }
-                }
-
-                if (kIonizableGroups[g].isAcid) {
-                    const Atom *primary = parentMol->getAtomWithIdx(aIdx);
-                    if (primary->getTotalNumHs() == 0) {
-                        for (size_t mi = 1; mi < m.size(); mi++) {
-                            int otherIdx = m[mi].second;
-                            if (seenAtomIdx.count(otherIdx)) continue;
-                            const Atom *other = parentMol->getAtomWithIdx(otherIdx);
-                            if (other->getTotalNumHs() > 0 &&
-                                (other->getAtomicNum() == 8 ||
-                                 other->getAtomicNum() == 16 ||
-                                 other->getAtomicNum() == 7)) {
-                                seenAtomIdx.insert(otherIdx);
-                                allSites.push_back({g, otherIdx, true, kIonizableGroups[g].pKa});
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        {
-            auto *ringInfo = parentMol->getRingInfo();
-            auto distMatrix = MolOps::getDistanceMat(*parentMol);
-            int nAtoms = parentMol->getNumAtoms();
-
-            for (size_t i = 0; i < allSites.size(); i++) {
-                if (allSites[i].isAcid) continue;
-                for (size_t j = i + 1; j < allSites.size(); j++) {
-                    if (allSites[j].isAcid) continue;
-
-                    int ai = allSites[i].atomIdx;
-                    int aj = allSites[j].atomIdx;
-                    int topoDist = (int)distMatrix[ai * nAtoms + aj];
-                    if (topoDist > 6) continue;
-
-                    bool sameRing = false;
-                    if (ringInfo) {
-                        for (const auto &ring : ringInfo->atomRings()) {
-                            bool hasI = false, hasJ = false;
-                            for (int idx : ring) {
-                                if (idx == ai) hasI = true;
-                                if (idx == aj) hasJ = true;
-                            }
-                            if (hasI && hasJ) { sameRing = true; break; }
-                        }
-                    }
-
-                    // Electrostatic pKa depression for nearby basic sites.
-                    // Values calibrated against Caron & Bhatt 2022 polyamine data.
-                    // Previous values (4.5/3.0/1.5/0.5) were too aggressive and
-                    // eliminated legitimate protomers for drug-like molecules.
-                    double depression;
-                    if (sameRing) {
-                        depression = 3.0;
-                    } else if (topoDist <= 3) {
-                        depression = 2.0;
-                    } else if (topoDist <= 5) {
-                        depression = 1.0;
-                    } else {
-                        depression = 0.3;
-                    }
-
-                    if (allSites[i].groupPKa >= allSites[j].groupPKa) {
-                        allSites[j].groupPKa -= depression;
-                    } else {
-                        allSites[i].groupPKa -= depression;
-                    }
-                }
-            }
+        allSites.reserve(coupledSites.size());
+        for (const auto &s : coupledSites) {
+            allSites.push_back({s.groupIdx, s.atomIdx, s.isAcid, s.pKa});
         }
 
         auto washedMol = std::make_unique<RWMol>(*parentMol);
         for (const auto &site : allSites) {
-            Atom *atom = washedMol->getAtomWithIdx(site.atomIdx);
             double deltaPH = pH - site.groupPKa;
 
             if (site.isAcid && deltaPH > pkaThreshold) {
-                int nH = atom->getTotalNumHs();
-                if (nH > 0) {
-                    atom->setNumExplicitHs(nH - 1);
-                    atom->setFormalCharge(atom->getFormalCharge() - 1);
-                }
+                deprotonateAcidSite(*washedMol, site.atomIdx);
             } else if (!site.isAcid && deltaPH < -pkaThreshold) {
-                int nH = atom->getTotalNumHs();
-                atom->setNumExplicitHs(nH + 1);
-                atom->setFormalCharge(atom->getFormalCharge() + 1);
+                protonateBaseSite(*washedMol, site.atomIdx);
             }
         }
-        try { MolOps::sanitizeMol(*washedMol); } catch (...) {
-            washedMol = std::make_unique<RWMol>(*parentMol);
-        }
+        MolOps::sanitizeMol(*washedMol);
 
         std::vector<IonSite> ambSites;
         for (const auto &site : allSites) {
@@ -540,18 +429,14 @@ DruseEnsembleResult* druse_prepare_ligand_ensemble(
                     continue;
                 }
 
-                Atom *atom = rw->getAtomWithIdx(site.atomIdx);
                 if (site.isAcid) {
-                    int nH = atom->getTotalNumHs();
-                    if (nH > 0) {
-                        atom->setNumExplicitHs(nH - 1);
-                        atom->setFormalCharge(atom->getFormalCharge() - 1);
-                    }
+                    deprotonateAcidSite(*rw, site.atomIdx);
                     hhPop *= fracDeprot;
                 } else {
-                    int nH = atom->getTotalNumHs();
-                    atom->setNumExplicitHs(nH + 1);
-                    atom->setFormalCharge(atom->getFormalCharge() + 1);
+                    if (!protonateBaseSite(*rw, site.atomIdx)) {
+                        hhPop *= fracDeprot;
+                        continue;
+                    }
                     hhPop *= fracProt;
                 }
                 if (!comboLabel.empty()) comboLabel += "+";
@@ -611,11 +496,15 @@ DruseEnsembleResult* druse_prepare_ligand_ensemble(
                 enumerator.setMaxTransforms(500);
                 auto tautResult = enumerator.enumerate(*prot.mol);
 
+                // Tautomers are told apart by constitution: RDKit drops the stereo of a centre next to a carbonyl
+                // while it enumerates, and that stereo-less copy of the protomer is not a tautomer.
+                const std::string protomerConstitution = MolToSmiles(*prot.mol, false);
                 int tautCount = 0;
                 for (const auto &taut : tautResult) {
                     if (tautCount >= maxTautomers || (int)allForms.size() >= maxTotalForms) break;
                     auto rw = std::make_unique<RWMol>(*taut);
                     try { MolOps::sanitizeMol(*rw); } catch (...) { continue; }
+                    if (MolToSmiles(*rw, false) == protomerConstitution) continue;
                     std::string tSmi = MolToSmiles(*rw);
 
                     if (seenSMILES.count(tSmi)) continue;
@@ -663,6 +552,40 @@ DruseEnsembleResult* druse_prepare_ligand_ensemble(
             return result;
         }
 
+        // Normalize form populations (hhPop * tautomerWeight) and filter BEFORE 3D embedding.
+        {
+            double popSum = 0.0;
+            for (const auto &f : allForms) popSum += std::max(0.0, f.hhPopulation);
+            if (popSum > 0.0) {
+                for (auto &f : allForms) f.hhPopulation = std::max(0.0, f.hhPopulation) / popSum;
+            } else {
+                double equal = 1.0 / (double)allForms.size();
+                for (auto &f : allForms) f.hhPopulation = equal;
+            }
+            std::stable_sort(allForms.begin(), allForms.end(),
+                [](const ChemicalForm &a, const ChemicalForm &b) {
+                    return a.hhPopulation > b.hhPopulation;
+                });
+            if (dominantOnly && allForms.size() > 1) {
+                allForms.resize(1);
+                allForms[0].hhPopulation = 1.0;
+            } else if (minPopulation > 0.0 && allForms.size() > 1) {
+                std::vector<ChemicalForm> kept;
+                kept.reserve(allForms.size());
+                for (size_t i = 0; i < allForms.size(); i++) {
+                    if (i == 0 || allForms[i].hhPopulation >= minPopulation) {
+                        kept.push_back(std::move(allForms[i]));
+                    }
+                }
+                allForms = std::move(kept);
+                double keptSum = 0.0;
+                for (const auto &f : allForms) keptSum += f.hhPopulation;
+                if (keptSum > 0.0) {
+                    for (auto &f : allForms) f.hhPopulation /= keptSum;
+                }
+            }
+        }
+
         result->numForms = (int)allForms.size();
 
         struct PreparedConformer {
@@ -678,113 +601,151 @@ DruseEnsembleResult* druse_prepare_ligand_ensemble(
         std::vector<PreparedConformer> allConformers;
         std::mutex allConformersMutex;
 
-        // Parallelize across forms (see druse_core_protonation_tools.cpp for
-        // rationale). Inner numThreads=1 to avoid nested-parallelism oversubscription.
-        tbb::parallel_for(0, (int)allForms.size(), [&](int fi) {
-          // An RDKit failure on one form must not abort the whole ensemble
-          // (TBB would rethrow it on the calling thread).
-          try {
-            auto &form = allForms[fi];
-            auto mol = std::make_unique<RWMol>(*form.mol);
-            MolOps::addHs(*mol, false, true);
-
-            DGeomHelpers::EmbedParameters embedParams = DGeomHelpers::ETKDGv3;
-            embedParams.randomSeed = 42;
-            embedParams.pruneRmsThresh = 0.25;
-            embedParams.numThreads = 1;
-            auto cids = DGeomHelpers::EmbedMultipleConfs(*mol, conformersPerForm, embedParams);
-            if (cids.empty()) {
-                int cid = DGeomHelpers::EmbedMolecule(*mol, embedParams);
-                if (cid >= 0) cids.push_back(cid);
-                else {
-                    cid = embed_molecule(*mol);
-                    if (cid >= 0) cids.push_back(cid);
+        if (conformersPerForm <= 0) {
+            allConformers.reserve(allForms.size());
+            for (int fi = 0; fi < (int)allForms.size(); fi++) {
+                auto &form = allForms[fi];
+                auto mol = std::make_unique<RWMol>(*form.mol);
+                MolOps::addHs(*mol, false, false);
+                auto *conf = new Conformer(mol->getNumAtoms());
+                for (unsigned a = 0; a < mol->getNumAtoms(); a++) {
+                    conf->setAtomPos(a, RDGeom::Point3D(0.0, 0.0, 0.0));
                 }
+                mol->addConformer(conf, true);
+                try { computeGasteigerCharges(*mol); } catch (...) {}
+                allConformers.push_back({
+                    std::move(mol), std::numeric_limits<double>::quiet_NaN(),
+                    fi, 0, form.label, form.smi, form.kind, form.hhPopulation
+                });
             }
+        } else {
+            // Parallelize across surviving forms (see druse_core_protonation_tools.cpp for
+            // rationale). Inner numThreads=1 to avoid nested-parallelism oversubscription.
+            druse::parallel_for(0, (int)allForms.size(), [&](int fi) {
+              // An RDKit failure on one form must not abort the whole ensemble
+              // (TBB would rethrow it on the calling thread).
+              try {
+                auto &form = allForms[fi];
+                auto mol = std::make_unique<RWMol>(*form.mol);
+                MolOps::addHs(*mol, false, true);
 
-            if (cids.empty()) {
-                fprintf(stderr, "[druse] conformer generation failed for form %d (%s), skipping\n",
-                        fi, form.smi.c_str());
-                return;
-            }
+                // Automatically enable macrocycle torsion/1-4 geometry rules when a ring has ≥ 10 atoms
+                bool hasMacrocycle = false;
+                if (mol->getRingInfo() && mol->getRingInfo()->isInitialized()) {
+                    for (const auto &ring : mol->getRingInfo()->atomRings()) {
+                        if (ring.size() >= 10) { hasMacrocycle = true; break; }
+                    }
+                }
+                std::vector<int> cids;
+                if (!hasMacrocycle) {
+                    cids = embed_multiple_metal(*mol, conformersPerForm, 42);
+                }
+                if ((int)cids.size() < conformersPerForm) {
+                    DGeomHelpers::EmbedParameters embedParams = DGeomHelpers::ETKDGv3;
+                    embedParams.randomSeed = 42;
+                    embedParams.pruneRmsThresh = 0.25;
+                    embedParams.numThreads = 1;
+                    embedParams.clearConfs = cids.empty();
+                    if (hasMacrocycle) {
+                        embedParams.useMacrocycleTorsions = true;
+                        embedParams.useMacrocycle14config = true;
+                    }
+                    int remaining = conformersPerForm - (int)cids.size();
+                    auto extra = DGeomHelpers::EmbedMultipleConfs(*mol, remaining, embedParams);
+                    cids.insert(cids.end(), extra.begin(), extra.end());
+                    if (cids.empty()) {
+                        int cid = DGeomHelpers::EmbedMolecule(*mol, embedParams);
+                        if (cid >= 0) cids.push_back(cid);
+                        else {
+                            cid = embed_molecule(*mol);
+                            if (cid >= 0) cids.push_back(cid);
+                        }
+                    }
+                }
 
-            std::vector<std::pair<int, double>> mmffResults;
-            try {
-                MMFF::MMFFOptimizeMoleculeConfs(
-                    *mol, mmffResults, /*numThreads=*/1, /*maxIters=*/1000, /*mmffVariant=*/"MMFF94"
-                );
-            } catch (...) {
-                mmffResults.clear();
-            }
-
-            try { computeGasteigerCharges(*mol); } catch (...) {}
-
-            std::vector<std::pair<int, double>> indexed;
-            for (int ci = 0; ci < (int)cids.size(); ci++) {
-                // MMFFOptimizeMoleculeConfs: 0 = converged, 1 = more iterations
-                // needed (geometry and energy still valid), -1 = no MMFF setup.
-                // Without MMFF parameters keep the ETKDG geometry with NaN energy
-                // instead of dropping the whole chemical form.
-                double e = conformer_mmff_energy(mmffResults, ci);
-                if (e > 1e6) continue;
-
-                if (conformer_is_collapsed(*mol, mol->getConformer(cids[ci]))) continue;
-
-                indexed.push_back({ci, e});
-            }
-
-            if (indexed.empty()) {
-                // Every minimum collapsed: replace the first conformer with a fresh valid
-                // embedding rather than handing a collapsed geometry downstream.
-                double e = std::numeric_limits<double>::quiet_NaN();
-                if (!reembed_valid_conformer(*mol, cids[0], &e)) {
-                    fprintf(stderr, "[druse] no valid conformer for form %d (%s), skipping\n",
+                if (cids.empty()) {
+                    fprintf(stderr, "[druse] conformer generation failed for form %d (%s), skipping\n",
                             fi, form.smi.c_str());
                     return;
                 }
-                indexed.push_back({0, e});
-            }
 
-            std::sort(indexed.begin(), indexed.end(), energy_less_nan_last);
+                std::vector<std::pair<int, double>> mmffResults;
+                minimize_confs_mmff_or_uff(*mol, mmffResults, /*numThreads=*/1, /*maxIters=*/1000);
 
-            std::vector<PreparedConformer> localConformers;
-            localConformers.reserve(indexed.size());
-            for (int ri = 0; ri < (int)indexed.size(); ri++) {
-                int confId = cids[indexed[ri].first];
-                double energy = indexed[ri].second;
+                try { computeGasteigerCharges(*mol); } catch (...) {}
 
-                auto confMol = std::make_unique<RWMol>(*mol);
-                if (confMol->getNumConformers() > 1) {
-                    std::vector<unsigned int> toRemove;
-                    for (auto it = confMol->beginConformers(); it != confMol->endConformers(); ++it) {
-                        if ((int)(*it)->getId() != confId) {
-                            toRemove.push_back((*it)->getId());
+                std::vector<std::pair<int, double>> indexed;
+                for (int ci = 0; ci < (int)cids.size(); ci++) {
+                    double e = conformer_mmff_energy(mmffResults, ci);
+                    if (e > 1e6) continue;
+
+                    if (conformer_is_collapsed(*mol, mol->getConformer(cids[ci]))) continue;
+
+                    indexed.push_back({ci, e});
+                }
+
+                if (indexed.empty()) {
+                    // Every minimum collapsed: replace the first conformer with a fresh valid
+                    // embedding rather than handing a collapsed geometry downstream.
+                    double e = std::numeric_limits<double>::quiet_NaN();
+                    if (!reembed_valid_conformer(*mol, cids[0], &e)) {
+                        fprintf(stderr, "[druse] no valid conformer for form %d (%s), skipping\n",
+                                fi, form.smi.c_str());
+                        return;
+                    }
+                    indexed.push_back({0, e});
+                }
+
+                std::sort(indexed.begin(), indexed.end(), energy_less_nan_last);
+
+                // Post-minimization heavy-atom RMSD pruning (0.30 A) to eliminate duplicate minima
+                constexpr double kPostMinRmsdCutoff = 0.30;
+                std::vector<std::pair<int, double>> pruned;
+                pruned.reserve(indexed.size());
+                for (const auto &cand : indexed) {
+                    const auto &candConf = mol->getConformer(cids[cand.first]);
+                    bool isDup = false;
+                    for (const auto &kept : pruned) {
+                        if (heavy_atom_aligned_rmsd(*mol, candConf, mol->getConformer(cids[kept.first])) < kPostMinRmsdCutoff) {
+                            isDup = true;
+                            break;
                         }
                     }
-                    for (auto cid : toRemove) {
-                        confMol->removeConformer(cid);
+                    if (!isDup) pruned.push_back(cand);
+                }
+                indexed = std::move(pruned);
+
+                std::vector<PreparedConformer> localConformers;
+                localConformers.reserve(indexed.size());
+                for (int ri = 0; ri < (int)indexed.size(); ri++) {
+                    int confId = cids[indexed[ri].first];
+                    double energy = indexed[ri].second;
+
+                    // Quick-copy topology without copying all K conformers (avoids O(K^2 * N) copies),
+                    // then attach only the single selected conformer.
+                    auto confMol = std::make_unique<RWMol>(*mol, /*quickCopy=*/true);
+                    confMol->addConformer(new RDKit::Conformer(mol->getConformer(confId)), true);
+
+                    std::string confLabel = form.label;
+                    if (indexed.size() > 1) {
+                        confLabel += "_Conf" + std::to_string(ri + 1);
                     }
+
+                    localConformers.push_back({
+                        std::move(confMol), energy, fi, ri,
+                        confLabel, form.smi, form.kind, form.hhPopulation
+                    });
                 }
 
-                std::string confLabel = form.label;
-                if (indexed.size() > 1) {
-                    confLabel += "_Conf" + std::to_string(ri + 1);
-                }
-
-                localConformers.push_back({
-                    std::move(confMol), energy, fi, ri,
-                    confLabel, form.smi, form.kind, form.hhPopulation
-                });
-            }
-
-            std::lock_guard<std::mutex> lock(allConformersMutex);
-            for (auto &c : localConformers) allConformers.push_back(std::move(c));
-          } catch (const std::exception &e) {
-            fprintf(stderr, "[druse] conformer preparation failed for form %d: %s\n", fi, e.what());
-          } catch (...) {
-            fprintf(stderr, "[druse] conformer preparation failed for form %d\n", fi);
-          }
-        });
+                std::lock_guard<std::mutex> lock(allConformersMutex);
+                for (auto &c : localConformers) allConformers.push_back(std::move(c));
+              } catch (const std::exception &e) {
+                fprintf(stderr, "[druse] conformer preparation failed for form %d: %s\n", fi, e.what());
+              } catch (...) {
+                fprintf(stderr, "[druse] conformer preparation failed for form %d\n", fi);
+              }
+            });
+        }
 
         // Completion order of the parallel loop is nondeterministic; restore a
         // stable (form, conformer) order so member indices are reproducible.

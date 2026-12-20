@@ -6,12 +6,27 @@ options:
   xcodeVersion: "26.0"
   minimumXcodeGenVersion: "2.35"
 
+packages:
+  mlx-swift:
+    url: https://github.com/ml-explore/mlx-swift
+    from: 0.33.1
+  mlx-swift-lm:
+    url: https://github.com/ml-explore/mlx-swift-lm
+    revision: dd9d655bc52963a955f2adc593c1b91c9554906c
+  swift-huggingface:
+    url: https://github.com/huggingface/swift-huggingface
+    from: 0.9.0
+  swift-transformers:
+    url: https://github.com/huggingface/swift-transformers
+    from: 1.3.0
+
 settings:
   base:
     SWIFT_VERSION: "5.9"
     MACOSX_DEPLOYMENT_TARGET: "26.0"
     DEVELOPMENT_TEAM: ""
     GCC_PREPROCESSOR_DEFINITIONS: "ACCELERATE_NEW_LAPACK=1"
+    COMPILATION_CACHE_ENABLE_CACHING: YES
 
 targets:
   Druse:
@@ -31,6 +46,31 @@ targets:
         buildPhase: sources
         excludes:
           - "*.bak"
+          - "PocketMinimize.metal"
+          - "MMFF94.metal"
+          - "XTBCompute.metal"
+          - "ComplexMinimize.metal"
+          - "FastDG.metal"
+      # Error-free transforms in L-BFGS require IEEE rounding.
+      - path: Metal/PocketMinimize.metal
+        buildPhase: sources
+        compilerFlags: "-fmetal-math-mode=safe -fmetal-math-fp32-functions=precise"
+      # Joint ligand+pocket OBC-II GBSA refinement requires exact IEEE rounding for Born chain rule.
+      - path: Metal/ComplexMinimize.metal
+        buildPhase: sources
+        compilerFlags: "-fmetal-math-mode=safe -fmetal-math-fp32-functions=precise"
+      # Native Metal 4D->3D Distance Geometry conformer generator.
+      - path: Metal/FastDG.metal
+        buildPhase: sources
+        compilerFlags: "-fmetal-math-mode=safe -fmetal-math-fp32-functions=precise"
+      # MMFF needs FMA residuals for shallow angles and finite checks in its line search.
+      - path: Metal/MMFF94.metal
+        buildPhase: sources
+        compilerFlags: "-fmetal-math-mode=safe -fmetal-math-fp32-functions=precise"
+      # Stable logs and cancellation in the HCT descreening integral.
+      - path: Metal/XTBCompute.metal
+        buildPhase: sources
+        compilerFlags: "-fmetal-math-mode=safe -fmetal-math-fp32-functions=precise"
       - path: Views
       - path: ViewModels
       - path: Chemistry
@@ -39,12 +79,35 @@ targets:
       - path: Services
       - path: Utils
       - path: Console
+      - path: Assistant
+        excludes:
+          - "help_sheets/**"
+      - path: Assistant/help_sheets
+        buildPhase: resources
+        type: folder
       - path: Resources/Assets.xcassets
       - path: Resources/dun2010bbdep.bin
         buildPhase: resources
       - path: Resources/Ketcher/standalone
         buildPhase: resources
         type: folder
+    dependencies:
+      - package: mlx-swift
+        product: MLX
+      - package: mlx-swift-lm
+        product: MLXLLM
+      - package: mlx-swift-lm
+        product: MLXLMCommon
+      - package: mlx-swift-lm
+        product: MLXEmbedders
+      - package: mlx-swift-lm
+        product: MLXGuidedGeneration
+      - package: mlx-swift-lm
+        product: MLXHuggingFace
+      - package: swift-huggingface
+        product: HuggingFace
+      - package: swift-transformers
+        product: Tokenizers
     settings:
       base:
         ARCHS: arm64
@@ -58,7 +121,7 @@ targets:
         CODE_SIGN_ENTITLEMENTS: Druse.entitlements
         GENERATE_INFOPLIST_FILE: YES
         CURRENT_PROJECT_VERSION: 1
-        MARKETING_VERSION: "0.1.1"  # also update VERSION file at repo root
+        MARKETING_VERSION: "1.0.0"  # also update VERSION file at repo root
         SWIFT_STRICT_CONCURRENCY: complete
         MTL_FAST_MATH: YES
         HEADER_SEARCH_PATHS:
@@ -69,6 +132,7 @@ targets:
           - "/opt/homebrew/lib"
         OTHER_LDFLAGS:
           - "-ldruse_core"
+          - "-lcchem_core"
           - "-lgemmi_cpp"
           - "-lRDKitSmilesParse"
           - "-lRDKitGraphMol"
@@ -97,12 +161,13 @@ targets:
           - "-lRDKitOptimizer"
           - "-lRDKitRDStreams"
           - "-lRDKitCatalogs"
+          - "-lRDKitFilterCatalog"
           - "-lRDKitSubgraphs"
           - "-lRDKitMMPA"
           - "-lRDKitMolChemicalFeatures"
           - "-lRDKitFMCS"
           - "-lRDKitMolStandardize"
-          - "-ltbb"
+          - "-lRDKitEnumerateStereoisomers"
           - "-lOpenMM"
           - "-lc++"
           - "-rpath"

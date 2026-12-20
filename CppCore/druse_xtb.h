@@ -232,6 +232,14 @@ DruseXTBEnergyResult* druse_xtb_compute_energy(
 
 void druse_xtb_free_energy_result(DruseXTBEnergyResult *result);
 
+/// Compute standalone D4 dispersion energy (Hartree) without running SCC/SCF.
+/// Returns NAN on invalid input.
+float druse_xtb_compute_d4_dispersion(
+    const float *positions,
+    const int32_t *atomicNumbers,
+    int32_t atomCount
+);
+
 // ============================================================================
 // MARK: - Gradient API (analytical nuclear gradients)
 // ============================================================================
@@ -239,7 +247,7 @@ void druse_xtb_free_energy_result(DruseXTBEnergyResult *result);
 /// Compute GFN2-xTB energy and analytical gradients.
 ///
 /// Gradient includes: repulsion, electronic (Pulay + Hellmann-Feynman),
-/// Coulomb, D4 dispersion, and solvation contributions.
+/// Coulomb, D4 dispersion, and solvation at fixed Mulliken charges.
 ///
 /// @param positions     Nx3 in Angstrom
 /// @param atomicNumbers N atomic numbers
@@ -297,12 +305,40 @@ void druse_xtb_free_opt_result(DruseXTBOptResult *result);
 // MARK: - GPU Acceleration Context
 // ============================================================================
 
+// Warm dispatch crossover on M3, including transfers and completion.
+// See Benchmark/xtb_pairs. Small systems stay in the double-precision solver.
+#define DRUSE_XTB_METAL_CN 320
+#define DRUSE_XTB_METAL_REPULSION 320
+#define DRUSE_XTB_METAL_REPULSION_GRAD 256
+#define DRUSE_XTB_METAL_D4 512
+#define DRUSE_XTB_METAL_D4_GRAD 224
+#define DRUSE_XTB_METAL_SOLVATION 192
+#define DRUSE_XTB_METAL_SOLVATION_GRAD 128
+
+// Smallest eligible dispatch in a complete energy or gradient calculation.
+static inline int32_t druse_xtb_metal_threshold(bool solvated, bool gradient) {
+    if (solvated)
+        return gradient ? DRUSE_XTB_METAL_SOLVATION_GRAD : DRUSE_XTB_METAL_SOLVATION;
+    return gradient ? DRUSE_XTB_METAL_D4_GRAD : DRUSE_XTB_METAL_CN;
+}
+
+/// Single source of element parameters for the C++ and Metal pair potentials.
+typedef struct {
+    float covRadius, vdwRadius; // Bohr
+    float c6, cnRef, qDipole;
+    float zeff, arep;
+} DruseXTBPairParameters;
+
+DruseXTBPairParameters druse_xtb_pair_parameters(int32_t atomicNumber);
+
+/// Failed energy callbacks return NaN without accumulating a gradient.
+/// Failed array callbacks leave the first output unchanged for CPU retry.
 /// GPU dispatch function pointers. Set by Swift Metal layer at init.
 /// When set, eligible O(N²) pairwise computations are offloaded to GPU.
 /// All functions use double precision at the interface; float conversion
 /// happens inside the GPU accelerator.
 typedef struct DruseXTBGPUContext {
-    void *context;  // opaque pointer to XTBMetalAccelerator (retained)
+    void *context;  // borrowed pointer to the process-wide XTBMetalAccelerator
 
     /// Compute coordination numbers. cn_out must be pre-allocated [natom].
     void (*gpu_compute_cn)(void *ctx, const double *pos_bohr, const int32_t *Z,
@@ -328,6 +364,13 @@ typedef struct DruseXTBGPUContext {
     /// Propagate dE/dCN gradient via chain rule. Accumulates into gradient [3*natom].
     void (*gpu_compute_cn_gradient)(void *ctx, const double *pos_bohr, const int32_t *Z,
                                     int32_t natom, const double *dEdCN, double *gradient);
+
+    /// Still polar energy + Gaussian SASA. Optional additive gradient.
+    /// The ALPB shape correction stays in double precision in the solver.
+    double (*gpu_compute_solvation)(void *ctx, const double *pos_bohr, const int32_t *Z,
+                                    int32_t natom, const double *charges, float probe_bohr,
+                                    float offset_bohr, float scale, float keps, float gamma,
+                                    double *gradient);
 } DruseXTBGPUContext;
 
 /// Set the global GPU context. Pass NULL to revert to CPU-only.

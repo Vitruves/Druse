@@ -319,4 +319,171 @@ final class DruseScriptParserTests: XCTestCase {
         XCTAssertFalse(completer().isAtCommandBoundary("nosuch "))
         XCTAssertFalse(completer().isAtCommandBoundary("load file.pdb "))
     }
+
+    // MARK: - Dynamic domain & CLI completions
+
+    @MainActor
+    private func sampleSnapshot() -> ConsoleCompletionSnapshot {
+        var snap = ConsoleCompletionSnapshot()
+        snap.proteinName = "1HSG"
+        snap.chains = [
+            .init(value: "A", summary: "protein, 99 residues"),
+            .init(value: "B", summary: "protein, 99 residues")
+        ]
+        snap.residues = [
+            .init(label: "A:ASP25", chainID: "A", name: "ASP", sequenceNumber: 25,
+                  isWater: false, isRotatable: true, isInPocket: true, isCovalentTarget: false,
+                  atomNames: ["N", "CA", "C", "O", "CB", "CG", "OD1", "OD2"], summary: "pocket, 8 atoms"),
+            .init(label: "A:CYS145", chainID: "A", name: "CYS", sequenceNumber: 145,
+                  isWater: false, isRotatable: true, isInPocket: true, isCovalentTarget: true,
+                  atomNames: ["N", "CA", "SG"], summary: "pocket, 6 atoms"),
+            .init(label: "B:HOH301", chainID: "B", name: "HOH", sequenceNumber: 301,
+                  isWater: true, isRotatable: false, isInPocket: false, isCovalentTarget: false,
+                  atomNames: ["O"], summary: "water, 1 atoms")
+        ]
+        snap.ligands = [
+            .init(name: "aspirin", isEnumerated: false, parentName: nil, isPrepared: true,
+                  summary: "active · 5 conf · CC(=O)Oc1ccccc1C(=O)O",
+                  forms: [.init(value: "1", summary: "aspirin_1 (Parent, 98%)"),
+                          .init(value: "2", summary: "aspirin_2 (Prot1, 2%)")]),
+            .init(name: "Imatinib", isEnumerated: false, parentName: nil, isPrepared: true,
+                  summary: "10 conf")
+        ]
+        snap.pockets = [.init(value: "1", summary: "* 420 Å³, druggability 0.91, 24 res")]
+        snap.subsets = [.init(value: "catalytic", summary: "6 residues")]
+        snap.poses = [.init(value: "1", summary: "-9.40 kcal/mol, cluster 0"),
+                      .init(value: "2", summary: "-8.90 kcal/mol, cluster 1")]
+        snap.cachedPDBs = [.init(value: "1HSG", summary: "cached PDB structure")]
+        snap.covalentReactions = [.init(value: "auto", summary: "Auto-detect"),
+                                  .init(value: "michael_acrylamide", summary: "Acrylamide (CYS)")]
+        snap.functionalGroups = [.init(value: "F", summary: "Fluoro"),
+                                 .init(value: "Cl", summary: "Chloro"),
+                                 .init(value: "CF3", summary: "Trifluoromethyl")]
+        return snap
+    }
+
+    @MainActor
+    func testDynamicDomainCompletionsForLigandsProteinsChainsResiduesAndAtoms() {
+        let registry = DruseInterpreter.registry()
+        let comp = ConsoleCompleter(
+            commands: registry,
+            variables: ["ph": "7.4", "target": "1HSG"],
+            directory: FileManager.default.temporaryDirectory,
+            snapshot: sampleSnapshot(),
+            includeREPLCommands: true
+        )
+
+        // Ligands (case-insensitive + sibling form=)
+        XCTAssertEqual(comp.completions(for: "ligand show asp").map(\.display), ["aspirin"])
+        XCTAssertEqual(comp.completions(for: "ligand show ima").map(\.display), ["Imatinib"])
+        XCTAssertEqual(comp.completions(for: "ligand use aspirin form=").map(\.display), ["1", "2"])
+
+        // Comma-separated batch ligands
+        let batch = comp.completions(for: "dock batch ligands=aspirin,i")
+        XCTAssertEqual(batch.map { $0.applied(to: "dock batch ligands=aspirin,i") }, ["dock batch ligands=aspirin,Imatinib"])
+
+        // Cached PDBs
+        XCTAssertEqual(comp.completions(for: "fetch 1h").map(\.display), ["1HSG"])
+
+        // Chains & comma-separated chains
+        XCTAssertEqual(comp.completions(for: "chain remove ").map(\.display), ["A", "B"])
+        XCTAssertEqual(comp.completions(for: "load 1hsg.pdb chains=A,").map(\.display), ["B"])
+
+        // Residues & sibling atom= completion
+        XCTAssertEqual(comp.completions(for: "dock covalent residue=").map(\.display), ["A:CYS145"])
+        XCTAssertEqual(comp.completions(for: "constraint add donor residue=A:ASP25 atom=OD").map(\.display), ["OD1", "OD2"])
+
+        // PLIF residue:bit completion
+        let plifBits = comp.completions(for: "plif filter A:ASP25:io")
+        XCTAssertEqual(plifBits.map(\.display), ["A:ASP25:ionic"])
+
+        // Pockets, subsets, poses, unset variables, REPL exit
+        XCTAssertEqual(comp.completions(for: "pocket select ").map(\.display), ["1"])
+        XCTAssertEqual(comp.completions(for: "subset select ca").map(\.display), ["catalytic"])
+        XCTAssertEqual(comp.completions(for: "results show ").map(\.display), ["1", "2"])
+        XCTAssertEqual(comp.completions(for: "unset p").map(\.display), ["ph"])
+        XCTAssertTrue(comp.completions(for: "ex").map(\.display).contains("exit"))
+
+        // Comma-separated functional groups and edit families
+        let groups = comp.completions(for: "leadopt set groups=F,C")
+        XCTAssertEqual(groups.map(\.display), ["Cl", "CF3"])
+        XCTAssertEqual(comp.completions(for: "leadopt set edits=scan,s").map(\.display), ["swap"])
+    }
+
+    @MainActor
+    func testCLICompleterHandlesFlagsMultiPositionalInlineEvalAndHelp() {
+        let registry = DruseInterpreter.registry()
+        let cli = CLICompleter(
+            commands: registry,
+            directory: FileManager.default.temporaryDirectory,
+            snapshot: sampleSnapshot()
+        )
+
+        // CLI flags & flag values
+        XCTAssertTrue(cli.complete(preceding: [], current: "--lo").contains { $0.word == "--log-level" })
+        XCTAssertEqual(cli.complete(preceding: ["--log-level"], current: "i").map(\.word), ["info"])
+        XCTAssertEqual(cli.complete(preceding: ["--completions"], current: "z").map(\.word), ["zsh"])
+
+        // Multi-positional arguments (`select within 5 of ligand`)
+        XCTAssertEqual(cli.complete(preceding: ["select", "within", "5"], current: "").map(\.word), ["of"])
+        XCTAssertEqual(cli.complete(preceding: ["select", "within", "5", "of"], current: "li").map(\.word), ["ligand"])
+
+        // Dynamic ligand & PDB completion in shell
+        XCTAssertEqual(cli.complete(preceding: ["fetch"], current: "1h").map(\.word), ["1HSG"])
+        XCTAssertEqual(cli.complete(preceding: ["ligand", "show"], current: "asp").map(\.word), ["aspirin"])
+
+        // `--help` on any command
+        XCTAssertTrue(cli.complete(preceding: ["dock"], current: "--h").contains { $0.word == "--help" })
+
+        // Inline `-c` statement completion
+        let inline = cli.complete(preceding: ["-c"], current: "fetch 1HSG; dock scoring=v")
+        XCTAssertEqual(inline.map(\.word), ["fetch 1HSG; dock scoring=vina"])
+    }
+
+    @MainActor
+    func testShellCompletionsEmitDynamicAutoUpdatingScripts() {
+        let generator = ShellCompletions(commands: DruseInterpreter.registry())
+        for shell in CompletionShell.allCases {
+            let script = generator.script(for: shell)
+            XCTAssertTrue(script.contains(ShellCompletions.signature), shell.rawValue)
+            XCTAssertTrue(script.contains("--complete \(shell.rawValue)"), shell.rawValue)
+        }
+    }
+
+    @MainActor
+    func testBinderErrorGuidance() throws {
+        let registry = DruseInterpreter.registry()
+        let dock = try XCTUnwrap(registry.first { $0.name == "dock" })
+        let ligand = try XCTUnwrap(registry.first { $0.name == "ligand" })
+        let tmp = FileManager.default.temporaryDirectory
+
+        // Cross-form option hint (`dock gfn2=on` -> suggests `dock set gfn2=on`)
+        let crossFormCmd = try XCTUnwrap(commands("dock gfn2=on").first)
+        XCTAssertThrowsError(try ConsoleBinder.bind(crossFormCmd, to: dock, baseDirectory: tmp)) { error in
+            let msg = (error as? ConsoleError)?.message ?? ""
+            XCTAssertTrue(msg.contains("dock set"), msg)
+        }
+
+        // Unix `--scoring` hint
+        let dashCmd = try XCTUnwrap(commands("dock --scoring vina").first)
+        XCTAssertThrowsError(try ConsoleBinder.bind(dashCmd, to: dock, baseDirectory: tmp)) { error in
+            let msg = (error as? ConsoleError)?.message ?? ""
+            XCTAssertTrue(msg.contains("scoring="), msg)
+        }
+
+        // Spaced `=` hint (`dock scoring = vina`)
+        let spacedCmd = try XCTUnwrap(commands("dock scoring = vina").first)
+        XCTAssertThrowsError(try ConsoleBinder.bind(spacedCmd, to: dock, baseDirectory: tmp)) { error in
+            let msg = (error as? ConsoleError)?.message ?? ""
+            XCTAssertTrue(msg.contains("scoring=vina"), msg)
+        }
+
+        // Missing required argument shows live available ligands
+        let missingLig = try XCTUnwrap(commands("ligand show").first)
+        XCTAssertThrowsError(try ConsoleBinder.bind(missingLig, to: ligand, baseDirectory: tmp, snapshot: sampleSnapshot())) { error in
+            let msg = (error as? ConsoleError)?.message ?? ""
+            XCTAssertTrue(msg.contains("aspirin"), msg)
+            XCTAssertTrue(msg.contains("help ligand show"), msg)
+        }
+    }
 }

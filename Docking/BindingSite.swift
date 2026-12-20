@@ -18,6 +18,8 @@ struct BindingPocket: Identifiable, Sendable {
     var druggability: Float               // composite score: volume * buriedness * (1 + polarity)
     var residueIndices: [Int]             // indices into protein.residues
     var probePositions: [SIMD3<Float>]    // retained for visualization
+    /// Optional neural confidence score (`log1p(Σ p²)` from PocketDetector v4).
+    var mlConfidence: Float? = nil
 }
 
 enum PocketSelectionMethod: String, Sendable {
@@ -34,9 +36,10 @@ struct PocketSelectionCandidate: Sendable {
 
 enum PocketSelectionHeuristics {
     /// Smallest cavity (Å³, ligand-accessible volume) treated as able to hold a drug-like
-    /// ligand. Both detectors report cavity volume (probe/voxel count × cell volume), on
-    /// which real binding sites measure roughly 200–1500 Å³.
+    /// ligand for geometric detection. Real binding sites measure roughly 200–1500 Å³.
     private static let minDrugLikeVolume: Float = 150
+    /// Smaller fragment pockets predicted with strong ML confidence can be ~60–140 Å³.
+    private static let minMLFragmentVolume: Float = 50
 
     static func score(_ pocket: BindingPocket, method: PocketSelectionMethod) -> Float {
         let logVolume = log(max(pocket.volume, 1.0))
@@ -45,6 +48,15 @@ enum PocketSelectionHeuristics {
         let minExtent = min(pocket.size.x, min(pocket.size.y, pocket.size.z))
         let maxExtent = max(pocket.size.x, max(pocket.size.y, pocket.size.z))
         let residueBonus = 0.04 * Float(min(pocket.residueIndices.count, 30))
+
+        if method == .ml, let mlConf = pocket.mlConfidence {
+            var score = 1.95 * mlConf + 0.35 * logVolume * buriedness + residueBonus
+            if pocket.buriedness < 0.08 { score -= 3.5 }
+            if pocket.volume < minMLFragmentVolume { score -= 2.0 }
+            if minExtent < 5.0 { score -= 1.5 }
+            if maxExtent > 22.0 { score -= 0.5 }
+            return score
+        }
 
         var score = logVolume * buriedness * (1.0 + polarity) + residueBonus
 
@@ -59,6 +71,12 @@ enum PocketSelectionHeuristics {
 
     static func isSuspicious(_ pocket: BindingPocket) -> Bool {
         let minExtent = min(pocket.size.x, min(pocket.size.y, pocket.size.z))
+        if let mlConf = pocket.mlConfidence, mlConf >= 1.5 {
+            return pocket.buriedness < 0.08 ||
+                pocket.volume < minMLFragmentVolume ||
+                minExtent < 5.0 ||
+                pocket.residueIndices.isEmpty
+        }
         return pocket.buriedness < 0.12 ||
             pocket.volume < minDrugLikeVolume ||
             minExtent < 5.0 ||
@@ -145,7 +163,8 @@ enum PocketSelectionHeuristics {
             polarity: pocket.polarity,
             druggability: pocket.druggability,
             residueIndices: pocket.residueIndices,
-            probePositions: pocket.probePositions
+            probePositions: pocket.probePositions,
+            mlConfidence: pocket.mlConfidence
         )
     }
 }
@@ -283,6 +302,7 @@ private final class PocketDetectionMetalAccelerator {
               let commandQueue = device.makeCommandQueue(),
               let library = device.makeDefaultLibrary(),
               let distanceFunction = library.makeFunction(name: "computePocketDistanceGrid"),
+              let decodeFunction = library.makeFunction(name: "decodePocketDistances"),
               let buriednessFunction = library.makeFunction(name: "scorePocketBuriedness")
         else { return nil }
 
@@ -293,7 +313,11 @@ private final class PocketDetectionMetalAccelerator {
                 device: device,
                 commandQueue: commandQueue,
                 distancePipeline: distancePipeline,
-                buriednessPipeline: buriednessPipeline
+                decodePipeline: try device.makeComputePipelineState(function: decodeFunction),
+                buriednessPipeline: buriednessPipeline,
+                cavityPipeline: library.makeFunction(name: "scoreCavityVoxels").flatMap {
+                    try? device.makeComputePipelineState(function: $0)
+                }
             )
         } catch {
             return nil
@@ -303,23 +327,105 @@ private final class PocketDetectionMetalAccelerator {
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let distancePipeline: MTLComputePipelineState
+    private let decodePipeline: MTLComputePipelineState
     private let buriednessPipeline: MTLComputePipelineState
-
-    // Cached GPU buffers to avoid per-run allocation churn
-    private var cachedDistanceBuffer: MTLBuffer?
-    private var cachedCandidateMaskBuffer: MTLBuffer?
-    private var cachedBufferCapacity: Int = 0  // in number of grid points
+    private let cavityPipeline: MTLComputePipelineState?
 
     private init(
         device: MTLDevice,
         commandQueue: MTLCommandQueue,
         distancePipeline: MTLComputePipelineState,
-        buriednessPipeline: MTLComputePipelineState
+        decodePipeline: MTLComputePipelineState,
+        buriednessPipeline: MTLComputePipelineState,
+        cavityPipeline: MTLComputePipelineState?
     ) {
         self.device = device
         self.commandQueue = commandQueue
         self.distancePipeline = distancePipeline
+        self.decodePipeline = decodePipeline
         self.buriednessPipeline = buriednessPipeline
+        self.cavityPipeline = cavityPipeline
+    }
+
+    // All buffers here are local to the prediction. ML and geometric detection
+    // can run concurrently without sharing mutable buffers.
+    func cavityRayCounts(points: [SIMD3<Float>], positions: [SIMD3<Float>],
+                         elements: [Element], rayMaxDist: Float) -> [Int32]? {
+        guard let pipeline = cavityPipeline, pipeline.threadExecutionWidth == 32,
+              let first = points.first, points.count <= Int(UInt32.max) / 32,
+              positions.count == elements.count, positions.count < Int(UInt32.max) else { return nil }
+
+        var low = first, high = first
+        for p in points {
+            guard p.x.isFinite, p.y.isFinite, p.z.isFinite else { return nil }
+            low = simd_min(low, p)
+            high = simd_max(high, p)
+        }
+        // Pad by the ray length and two cells so the full neighborhood of
+        // every sample is addressable, including at the voxel grid edges.
+        let padding = SIMD3<Float>(repeating: rayMaxDist + 8)
+        var origin = low - padding
+        let span = (high + padding - origin) / 4
+        guard span.max() < 128 else { return nil }
+        var dims = SIMD3<UInt32>(UInt32(span.x) + 1, UInt32(span.y) + 1, UInt32(span.z) + 1)
+        let cellCount = Int(dims.x * dims.y * dims.z)
+        var starts = [UInt32](repeating: 0, count: cellCount + 1)
+        var cells = [Int](repeating: -1, count: positions.count)
+        for (i, p) in positions.enumerated() {
+            let c = (p - origin) / 4
+            guard c.x >= 0, c.x < Float(dims.x), c.y >= 0, c.y < Float(dims.y),
+                  c.z >= 0, c.z < Float(dims.z) else { continue }
+            let cell = (Int(c.z) * Int(dims.y) + Int(c.y)) * Int(dims.x) + Int(c.x)
+            cells[i] = cell
+            starts[cell + 1] += 1
+        }
+        for i in 1...cellCount { starts[i] += starts[i - 1] }
+        let count = Int(starts[cellCount])
+        guard count > 0 else { return Array(repeating: 0, count: points.count) }
+        var cursor = starts
+        var atoms = [SIMD4<Float>](repeating: .zero, count: count)
+        for (i, cell) in cells.enumerated() where cell >= 0 {
+            let r = elements[i].vdwRadius
+            guard r < 4 else { return nil }
+            atoms[Int(cursor[cell])] = SIMD4<Float>(positions[i], r * r)
+            cursor[cell] += 1
+        }
+
+        // Pass CPU-computed displacements to avoid contraction of the multiply
+        // and add at sphere boundaries. The origin is tested once per voxel.
+        var steps = UInt32(ceilf(rayMaxDist / 2))
+        let offsets = (1...steps).flatMap { step in
+            buriednessRayDirections.map { $0 * min(Float(step) * 2, rayMaxDist) }
+        }
+        func upload<T>(_ values: [T]) -> MTLBuffer? {
+            values.withUnsafeBytes { bytes in
+                guard let base = bytes.baseAddress else { return nil }
+                return device.makeBuffer(bytes: base, length: bytes.count, options: .storageModeShared)
+            }
+        }
+        guard let probes = upload(points), let packed = upload(atoms), let ranges = upload(starts),
+              let rays = upload(offsets),
+              let scores = device.makeBuffer(length: points.count * MemoryLayout<Int32>.stride,
+                                             options: .storageModeShared),
+              let command = commandQueue.makeCommandBuffer(),
+              let encoder = command.makeComputeCommandEncoder() else { return nil }
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(probes, offset: 0, index: 0)
+        encoder.setBuffer(packed, offset: 0, index: 1)
+        encoder.setBuffer(ranges, offset: 0, index: 2)
+        encoder.setBytes(&origin, length: MemoryLayout.size(ofValue: origin), index: 3)
+        encoder.setBytes(&dims, length: MemoryLayout.size(ofValue: dims), index: 4)
+        encoder.setBuffer(rays, offset: 0, index: 5)
+        encoder.setBytes(&steps, length: MemoryLayout.size(ofValue: steps), index: 6)
+        encoder.setBuffer(scores, offset: 0, index: 7)
+        encoder.dispatchThreads(MTLSize(width: points.count * 32, height: 1, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else { return nil }
+        let counts = scores.contents().bindMemory(to: Int32.self, capacity: points.count)
+        return Array(UnsafeBufferPointer(start: counts, count: points.count))
     }
 
     func findBuriedProbes(
@@ -334,122 +440,63 @@ private final class PocketDetectionMetalAccelerator {
         rayMaxDist: Float
     ) -> [BuriedProbe]? {
         guard !positions.isEmpty, positions.count == radii.count else { return [] }
+        guard spacing.isFinite, spacing > 0, dims.min() > 0, positions.count <= Int(UInt32.max),
+              UInt64(dims.x) * UInt64(dims.y) <= UInt64(UInt32.max / dims.z) else { return nil }
 
         let nx = Int(dims.x)
         let ny = Int(dims.y)
-        let totalPoints = Int(dims.x * dims.y * dims.z)
-        guard totalPoints > 0 else { return [] }
-
-        var gpuAtoms = zip(positions, radii).map { PocketAtomGPU(position: $0.0, vdwRadius: $0.1) }
+        let totalPoints = nx * ny * Int(dims.z)
+        let gpuAtoms = zip(positions, radii).map { PocketAtomGPU(position: $0.0, vdwRadius: $0.1) }
         var params = PocketGridParams(
             origin: gridMin,
             spacing: spacing,
             dims: dims,
-            totalPoints: UInt32(totalPoints),
             minProbeDist: minProbeDist,
             maxProbeDist: maxProbeDist,
-            numAtoms: UInt32(gpuAtoms.count),
             rayStep: max(1.0, min(2.0, spacing * 1.25)),
-            rayMaxDist: rayMaxDist,
-            probeCount: 0,
-            _pad0: 0
+            rayMaxDist: rayMaxDist
         )
 
-        guard let atomBuffer = device.makeBuffer(
-                bytes: &gpuAtoms,
-                length: gpuAtoms.count * MemoryLayout<PocketAtomGPU>.stride,
-                options: .storageModeShared
-              ),
-              let paramsBuffer = device.makeBuffer(
-                bytes: &params,
-                length: MemoryLayout<PocketGridParams>.stride,
-                options: .storageModeShared
-              )
-        else { return nil }
+        // Scratch belongs to this detection. Overlapping predictions cannot
+        // overwrite one another's distance grids or CPU readback.
+        let bytes = totalPoints * MemoryLayout<Float>.stride
+        guard bytes <= device.maxBufferLength,
+              let atomBuffer = device.makeBuffer(bytes: gpuAtoms,
+                                                 length: gpuAtoms.count * MemoryLayout<PocketAtomGPU>.stride,
+                                                 options: .storageModeShared),
+              let distances = device.makeBuffer(length: bytes, options: .storageModePrivate),
+              let scores = device.makeBuffer(length: bytes, options: .storageModeShared),
+              let cmd = commandQueue.makeCommandBuffer(),
+              let blit = cmd.makeBlitCommandEncoder() else { return nil }
+        blit.fill(buffer: distances, range: 0..<bytes, value: 0xff)
+        blit.endEncoding()
+        guard let encoder = cmd.makeComputeCommandEncoder() else { return nil }
+        let group = MTLSize(width: 128, height: 1, depth: 1)
+        let grid = MTLSize(width: totalPoints, height: 1, depth: 1)
+        encoder.setComputePipelineState(distancePipeline)
+        encoder.setBuffer(distances, offset: 0, index: 0)
+        encoder.setBuffer(atomBuffer, offset: 0, index: 1)
+        encoder.setBytes(&params, length: MemoryLayout.size(ofValue: params), index: 2)
+        encoder.dispatchThreadgroups(MTLSize(width: gpuAtoms.count, height: 1, depth: 1), threadsPerThreadgroup: group)
+        encoder.setComputePipelineState(decodePipeline)
+        encoder.setBytes(&params, length: MemoryLayout.size(ofValue: params), index: 1)
+        encoder.dispatchThreads(grid, threadsPerThreadgroup: group)
+        encoder.setComputePipelineState(buriednessPipeline)
+        encoder.setBuffer(scores, offset: 0, index: 0)
+        encoder.setBuffer(distances, offset: 0, index: 1)
+        encoder.dispatchThreads(grid, threadsPerThreadgroup: group)
+        encoder.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        guard cmd.status == .completed else { return nil }
 
-        // Reuse distance/mask buffers if large enough, otherwise reallocate
-        if totalPoints > cachedBufferCapacity {
-            cachedDistanceBuffer = device.makeBuffer(
-                length: totalPoints * MemoryLayout<Float>.stride,
-                options: .storageModeShared
-            )
-            cachedCandidateMaskBuffer = device.makeBuffer(
-                length: totalPoints * MemoryLayout<UInt32>.stride,
-                options: .storageModeShared
-            )
-            cachedBufferCapacity = totalPoints
-        }
-        guard let distanceBuffer = cachedDistanceBuffer,
-              let candidateMaskBuffer = cachedCandidateMaskBuffer
-        else { return nil }
-
-        let threadsPerThreadgroup = MTLSize(width: 128, height: 1, depth: 1)
-        let threadgroups = MTLSize(width: (totalPoints + 127) / 128, height: 1, depth: 1)
-
-        guard let distanceCommandBuffer = commandQueue.makeCommandBuffer(),
-              let distanceEncoder = distanceCommandBuffer.makeComputeCommandEncoder()
-        else { return nil }
-
-        distanceEncoder.setComputePipelineState(distancePipeline)
-        distanceEncoder.setBuffer(distanceBuffer, offset: 0, index: 0)
-        distanceEncoder.setBuffer(candidateMaskBuffer, offset: 0, index: 1)
-        distanceEncoder.setBuffer(atomBuffer, offset: 0, index: 2)
-        distanceEncoder.setBuffer(paramsBuffer, offset: 0, index: 3)
-        distanceEncoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerThreadgroup)
-        distanceEncoder.endEncoding()
-        distanceCommandBuffer.commit()
-        distanceCommandBuffer.waitUntilCompleted()
-        // The distance/mask buffers are cached across runs: on a GPU fault they would hold a
-        // previous protein's data. Return nil so the caller uses the CPU path.
-        guard distanceCommandBuffer.status == .completed else { return nil }
-
-        let candidateMask = candidateMaskBuffer.contents().bindMemory(to: UInt32.self, capacity: totalPoints)
-        var probes: [PocketProbe] = []
-        probes.reserveCapacity(max(totalPoints / 20, 256))
-
-        for index in 0..<totalPoints where candidateMask[index] != 0 {
-            probes.append(PocketProbe(
-                position: Self.probePosition(for: index, origin: gridMin, spacing: spacing, nx: nx, ny: ny),
-                buriedness: 0
-            ))
-        }
-
-        guard !probes.isEmpty else { return [] }
-
-        params.probeCount = UInt32(probes.count)
-        paramsBuffer.contents().copyMemory(from: &params, byteCount: MemoryLayout<PocketGridParams>.stride)
-
-        guard let probeBuffer = device.makeBuffer(
-            bytes: &probes,
-            length: probes.count * MemoryLayout<PocketProbe>.stride,
-            options: .storageModeShared
-        ),
-        let buriednessCommandBuffer = commandQueue.makeCommandBuffer(),
-        let buriednessEncoder = buriednessCommandBuffer.makeComputeCommandEncoder()
-        else { return nil }
-
-        let probeThreadgroups = MTLSize(width: (probes.count + 127) / 128, height: 1, depth: 1)
-        buriednessEncoder.setComputePipelineState(buriednessPipeline)
-        buriednessEncoder.setBuffer(probeBuffer, offset: 0, index: 0)
-        buriednessEncoder.setBuffer(distanceBuffer, offset: 0, index: 1)
-        buriednessEncoder.setBuffer(paramsBuffer, offset: 0, index: 2)
-        buriednessEncoder.dispatchThreadgroups(probeThreadgroups, threadsPerThreadgroup: threadsPerThreadgroup)
-        buriednessEncoder.endEncoding()
-        buriednessCommandBuffer.commit()
-        buriednessCommandBuffer.waitUntilCompleted()
-        guard buriednessCommandBuffer.status == .completed else { return nil }
-
-        let scoredProbes = probeBuffer.contents().bindMemory(to: PocketProbe.self, capacity: probes.count)
+        let values = scores.contents().bindMemory(to: Float.self, capacity: totalPoints)
         var buried: [BuriedProbe] = []
-        buried.reserveCapacity(probes.count / 3)
-
-        for index in 0..<probes.count {
-            let probe = scoredProbes[index]
-            if probe.buriedness >= buriednessThreshold {
-                buried.append(BuriedProbe(position: probe.position, buriedness: probe.buriedness))
-            }
+        for i in 0..<totalPoints where values[i] >= buriednessThreshold {
+            buried.append(BuriedProbe(
+                position: Self.probePosition(for: i, origin: gridMin, spacing: spacing, nx: nx, ny: ny),
+                buriedness: values[i]))
         }
-
         return buried
     }
 
@@ -489,37 +536,54 @@ enum BindingSiteDetector {
 
     // MARK: - Public API
 
-    /// Cavity volume and buriedness of an externally predicted pocket (ML voxels), measured
-    /// with the same geometry as the grid detector so both kinds of pocket are comparable.
-    /// Only points outside every heavy atom's vdW sphere count towards the volume.
-    nonisolated static func cavityDescriptors(
-        points: [SIMD3<Float>],
-        cellVolume: Float,
-        heavyAtomPositions: [SIMD3<Float>],
-        heavyAtomElements: [Element]
-    ) -> (volume: Float, buriedness: Float) {
-        guard !points.isEmpty, !heavyAtomPositions.isEmpty,
-              heavyAtomPositions.count == heavyAtomElements.count else { return (0, 0) }
-        let spatialHash = SpatialHash(positions: heavyAtomPositions, cellSize: 5.5)
-        var emptyCount = 0
-        var buriednessSum: Float = 0
-        for point in points {
-            let (nearDistSq, nearIdx) = spatialHash.nearestDistanceSquared(to: point, positions: heavyAtomPositions)
-            if nearIdx >= 0 {
-                let vdw = heavyAtomElements[nearIdx].vdwRadius
-                if nearDistSq <= vdw * vdw { continue }
-            }
-            emptyCount += 1
-            buriednessSum += buriednessAt(
-                point: point,
-                positions: heavyAtomPositions,
-                elements: heavyAtomElements,
-                spatialHash: spatialHash,
-                maxRayDist: rayMaxDist
-            )
+    /// One score per predicted voxel, in model order. Occupied voxels have
+    /// no score and contribute neither volume nor buriedness to a cluster.
+    nonisolated static func cavityBuriedness(
+        points: [SIMD3<Float>], positions: [SIMD3<Float>], elements: [Element]
+    ) -> [Float?] {
+        let counts = points.count >= 32 ? cavityRayCounts(points: points, positions: positions, elements: elements) : nil
+        return resolveCavityScores(points: points, positions: positions, elements: elements, counts: counts)
+    }
+
+    nonisolated static func cavityRayCounts(
+        points: [SIMD3<Float>], positions: [SIMD3<Float>], elements: [Element]
+    ) -> [Int32]? {
+        PocketDetectionMetalAccelerator.shared?.cavityRayCounts(
+            points: points, positions: positions, elements: elements, rayMaxDist: rayMaxDist)
+    }
+
+    nonisolated static func resolveCavityScores(
+        points: [SIMD3<Float>], positions: [SIMD3<Float>], elements: [Element], counts: [Int32]?
+    ) -> [Float?] {
+        guard !positions.isEmpty, positions.count == elements.count else {
+            return Array(repeating: nil, count: points.count)
         }
-        guard emptyCount > 0 else { return (0, 0) }
-        return (Float(emptyCount) * cellVolume, buriednessSum / Float(emptyCount))
+        // Build the CPU index only on fallback or for numerically ambiguous
+        // voxels. Reuse it across all clusters from this prediction.
+        lazy var spatialHash = SpatialHash(positions: positions, cellSize: 5.5)
+        return points.indices.map { i in
+            if let count = counts?[i] {
+                if count == -1 { return nil }
+                if count >= 0 { return Float(count) / Float(buriednessRayDirections.count) }
+            }
+            let point = points[i]
+            let (distance, index) = spatialHash.nearestDistanceSquared(to: point, positions: positions)
+            if index >= 0 {
+                let r = elements[index].vdwRadius
+                if distance <= r * r { return nil }
+            }
+            return buriednessAt(point: point, positions: positions, elements: elements,
+                                spatialHash: spatialHash, maxRayDist: rayMaxDist)
+        }
+    }
+
+    /// Keep the mutable molecule on its actor. Metal waits and clustering run on the worker.
+    @MainActor
+    static func detectPocketsForDisplay(protein: Molecule, excludedChainIDs: Set<String>) async -> [BindingPocket] {
+        let snapshot = extractSnapshot(from: protein, excludedChainIDs: excludedChainIDs)
+        return await Task.detached(priority: .userInitiated) {
+            computePockets(snapshot: snapshot, gridSpacing: 1.5, accelerator: PocketDetectionMetalAccelerator.shared)
+        }.value
     }
 
     /// Detect pockets geometrically using alpha-sphere probes and DBSCAN.
@@ -1108,53 +1172,13 @@ enum BindingSiteDetector {
         guard n > 0 else { return [] }
 
         // Build a spatial hash of probe points for fast neighbor queries during clustering
-        let probeHash = SpatialHash(positions: points, cellSize: eps)
-
-        // Precompute neighborhoods to avoid redundant work in seed expansion
-        var neighborhoods: [[Int]] = Array(repeating: [], count: n)
-        for i in 0 ..< n {
-            neighborhoods[i] = probeHash.indicesWithin(radius: eps, of: points[i], positions: points)
+        guard n > 0 else { return [] }
+        var labels32 = [Int32](repeating: -1, count: n)
+        points.withUnsafeBytes { raw in
+            guard let ptr = raw.bindMemory(to: Float.self).baseAddress else { return }
+            _ = druse_neon_dbscan_3d(ptr, 4, n, eps, Int32(minPts), &labels32)
         }
-
-        var labels = [Int](repeating: -2, count: n) // -2 = unvisited, -1 = noise
-        var clusterId = 0
-
-        for i in 0 ..< n {
-            guard labels[i] == -2 else { continue }
-
-            let neighbors = neighborhoods[i]
-            if neighbors.count < minPts {
-                labels[i] = -1 // noise
-                continue
-            }
-
-            // Expand new cluster
-            let currentCluster = clusterId
-            clusterId += 1
-            labels[i] = currentCluster
-
-            var queue = neighbors
-            var queueIdx = 0
-
-            while queueIdx < queue.count {
-                let j = queue[queueIdx]
-                queueIdx += 1
-
-                if labels[j] == -1 {
-                    labels[j] = currentCluster // noise -> border point
-                }
-                guard labels[j] == -2 else { continue } // already processed
-
-                labels[j] = currentCluster
-
-                let jNeighbors = neighborhoods[j]
-                if jNeighbors.count >= minPts {
-                    queue.append(contentsOf: jNeighbors)
-                }
-            }
-        }
-
-        return labels
+        return labels32.map { Int($0) }
     }
 
     // MARK: - Geometry Helpers

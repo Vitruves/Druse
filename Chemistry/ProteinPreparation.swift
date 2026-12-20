@@ -29,6 +29,7 @@ enum ProteinPreparation {
         var waterPolicy: WaterPolicy = .keepAll
         var capChainBreaks: Bool = true
         var keepExistingCaps: Bool = true
+        var keepCofactors: Bool = true
     }
 
     struct CleanupReport: Sendable {
@@ -72,13 +73,41 @@ enum ProteinPreparation {
     private static let waterResidueNames: Set<String> = ["HOH", "WAT", "DOD", "H2O"]
     private static let standardResidueNames: Set<String> = [
         "ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
-        "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL"
+        "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL",
+        // Standard DNA / RNA nucleotides (Jalon 3D)
+        "DA", "DT", "DG", "DC", "A", "U", "G", "C", "ADE", "URA", "GUA", "CYT"
     ]
     private static let cappingResidueNames: Set<String> = ["ACE", "NME"]
-    private static let metalIonResidueNames: Set<String> = [
-        "ZN", "MG", "CA", "FE", "MN", "CO", "NI", "CU",
-        "FE2", "MG2", "CA2", "ZN2", "MN2", "CO2", "NI2", "CU2", "CU1",
+    /// Common catalytic cofactors, nucleotides, iron-sulfur clusters, and modified amino acid (PTM) residues
+    /// retained when `keepCofactors` is enabled so active-site chemistry is preserved.
+    static let cofactorAndPTMResidueNames: Set<String> = [
+        // Heme / porphyrin & flavin / nicotinamide / nucleotide cofactors
+        "HEM", "HEC", "HEA", "NAD", "NADP", "NDP", "NAI", "FAD", "FMN",
+        "ATP", "ADP", "AMP", "GTP", "GDP", "GMP", "PLP", "SAM", "SAH", "COA", "ACO",
+        // Iron-sulfur clusters
+        "FES", "SF4", "F3S",
+        // Post-translationally modified residues
+        "MSE", "SEP", "TPO", "PTR", "CSO", "KCX", "MLY", "LLP"
     ]
+    // A bare transition-metal name can leave the oxidation state ambiguous.
+    private static let metalIons: [String: (element: Element, charge: Int?)] = [
+        "NA": (.Na, 1), "K": (.K, 1), "MG": (.Mg, 2), "CA": (.Ca, 2), "ZN": (.Zn, 2),
+        "FE": (.Fe, nil), "MN": (.Mn, nil), "CO": (.Co, nil), "NI": (.Ni, nil), "CU": (.Cu, nil),
+        "FE2": (.Fe, 2), "MG2": (.Mg, 2), "CA2": (.Ca, 2), "ZN2": (.Zn, 2), "MN2": (.Mn, 2),
+        "CO2": (.Co, 2), "NI2": (.Ni, 2), "CU2": (.Cu, 2), "CU1": (.Cu, 1)
+    ]
+
+    static func isStructuralMetalIon(_ atom: Atom) -> Bool {
+        atom.isHetAtom && metalIons[atom.residueName.uppercased()]?.element == atom.element
+    }
+
+    static func withMetalIonCharge(_ atom: Atom) -> Atom {
+        guard atom.formalCharge == 0, isStructuralMetalIon(atom),
+              let charge = metalIons[atom.residueName.uppercased()]?.charge else { return atom }
+        var ion = atom
+        ion.formalCharge = charge
+        return ion
+    }
 
     private struct ResidueKey: Hashable {
         let chainID: String
@@ -109,6 +138,12 @@ enum ProteinPreparation {
         atoms: [Atom],
         bonds: [Bond]
     ) -> (atoms: [Atom], bonds: [Bond], removedAtomCount: Int) {
+        // Most deposited and already prepared structures have no alternate sites.
+        // Still normalize identifiers and discard stale bond indices after edits.
+        if atoms.allSatisfy({ $0.altLoc.isEmpty }) {
+            let result = remapSubstructure(atoms: atoms, bonds: bonds, selectedIndices: Array(atoms.indices))
+            return (result.atoms, result.bonds, 0)
+        }
         var residueIndices: [ResidueKey: [Int]] = [:]
         var residueOrder: [ResidueKey] = []
 
@@ -262,7 +297,8 @@ enum ProteinPreparation {
         atoms: [Atom],
         bonds: [Bond],
         keepingWaters: Bool = true,
-        keepingExistingCaps: Bool = true
+        keepingExistingCaps: Bool = true,
+        keepingCofactors: Bool = true
     ) -> (atoms: [Atom], bonds: [Bond], removedResidueCount: Int, removedAtomCount: Int) {
         let residueRecords = buildResidueRecords(from: atoms)
         var keptIndices: [Int] = []
@@ -278,7 +314,9 @@ enum ProteinPreparation {
                 shouldKeep = keepingWaters
             } else if cappingResidueNames.contains(residueName) {
                 shouldKeep = keepingExistingCaps
-            } else if metalIonResidueNames.contains(residueName) {
+            } else if keepingCofactors && cofactorAndPTMResidueNames.contains(residueName) {
+                shouldKeep = true
+            } else if residue.atomIndices.count == 1 && isStructuralMetalIon(atoms[residue.atomIndices[0]]) {
                 shouldKeep = true
             } else {
                 shouldKeep = false
@@ -318,7 +356,8 @@ enum ProteinPreparation {
                 atoms: workingAtoms,
                 bonds: workingBonds,
                 keepingWaters: true,
-                keepingExistingCaps: options.keepExistingCaps
+                keepingExistingCaps: options.keepExistingCaps,
+                keepingCofactors: options.keepCofactors
             )
             workingAtoms = filtered.atoms
             workingBonds = filtered.bonds
@@ -374,29 +413,11 @@ enum ProteinPreparation {
 
     // MARK: - Detect Missing Residues
 
-    static func detectMissingResidues(in atoms: [Atom]) -> [(chainID: String, gapStart: Int, gapEnd: Int)] {
-        // Group residue sequence numbers by chain
-        var chainResidues: [String: Set<Int>] = [:]
-        for atom in atoms {
-            guard !atom.isHetAtom else { continue }
-            chainResidues[atom.chainID, default: []].insert(atom.residueSeq)
+    static func detectMissingResidues(in atoms: [Atom], bonds: [Bond] = []) -> [(chainID: String, gapStart: Int, gapEnd: Int)] {
+        detectChainBreaks(in: atoms, bonds: bonds).compactMap { gap in
+            guard gap.missingResidueCount > 0 else { return nil }
+            return (gap.chainID, gap.previousResidueSeq + 1, gap.nextResidueSeq - 1)
         }
-
-        var gaps: [(chainID: String, gapStart: Int, gapEnd: Int)] = []
-
-        for (chainID, seqNums) in chainResidues.sorted(by: { $0.key < $1.key }) {
-            let sorted = seqNums.sorted()
-            guard sorted.count > 1 else { continue }
-
-            for i in 0..<(sorted.count - 1) {
-                let diff = sorted[i + 1] - sorted[i]
-                if diff > 1 {
-                    gaps.append((chainID: chainID, gapStart: sorted[i] + 1, gapEnd: sorted[i + 1] - 1))
-                }
-            }
-        }
-
-        return gaps
     }
 
     // MARK: - Analyze Structure
@@ -431,7 +452,7 @@ enum ProteinPreparation {
             .sorted { $0.count > $1.count }
 
         // Missing residues
-        report.missingResidues = detectMissingResidues(in: atoms)
+        report.missingResidues = detectMissingResidues(in: atoms, bonds: bonds)
         report.chainBreaks = detectChainBreaks(in: atoms, bonds: bonds)
         report.residueCompleteness = analyzeResidueCompleteness(atoms: atoms, bonds: bonds)
 
@@ -451,6 +472,7 @@ enum ProteinPreparation {
             residuesByChain[residue.chainID, default: []].append(residue)
         }
 
+        let adjacency = buildAdjacencyList(atomCount: atoms.count, bonds: bonds)
         var breaks: [ChainBreak] = []
         for (_, residues) in residuesByChain.sorted(by: { $0.key < $1.key }) {
             let sortedResidues = residues.sorted(by: residueSortOrder)
@@ -471,7 +493,22 @@ enum ProteinPreparation {
                     .infinity
                 }
 
-                if missingResidueCount > 0 || distance > 1.8 {
+                // Labels and even file order can disagree with polymer connectivity.
+                // An endpoint already linked to another amino acid cannot receive a cap or loop.
+                func peptideLinked(_ index: Int?, to backboneName: String, element: Element) -> Bool {
+                    guard let index else { return false }
+                    let anchor = atoms[index]
+                    return adjacency[index].contains { neighbor in
+                        let other = atoms[neighbor]
+                        return other.element == element && other.name == backboneName &&
+                            standardResidueNames.contains(other.residueName.uppercased()) &&
+                            (other.chainID != anchor.chainID || other.residueSeq != anchor.residueSeq ||
+                             other.insertionCode != anchor.insertionCode || other.residueName != anchor.residueName)
+                    }
+                }
+                if peptideLinked(carbonIndex, to: "N", element: .N) ||
+                    peptideLinked(nitrogenIndex, to: "C", element: .C) { continue }
+                if distance > 1.8 {
                     let isCapped = hasCapBond(
                         anchorAtomIndex: carbonIndex,
                         capResidueName: "NME",
@@ -504,16 +541,14 @@ enum ProteinPreparation {
     /// Prepare a receptor copy for docking without mutating the displayed model.
     /// Full native protein-prep pass used before docking:
     /// Phase 1 cleanup, Phase 2 residue completion, and Phase 3 protonation-aware
-    /// hydrogen/charge assignment, with RDKit partial charges merged afterward when
-    /// the raw PDB is available.
+    /// hydrogen placement and charge assignment on the completed covalent graph.
     static func prepareForDocking(
         atoms: [Atom],
         bonds: [Bond],
-        rawPDBContent: String? = nil,
         pH: Float = 7.4,
         chargeMethod: ChargeMethod = .gasteiger,
         device: MTLDevice? = nil
-    ) -> (atoms: [Atom], bonds: [Bond], report: DockingPreparationReport) {
+    ) async -> (atoms: [Atom], bonds: [Bond], report: DockingPreparationReport) {
         let totalStart = CFAbsoluteTimeGetCurrent()
         var report = DockingPreparationReport()
 
@@ -552,63 +587,15 @@ enum ProteinPreparation {
 
         // Phase 5: Charge assignment — dispatch based on selected method
         t = CFAbsoluteTimeGetCurrent()
-        switch chargeMethod {
-        case .gasteiger:
-            let maxAtomsForRDKitCharges = 6000
-            if let pdbContent = rawPDBContent, workingAtoms.count <= maxAtomsForRDKitCharges,
-               let chargeData = RDKitBridge.computeChargesPDB(pdbContent: pdbContent) {
-                let merged = mergeProteinAtoms(currentAtoms: workingAtoms, sourceAtoms: chargeData.atoms) { current, source in
-                    current.charge = source.charge
-                }
-                workingAtoms = merged.atoms
-                report.rdkitChargeMatches = merged.matchedCount
-            } else if workingAtoms.count > maxAtomsForRDKitCharges {
-                report.hydrogenMethod = report.hydrogenMethod + " (charges: fallback, too large for RDKit)"
-            }
-
-        case .eem, .qeq, .xtb:
-            let calculator: ChargeCalculator
-            switch chargeMethod {
-            case .eem: calculator = EEMChargeCalculator(device: device)
-            case .qeq: calculator = QEqChargeCalculator(device: device)
-            case .xtb: calculator = XTBChargeCalculator()
-            default:   calculator = GasteigerChargeCalculator()
-            }
-            let semaphore = DispatchSemaphore(value: 0)
-            nonisolated(unsafe) var computedCharges: [Float]?
-            let calcAtoms = workingAtoms
-            let calcBonds = workingBonds
-            let calc = calculator
-            Task.detached { @Sendable in
-                computedCharges = try? await calc.computeCharges(
-                    atoms: calcAtoms, bonds: calcBonds, totalCharge: 0
-                )
-                semaphore.signal()
-            }
-            semaphore.wait()
-            if let charges = computedCharges {
-                for i in 0..<min(charges.count, workingAtoms.count) {
-                    workingAtoms[i].charge = charges[i]
-                }
-            }
+        let charged = await assignPartialCharges(atoms: workingAtoms, bonds: workingBonds,
+                                                 method: chargeMethod, device: device)
+        workingAtoms = charged.atoms
+        if charged.assigned && chargeMethod == .gasteiger {
+            report.rdkitChargeMatches = workingAtoms.count
+        } else if !charged.assigned {
+            report.fallbackChargeAtoms = workingAtoms.filter { $0.formalCharge != 0 }.count
         }
         logT("Phase 5 charges (\(chargeMethod), \(workingAtoms.count) atoms)", t)
-
-        // RDKit Gasteiger (and occasionally an iterative solver) returns inf/NaN for atoms it cannot
-        // parameterise; one such charge poisons every electrostatic sum downstream (OpenMM refinement
-        // diverged on every pose), so it is cleared here and replaced by the fallback below.
-        let nonFiniteCharges = workingAtoms.indices.filter { !workingAtoms[$0].charge.isFinite }
-        for index in nonFiniteCharges { workingAtoms[index].charge = 0 }
-        if !nonFiniteCharges.isEmpty {
-            let count = nonFiniteCharges.count
-            Task { @MainActor in ActivityLog.shared.info("[Prep] \(count) receptor atom(s) had a non-finite \(chargeMethod) charge; using the fallback charge instead", category: .prep) }
-        }
-
-        let beforeFallback = workingAtoms
-        workingAtoms = applyElectrostaticFallback(to: workingAtoms)
-        report.fallbackChargeAtoms = zip(beforeFallback, workingAtoms).filter {
-            abs($0.charge) <= 0.0001 && abs($1.charge) > 0.0001
-        }.count
         report.nonZeroChargeAtoms = workingAtoms.filter { abs($0.charge) > 0.001 }.count
 
         let totalMs = (CFAbsoluteTimeGetCurrent() - totalStart) * 1000
@@ -619,52 +606,32 @@ enum ProteinPreparation {
         return (workingAtoms, workingBonds, report)
     }
 
-    private struct ProteinAtomIdentity: Hashable {
-        let chainID: String
-        let residueSeq: Int
-        let insertionCode: String
-        let residueName: String
-        let atomName: String
-        let atomicNumber: Int
-        let isHetAtom: Bool
-    }
-
-    private static func proteinAtomIdentity(for atom: Atom) -> ProteinAtomIdentity {
-        ProteinAtomIdentity(
-            chainID: atom.chainID,
-            residueSeq: atom.residueSeq,
-            insertionCode: atom.insertionCode.trimmingCharacters(in: .whitespaces),
-            residueName: atom.residueName,
-            atomName: atom.name.trimmingCharacters(in: .whitespaces),
-            atomicNumber: atom.element.rawValue,
-            isHetAtom: atom.isHetAtom
-        )
-    }
-
-    static func mergeProteinAtoms(
-        currentAtoms: [Atom],
-        sourceAtoms: [Atom],
-        update: (inout Atom, Atom) -> Void
-    ) -> (atoms: [Atom], matchedCount: Int) {
-        var buckets: [ProteinAtomIdentity: [Atom]] = [:]
-        for atom in sourceAtoms {
-            buckets[proteinAtomIdentity(for: atom), default: []].append(atom)
+    /// Every charge method consumes the same prepared covalent graph and net formal charge.
+    static func assignPartialCharges(atoms: [Atom], bonds: [Bond], method: ChargeMethod,
+                                     device: MTLDevice? = nil) async -> (atoms: [Atom], assigned: Bool) {
+        let atoms = atoms.map(withMetalIonCharge)
+        do {
+            let calculator = ChargeCalculatorFactory.calculator(for: method, device: device)
+            let netCharge = atoms.reduce(0) { $0 + $1.formalCharge }
+            let charges = try await calculator.computeCharges(atoms: atoms, bonds: bonds, totalCharge: netCharge)
+            guard charges.count == atoms.count, charges.allSatisfy(\.isFinite) else {
+                throw ChargeCalculationError.methodUnavailable("Finite partial charges")
+            }
+            return (zip(atoms, charges).map { atom, charge in
+                var updated = atom
+                updated.charge = charge
+                return updated
+            }, true)
+        } catch {
+            await MainActor.run {
+                ActivityLog.shared.warn("\(method.rawValue) failed: \(error.localizedDescription). Using formal charges.", category: .prep)
+            }
+            return (atoms.map { atom in
+                var updated = atom
+                updated.charge = Float(atom.formalCharge)
+                return updated
+            }, false)
         }
-
-        var offsets: [ProteinAtomIdentity: Int] = [:]
-        var updated = currentAtoms
-        var matchedCount = 0
-
-        for index in updated.indices {
-            let identity = proteinAtomIdentity(for: updated[index])
-            let offset = offsets[identity, default: 0]
-            guard let bucket = buckets[identity], offset < bucket.count else { continue }
-            update(&updated[index], bucket[offset])
-            offsets[identity] = offset + 1
-            matchedCount += 1
-        }
-
-        return (updated, matchedCount)
     }
 
     private static func buildResidueRecords(from atoms: [Atom]) -> [ResidueKey: ResidueRecord] {
@@ -702,13 +669,8 @@ enum ProteinPreparation {
         if lhs.residueSeq != rhs.residueSeq {
             return lhs.residueSeq < rhs.residueSeq
         }
-        if lhs.insertionCode != rhs.insertionCode {
-            return lhs.insertionCode < rhs.insertionCode
-        }
-        if lhs.residueName != rhs.residueName {
-            return lhs.residueName < rhs.residueName
-        }
-        return lhs.isHetAtom && !rhs.isHetAtom
+        // Insertion codes may run backwards at an N-terminus (e.g. thrombin).
+        return lhs.atomIndices[0] < rhs.atomIndices[0]
     }
 
     private static func atomIndex(
@@ -982,12 +944,21 @@ enum ProteinPreparation {
         bonds: [Bond],
         selectedIndices: [Int]
     ) -> (atoms: [Atom], bonds: [Bond]) {
-        let selectedSet = Set(selectedIndices)
-        var oldToNew: [Int: Int] = [:]
+        guard !selectedIndices.isEmpty else { return ([], []) }
+        if selectedIndices.elementsEqual(atoms.indices),
+           atoms.indices.allSatisfy({ atoms[$0].id == $0 }),
+           bonds.indices.allSatisfy({ i in
+               let b = bonds[i]
+               return b.id == i && atoms.indices.contains(b.atomIndex1) && atoms.indices.contains(b.atomIndex2)
+           }) {
+            return (atoms, bonds)
+        }
+        // A bond endpoint is an array offset, even when atom IDs are sparse.
+        var oldToNew = [Int](repeating: -1, count: atoms.count)
         var remappedAtoms: [Atom] = []
         remappedAtoms.reserveCapacity(selectedIndices.count)
 
-        for oldIndex in selectedIndices {
+        for oldIndex in selectedIndices where atoms.indices.contains(oldIndex) {
             oldToNew[oldIndex] = remappedAtoms.count
             var atom = atoms[oldIndex]
             atom = Atom(
@@ -1011,8 +982,10 @@ enum ProteinPreparation {
 
         var remappedBonds: [Bond] = []
         remappedBonds.reserveCapacity(bonds.count)
-        for bond in bonds where selectedSet.contains(bond.atomIndex1) && selectedSet.contains(bond.atomIndex2) {
-            guard let atom1 = oldToNew[bond.atomIndex1], let atom2 = oldToNew[bond.atomIndex2] else { continue }
+        for bond in bonds {
+            guard atoms.indices.contains(bond.atomIndex1), atoms.indices.contains(bond.atomIndex2) else { continue }
+            let atom1 = oldToNew[bond.atomIndex1], atom2 = oldToNew[bond.atomIndex2]
+            guard atom1 >= 0, atom2 >= 0 else { continue }
             remappedBonds.append(Bond(
                 id: remappedBonds.count,
                 atomIndex1: atom1,
@@ -1023,15 +996,5 @@ enum ProteinPreparation {
         }
 
         return (remappedAtoms, remappedBonds)
-    }
-
-    static func applyElectrostaticFallback(to atoms: [Atom]) -> [Atom] {
-        atoms.map { atom in
-            var atom = atom
-            if abs(atom.charge) <= 0.0001 {
-                atom.charge = Float(atom.formalCharge)
-            }
-            return atom
-        }
     }
 }

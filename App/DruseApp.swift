@@ -11,18 +11,30 @@ struct DruseApp: App {
     /// The single DruseScript session, shown either in the main window's bottom panel or in
     /// its own Terminal window, so scrollback, history and a running command follow it.
     @State private var consoleSession: ConsoleSession
+    /// Native Apple Silicon MLX AI Assistant session ("Drusio": ColBERT-350M + hardware-adaptive Qwen3.5).
+    @State private var assistantSession: AssistantSession
     @AppStorage("appTheme") private var appTheme: String = AppTheme.auto.rawValue
 
     /// Applies the CPU core limit before any work starts (headless runs apply it in HeadlessRunner).
     init() {
         AppSettings.shared.applyThreadLimits()
         let viewModel = AppViewModel()
+        let console = ConsoleSession(viewModel: viewModel)
         _viewModel = State(initialValue: viewModel)
-        _consoleSession = State(initialValue: ConsoleSession(viewModel: viewModel))
+        _consoleSession = State(initialValue: console)
+        _assistantSession = State(initialValue: AssistantSession(viewModel: viewModel, consoleSession: console))
     }
 
     private var selectedColorScheme: ColorScheme? {
         (AppTheme(rawValue: appTheme) ?? .auto).colorScheme
+    }
+
+    private func syncAppAppearance() {
+        switch AppTheme(rawValue: appTheme) ?? .auto {
+        case .auto:  NSApp.appearance = nil
+        case .light: NSApp.appearance = NSAppearance(named: .aqua)
+        case .dark:  NSApp.appearance = NSAppearance(named: .darkAqua)
+        }
     }
 
     var body: some Scene {
@@ -30,12 +42,18 @@ struct DruseApp: App {
             ContentView()
                 .environment(viewModel)
                 .environment(consoleSession)
+                .environment(assistantSession)
                 .preferredColorScheme(selectedColorScheme)
                 .onAppear {
                     appDelegate.viewModel = viewModel
+                    syncAppAppearance()
                     initializeRenderer()
+                    assistantSession.startFirstLaunchPackageDownloadIfNeeded()
                     // Speed up tooltip display (default macOS delay is ~1.5 seconds)
                     UserDefaults.standard.set(300, forKey: "NSInitialToolTipDelay")
+                }
+                .onChange(of: appTheme) { _, _ in
+                    syncAppAppearance()
                 }
                 .frame(minWidth: DS.Size.windowMin.width, minHeight: DS.Size.windowMin.height - DS.Size.toolbarHeight)
         }
@@ -43,12 +61,13 @@ struct DruseApp: App {
         .defaultSize(DS.Size.windowDefault)
         .defaultLaunchBehavior(.automatic)
         .commands {
-            DruseCommands(viewModel: viewModel, consoleSession: consoleSession)
+            DruseCommands(viewModel: viewModel, consoleSession: consoleSession, assistantSession: assistantSession)
         }
 
         Settings {
             SettingsView()
                 .environment(viewModel)
+                .environment(assistantSession)
                 .preferredColorScheme(selectedColorScheme)
         }
 
@@ -56,12 +75,11 @@ struct DruseApp: App {
             LigandDatabaseWindow()
                 .environment(viewModel)
                 .preferredColorScheme(selectedColorScheme)
-                .frame(minWidth: 1040, minHeight: 680)
+                .frame(minWidth: 1080, minHeight: 680)
         }
-        .defaultSize(width: 1280, height: 820)
+        .defaultSize(width: 1360, height: 840)
         .windowStyle(.titleBar)
         .defaultLaunchBehavior(.suppressed)
-        .restorationBehavior(.disabled)
 
         Window("Druse Help", id: "druse-help") {
             DruseHelpView()
@@ -88,7 +106,17 @@ struct DruseApp: App {
                 .environment(viewModel)
                 .preferredColorScheme(selectedColorScheme)
         }
-        .defaultSize(width: 1050, height: 800)
+        .defaultSize(width: 920, height: 620)
+        .windowStyle(.titleBar)
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
+
+        Window("Analog Interactions", id: AnalogInteractionDiagramWindow.id) {
+            AnalogInteractionDiagramWindow()
+                .environment(viewModel)
+                .preferredColorScheme(selectedColorScheme)
+        }
+        .defaultSize(width: 920, height: 620)
         .windowStyle(.titleBar)
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
@@ -105,6 +133,19 @@ struct DruseApp: App {
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
 
+        // Native MLX AI Assistant ("Drusio"), detached from the main window's bottom panel
+        Window("Drusio", id: AssistantWindow.id) {
+            AssistantWindow()
+                .environment(assistantSession)
+                .environment(consoleSession)
+                .preferredColorScheme(selectedColorScheme)
+                .frame(minWidth: 520, minHeight: 420)
+        }
+        .defaultSize(width: 680, height: 640)
+        .windowStyle(.titleBar)
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
+
         // Full pose analysis, interaction diagrams, correlation
         Window("Results Database", id: "results-database") {
             ResultsDatabaseWindow()
@@ -115,7 +156,17 @@ struct DruseApp: App {
         .defaultSize(width: 1320, height: 820)
         .windowStyle(.titleBar)
         .defaultLaunchBehavior(.suppressed)
-        .restorationBehavior(.disabled)
+
+        // Dedicated QSAR modeling studio powered by cchem's 1600+ molecular descriptors
+        Window("QSAR Studio", id: QSARWindow.id) {
+            QSARWindow()
+                .environment(viewModel)
+                .preferredColorScheme(selectedColorScheme)
+                .frame(minWidth: 1080, minHeight: 680)
+        }
+        .defaultSize(width: 1380, height: 860)
+        .windowStyle(.titleBar)
+        .defaultLaunchBehavior(.suppressed)
     }
 
     /// The single Save Project implementation (File menu and toolbar).
@@ -177,26 +228,15 @@ struct DruseApp: App {
             viewModel.log.info("Log file: \(logURL.path)", category: .system)
         }
 
-        Self.initializeComputeServices(viewModel)
+        Self.logThreadLimit(viewModel)
     }
 
-    /// Computation services shared by the GUI and headless mode (no renderer needed):
-    /// ML models and GPU-accelerated GFN2-xTB. The CPU thread limit is already applied by then.
+    /// Both entry points apply the thread limit before any calculations start.
     @MainActor
-    static func initializeComputeServices(_ viewModel: AppViewModel) {
+    static func logThreadLimit(_ viewModel: AppViewModel) {
         let settings = AppSettings.shared
         viewModel.log.info("CPU thread limit: \(settings.appliedThreadLimit) of \(AppSettings.availableCores) cores"
                            + (settings.sessionCoreOverride != nil ? " (--cores)" : ""), category: .system)
-
-        // Load ML models in the background (non-blocking)
-        viewModel.loadMLModels()
-
-        // Initialize GPU-accelerated xTB if available
-        if let xtbGPU = XTBMetalAccelerator() {
-            XTBMetalAccelerator.shared = xtbGPU
-            xtbGPU.installGPUContext()
-            viewModel.log.info("GFN2-xTB Metal GPU acceleration enabled", category: .system)
-        }
     }
 }
 
@@ -205,12 +245,14 @@ struct DruseApp: App {
 private struct DruseCommands: Commands {
     let viewModel: AppViewModel
     let consoleSession: ConsoleSession
+    let assistantSession: AssistantSession
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
     @FocusedValue(\.selectedStep) private var selectedStep
     @AppStorage("ui.navigatorOpen") private var showNavigator = true
     @AppStorage("ui.inspectorOpen") private var showInspector = false
     @AppStorage("ui.consoleOpen") private var showConsole = false
+    @AppStorage("ui.showDrusioAvatar") private var showDrusioAvatar = true
     @AppStorage(BottomPanel.storageKey) private var bottomPanel = BottomPanel.terminal
 
     private var currentStep: SidebarTab { selectedStep?.wrappedValue ?? .search }
@@ -227,12 +269,13 @@ private struct DruseCommands: Commands {
             Button("Save Project") { DruseApp.saveProject(viewModel) }
                 .keyboardShortcut("s", modifiers: .command)
             Divider()
-            Button("Import Ligand Database…") {
+            Button("Reload Saved Ligand Database") {
                 viewModel.ligandDB.load()
             }
-            Button("Export Ligand Database…") {
-                viewModel.ligandDB.save()
-                viewModel.log.success("Saved \(viewModel.ligandDB.count) ligands", category: .molecule)
+            Button("Save Ligand Database") {
+                if viewModel.ligandDB.save() {
+                    viewModel.log.success("Saved \(viewModel.ligandDB.count) ligands", category: .molecule)
+                }
             }
         }
 
@@ -253,6 +296,56 @@ private struct DruseCommands: Commands {
             Button("Previous Step") { currentStep.previousStep?.request(in: viewModel) }
                 .keyboardShortcut("[", modifiers: .command)
                 .disabled(currentStep.previousStep == nil)
+        }
+
+        CommandMenu("QSAR") {
+            Button("Open QSAR Studio") {
+                openWindow(id: QSARWindow.id)
+            }
+            .keyboardShortcut("q", modifiers: [.command, .option])
+
+            Divider()
+
+            Button("Fetch Dataset from ChEMBL…") {
+                openWindow(id: QSARWindow.id)
+                viewModel.qsar.activeTab = .dataset
+                viewModel.qsar.activeFetchSheet = .chembl
+            }
+            Button("Fetch Dataset from Wikipedia…") {
+                openWindow(id: QSARWindow.id)
+                viewModel.qsar.activeTab = .dataset
+                viewModel.qsar.activeFetchSheet = .wikipedia
+            }
+            Button("Load MoleculeNet Benchmark…") {
+                openWindow(id: QSARWindow.id)
+                viewModel.qsar.activeTab = .dataset
+                viewModel.qsar.activeFetchSheet = .moleculeNet
+            }
+            Divider()
+            Button("Import from Ligand Database…") {
+                openWindow(id: QSARWindow.id)
+                viewModel.qsar.activeTab = .dataset
+                viewModel.qsar.activeFetchSheet = .ligandDatabase
+            }
+            Button("Import Database (SDF / SMI / TSV / CSV)…") {
+                openWindow(id: QSARWindow.id)
+                viewModel.qsar.activeTab = .dataset
+                viewModel.qsar.activeFetchSheet = .csvImport
+            }
+            Divider()
+            Button("Browse cchem Descriptors (\(viewModel.qsar.catalog.count))") {
+                openWindow(id: QSARWindow.id)
+                viewModel.qsar.activeTab = .descriptors
+            }
+            Divider()
+            Button("Load Trained QSAR Model…") {
+                openWindow(id: QSARWindow.id)
+                viewModel.qsar.loadModelPanel()
+            }
+            Button("Save Trained QSAR Model…") {
+                viewModel.qsar.saveSelectedModelPanel()
+            }
+            .disabled(viewModel.qsar.selectedModel == nil)
         }
 
         CommandGroup(after: .toolbar) {
@@ -279,6 +372,16 @@ private struct DruseCommands: Commands {
                     .keyboardShortcut("`", modifiers: .control)
             }
             Button("Open Terminal in Separate Window") { openWindow(id: ConsoleWindow.id) }
+            if assistantSession.isDetached {
+                Button("Close Drusio Window") { dismissWindow(id: AssistantWindow.id) }
+                    .keyboardShortcut("a", modifiers: [.shift, .command])
+            } else {
+                Button(showDrusioAvatar ? "Hide Drusio Icon" : "Show Drusio Icon") {
+                    showDrusioAvatar.toggle()
+                }
+                .keyboardShortcut("a", modifiers: [.shift, .command])
+            }
+            Button("Open Drusio in Separate Window") { openWindow(id: AssistantWindow.id) }
             panelToggle(.logs)
                 .keyboardShortcut("y", modifiers: [.shift, .command])
             Divider()
@@ -286,6 +389,7 @@ private struct DruseCommands: Commands {
                 .keyboardShortcut("l", modifiers: .command)
             Button("Results Database") { openWindow(id: "results-database") }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
+            Button("QSAR Studio") { openWindow(id: QSARWindow.id) }
         }
 
         CommandGroup(replacing: .help) {

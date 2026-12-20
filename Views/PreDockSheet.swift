@@ -13,11 +13,9 @@ struct PreDockSheet: View {
     /// `Bond.isRotatable` is not populated by the parsers, so counting it always gave 0.
     @State private var torsionCount: Int?
 
-    private var canStart: Bool {
-        viewModel.docking.selectedPocket != nil
-            && viewModel.molecules.ligand != nil
-            && viewModel.molecules.protein != nil
-    }
+    var onStarted: (() -> Void)? = nil
+    private var site: DockingSite { DockingSite(viewModel: viewModel) }
+    @State private var rejection: String?
 
     var body: some View {
         DSSheetScaffold(
@@ -27,7 +25,16 @@ struct PreDockSheet: View {
         ) {
             Form {
                 proteinSection
-                ligandSection
+                if viewModel.docking.batchQueue.isEmpty {
+                    ligandSection
+                } else {
+                    Section("Batch · \(viewModel.docking.batchQueue.count) entries") {
+                        ForEach(viewModel.docking.batchQueue) { entry in Text(entry.name) }
+                    }
+                }
+                if let issue = site.launchIssue ?? rejection {
+                    Text(issue).foregroundStyle(.red)
+                }
                 siteSection
                 if !viewModel.docking.pharmacophoreConstraints.isEmpty {
                     constraintSection
@@ -58,15 +65,19 @@ struct PreDockSheet: View {
                 .accessibilityIdentifier(AccessibilityID.preDockCancel)
 
             Button {
-                viewModel.runDocking()
+                guard site.launch() else {
+                    rejection = "The run could not start. Check the activity log."
+                    return
+                }
                 dismiss()
+                onStarted?()
             } label: {
-                Label("Start Docking", systemImage: "play.fill")
+                Label(site.runTitle, systemImage: "play.fill")
             }
             .buttonStyle(DSPrimaryButtonStyle(fullWidth: false))
             .keyboardShortcut(.defaultAction)
             .fixedSize()
-            .disabled(!canStart)
+            .disabled(site.launchIssue != nil)
             .accessibilityIdentifier(AccessibilityID.preDockStart)
         }
         .overlay(alignment: .topTrailing) {
@@ -199,21 +210,6 @@ struct PreDockSheet: View {
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier(AccessibilityID.preDockScoringPicker)
-
-            if method == .druseAffinity {
-                Picker("Display unit", selection: $vm.docking.affinityDisplayUnit) {
-                    ForEach(AffinityDisplayUnit.allCases, id: \.self) { unit in
-                        Text(unit.rawValue).tag(unit)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .help("pKi: -log10(Ki). Ki: dissociation constant in nM/µM")
-                .accessibilityIdentifier(AccessibilityID.preDockUnitPicker)
-            }
-
-            Toggle("DruseAF rescoring", isOn: $vm.docking.dockingConfig.useAFv4Rescore)
-                .help("Re-rank top poses with DruseAF v4 after docking")
-                .accessibilityIdentifier(AccessibilityID.preDockMLToggle)
         } header: {
             Text("Scoring")
         } footer: {

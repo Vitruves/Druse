@@ -9,6 +9,16 @@ import simd
 /// Legacy conformer type — kept for backward compat with WorkspaceState mapping.
 typealias LigandConformer = Conformer3D
 
+/// Predicted ionizable site pKa persisted on a prepared ligand entry for inspection.
+struct PredictedPKaSite: Codable, Sendable, Equatable, Identifiable {
+    let atomIndex: Int
+    let pKa: Double
+    let isAcid: Bool
+    let label: String
+
+    var id: String { "\(atomIndex)_\(isAcid ? "a" : "b")" }
+}
+
 /// An entry in the ligand database.
 ///
 /// Flat model: each entry is one dockable entity (one chemical form with its conformers).
@@ -48,7 +58,7 @@ struct LigandEntry: Identifiable, Sendable {
 
     /// Parent molecule name. Nil for standalone/raw/dominant entries.
     /// Set to the original molecule name when this entry was produced by enumeration.
-    /// Used to group sibling entries in the UI (visual grouping, not functional).
+    /// Display metadata only. Group membership is determined by parentID.
     var parentName: String?
 
     /// Boltzmann population weight at target pH. Nil = not enumerated (show "—" in table).
@@ -64,16 +74,31 @@ struct LigandEntry: Identifiable, Sendable {
     /// Preparation error message, if preparation failed.
     var preparationError: String?
 
+    /// Prepared / dominant-state SMILES when preparation changes protonation or tautomeric state.
+    /// Keeps `originalSMILES` intact while exposing the active form through `smiles`.
+    var preparedSMILES: String?
+
+    /// User-defined series / collection tags (e.g. "Series A", "Amidines", "Backup").
+    var tags: [String] = []
+
+    /// Per-site pKa predictions persisted from the pKa engine for inspector visualization.
+    var predictedPKaSites: [PredictedPKaSite] = []
+
     // MARK: - Computed
 
-    /// Active SMILES (always originalSMILES in flat model).
+    /// Active SMILES (prepared/ionized form if available, otherwise original imported SMILES).
     var smiles: String {
-        get { originalSMILES }
-        set { originalSMILES = newValue }
+        get { preparedSMILES ?? originalSMILES }
+        set {
+            originalSMILES = newValue
+            preparedSMILES = nil
+        }
     }
 
     /// Whether this entry came from enumeration (has siblings in the table).
     var isEnumerated: Bool { parentName != nil }
+
+    var hasPreparedStructure: Bool { isPrepared && !atoms.isEmpty }
 
     /// Computed pKi from whatever affinity data is available (pKi > Ki > IC50).
     var effectivePKi: Float? {
@@ -91,15 +116,15 @@ struct LigandEntry: Identifiable, Sendable {
     var totalFormCount: Int { isEnumerated ? 1 : 0 }
     var variantCount: Int { 0 }
     var totalConformerCount: Int { conformerCount }
-    var parentID: UUID? { nil }
+    var parentID: UUID?
 
     // MARK: - Init
 
-    init(name: String, smiles: String, atoms: [Atom] = [], bonds: [Bond] = [],
+    init(id: UUID = UUID(), name: String, smiles: String, atoms: [Atom] = [], bonds: [Bond] = [],
          descriptors: LigandDescriptors? = nil, isPrepared: Bool = false,
          conformerCount: Int = 0, ki: Float? = nil, pKi: Float? = nil, ic50: Float? = nil,
          sourceChainID: String? = nil) {
-        self.id = UUID()
+        self.id = id
         self.name = name
         self.originalSMILES = smiles
         self.atoms = atoms
@@ -129,7 +154,23 @@ extension LigandDescriptors {
 @MainActor
 final class LigandDatabase {
     var entries: [LigandEntry] = [] {
-        didSet { scheduleSave() }
+        didSet {
+            cachedGroups = nil
+            cachedParentIDsWithChildren = nil
+            scheduleSave()
+        }
+    }
+
+    @ObservationIgnored private var cachedGroups: [CompoundGroup]?
+    @ObservationIgnored private var cachedParentIDsWithChildren: Set<UUID>?
+    @ObservationIgnored private var activeImportCount: Int = 0
+
+    var compoundGroups: [CompoundGroup] {
+        let snapshot = entries
+        if let cachedGroups { return cachedGroups }
+        let groups = CompoundGroup.buildGroups(from: snapshot)
+        cachedGroups = groups
+        return groups
     }
     var isProcessing: Bool = false
     var processingMessage: String = ""
@@ -162,25 +203,24 @@ final class LigandDatabase {
     /// All entries (flat model — every entry is top-level). Backward compat alias.
     var topLevelEntries: [LigandEntry] { entries }
 
-    /// Remove an entry by ID.
-    func removeWithChildren(id: UUID) {
-        entries.removeAll { $0.id == id }
-    }
-
-    /// All sibling entries that share the same parentName (for visual grouping).
+    /// All sibling entries that share the same parent ID (for visual grouping).
     func siblings(of entry: LigandEntry) -> [LigandEntry] {
-        guard let pn = entry.parentName else { return [] }
-        return entries.filter { $0.parentName == pn && $0.id != entry.id }
+        guard let pn = entry.parentID else { return [] }
+        return entries.filter { $0.parentID == pn && $0.id != entry.id }
     }
 
-    /// Whether this entry has enumerated children in the database.
+    /// Whether this entry has enumerated children in the database (O(1) via cached parent set).
     func hasEnumeratedChildren(_ entry: LigandEntry) -> Bool {
-        entries.contains { $0.parentName == entry.name }
-    }
-
-    /// Remove an entry and all its enumerated siblings (same parentName).
-    func removeWithSiblings(parentName: String) {
-        entries.removeAll { $0.parentName == parentName }
+        guard !entry.isEnumerated else { return false }
+        if let cached = cachedParentIDsWithChildren {
+            return cached.contains(entry.id)
+        }
+        var set = Set<UUID>()
+        for e in entries {
+            if let pid = e.parentID { set.insert(pid) }
+        }
+        cachedParentIDsWithChildren = set
+        return set.contains(entry.id)
     }
 
     /// Perform multiple mutations on the entries array as a single batch.
@@ -223,9 +263,115 @@ final class LigandDatabase {
 
     // MARK: - Update
 
+    func rename(_ entry: LigandEntry, to name: String) {
+        batchMutate { entries in
+            for i in entries.indices {
+                if entries[i].id == entry.id {
+                    entries[i].name = name
+                } else if entries[i].parentID == entry.id {
+                    entries[i].parentName = name
+                    if entries[i].name == entry.name || entries[i].name.hasPrefix(entry.name + "_") {
+                        entries[i].name = name + entries[i].name.dropFirst(entry.name.count)
+                    }
+                }
+            }
+        }
+    }
+
     func update(_ entry: LigandEntry) {
         if let idx = entries.firstIndex(where: { $0.id == entry.id }) {
             entries[idx] = entry
+        }
+    }
+
+    /// The view model follows a selected entry when a new preparation supersedes it.
+    @ObservationIgnored var onPreparedEntriesReplaced: ((Set<UUID>, LigandEntry) -> Void)?
+
+    /// Store multiple completed preparation results in a single O(N + M) batch mutation (1 `didSet` / 1 save).
+    func storePreparations(_ updates: [(source: LigandEntry, forms: [LigandEntry])]) {
+        guard !updates.isEmpty else { return }
+        var replacements: [(Set<UUID>, LigandEntry)] = []
+        batchMutate { entries in
+            var updateByID: [UUID: (source: LigandEntry, forms: [LigandEntry])] = [:]
+            updateByID.reserveCapacity(updates.count)
+            var replacingParents = Set<UUID>()
+            for u in updates {
+                updateByID[u.source.id] = u
+                if !u.source.isEnumerated {
+                    replacingParents.insert(u.source.id)
+                }
+            }
+            var replacedChildrenByParent: [UUID: Set<UUID>] = [:]
+            var newEntries: [LigandEntry] = []
+            newEntries.reserveCapacity(entries.count + updates.reduce(0) { $0 + $1.forms.count })
+
+            for entry in entries {
+                if let pid = entry.parentID, replacingParents.contains(pid) {
+                    replacedChildrenByParent[pid, default: []].insert(entry.id)
+                    continue
+                }
+                if let u = updateByID[entry.id] {
+                    newEntries.append(u.source)
+                    for form in u.forms {
+                        var child = form
+                        child.parentID = u.source.id
+                        child.parentName = u.source.name
+                        newEntries.append(child)
+                    }
+                } else {
+                    newEntries.append(entry)
+                }
+            }
+
+            for u in updates {
+                var replaced = replacedChildrenByParent[u.source.id] ?? []
+                replaced.insert(u.source.id)
+                replacements.append((replaced, u.forms.first ?? u.source))
+            }
+            entries = newEntries
+        }
+        for (replaced, primary) in replacements {
+            onPreparedEntriesReplaced?(replaced, primary)
+        }
+    }
+
+    // MARK: - Tags / Series
+
+    /// Sorted distinct user tags currently present across the library.
+    var allTags: [String] {
+        Array(Set(entries.flatMap(\.tags))).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    func addTag(_ rawTag: String, to ids: Set<UUID>) {
+        let tag = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tag.isEmpty, !ids.isEmpty else { return }
+        batchMutate { entries in
+            for i in entries.indices where ids.contains(entries[i].id) {
+                if !entries[i].tags.contains(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) {
+                    entries[i].tags.append(tag)
+                }
+            }
+        }
+    }
+
+    func removeTag(_ tag: String, from ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        batchMutate { entries in
+            for i in entries.indices where ids.contains(entries[i].id) {
+                entries[i].tags.removeAll { $0.caseInsensitiveCompare(tag) == .orderedSame }
+            }
+        }
+    }
+
+    func renameTag(from oldTag: String, to newTag: String) {
+        let clean = newTag.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        batchMutate { entries in
+            for i in entries.indices {
+                if let idx = entries[i].tags.firstIndex(where: { $0.caseInsensitiveCompare(oldTag) == .orderedSame }) {
+                    entries[i].tags[idx] = clean
+                }
+            }
         }
     }
 
@@ -237,11 +383,19 @@ final class LigandDatabase {
     func importSMILES(_ lines: [(smiles: String, name: String)], prepare: Bool = true,
                        addH: Bool = true, minimize: Bool = true, charges: Bool = true,
                        affinities: [Int: ImportedAffinity] = [:]) {
+        activeImportCount += 1
         isProcessing = true
         processingMessage = "Importing \(lines.count) molecules..."
         processingProgress = 0
 
         Task {
+            defer {
+                activeImportCount = max(0, activeImportCount - 1)
+                if activeImportCount == 0 {
+                    isProcessing = false
+                    processingMessage = ""
+                }
+            }
             // Build all entries (RDKit preparation + descriptors) in one background pass,
             // then insert them with a single mutation (one didSet / one debounced save).
             let newEntries = await Task.detached(priority: .userInitiated) { () -> [LigandEntry] in
@@ -275,9 +429,6 @@ final class LigandDatabase {
                 entries.append(contentsOf: newEntries)
             }
             processingProgress = 1
-
-            isProcessing = false
-            processingMessage = ""
             ActivityLog.shared.success("Imported \(lines.count) ligands", category: .molecule)
         }
     }
@@ -574,7 +725,7 @@ final class LigandDatabase {
     // MARK: - Codable Helpers
 
     /// Current on-disk format version.
-    nonisolated private static let currentFormatVersion = 6
+    nonisolated private static let currentFormatVersion = 8
 
     /// v3: Serialized conformer within a chemical form.
     private struct SerializableConformer: Codable {
@@ -610,6 +761,7 @@ final class LigandDatabase {
     }
 
     private struct SerializableEntry: Codable {
+        let id: UUID?
         let name: String
         let smiles: String
         let isPrepared: Bool
@@ -657,6 +809,10 @@ final class LigandDatabase {
         /// Per-atom partial and formal charges (nil when all zero / pre-v6 files).
         let atomCharges: [Float]?
         let atomFormalCharges: [Int]?
+        // --- v7 fields ---
+        let preparedSMILES: String?
+        let tags: [String]?
+        let predictedPKaSites: [PredictedPKaSite]?
     }
 
     /// Top-level wrapper for versioned on-disk format.
@@ -742,9 +898,7 @@ final class LigandDatabase {
     // MARK: - Encode (v4 flat format)
 
     nonisolated private static func encode(_ entries: [LigandEntry]) throws -> Data {
-        // Only encode top-level entries (skip legacy children)
-        let topLevel = entries.filter { $0.parentID == nil }
-        let serializable = topLevel.map { entry -> SerializableEntry in
+        let serializable = entries.map { entry -> SerializableEntry in
             let (atomData, atomElements, atomNames, atomCharges, atomFormalCharges) = Self.encodeAtoms(entry.atoms)
             let bondData = Self.encodeBonds(entry.bonds)
 
@@ -756,7 +910,7 @@ final class LigandDatabase {
                 }
 
             return SerializableEntry(
-                name: entry.name, smiles: entry.originalSMILES, isPrepared: entry.isPrepared,
+                id: entry.id, name: entry.name, smiles: entry.originalSMILES, isPrepared: entry.isPrepared,
                 conformerCount: entry.conformerCount,
                 mw: entry.descriptors?.molecularWeight, logP: entry.descriptors?.logP,
                 tpsa: entry.descriptors?.tpsa, hbd: entry.descriptors?.hbd, hba: entry.descriptors?.hba,
@@ -766,7 +920,7 @@ final class LigandDatabase {
                 veber: entry.descriptors?.veber,
                 ki: entry.ki, pKi: entry.pKi, ic50: entry.ic50,
                 atomData: atomData, atomElements: atomElements, atomNames: atomNames, bondData: bondData,
-                variants: nil, parentID: nil, variantKind: nil, relativeEnergy: nil,
+                variants: nil, parentID: entry.parentID?.uuidString, variantKind: nil, relativeEnergy: nil,
                 conformerPositions: nil, conformerEnergies: nil,
                 forms: nil,
                 parentName: entry.parentName,
@@ -776,7 +930,10 @@ final class LigandDatabase {
                 entryConformers: entryConfs,
                 userProperties: entry.userProperties.isEmpty ? nil : entry.userProperties,
                 atomCharges: atomCharges,
-                atomFormalCharges: atomFormalCharges
+                atomFormalCharges: atomFormalCharges,
+                preparedSMILES: entry.preparedSMILES,
+                tags: entry.tags.isEmpty ? nil : entry.tags,
+                predictedPKaSites: entry.predictedPKaSites.isEmpty ? nil : entry.predictedPKaSites
             )
         }
         let wrapper = DatabaseWrapper(version: Self.currentFormatVersion, entries: serializable)
@@ -786,9 +943,29 @@ final class LigandDatabase {
     // MARK: - Decode (v1 + v2 + v3 format)
 
     static func decodeEntries(from data: Data) throws -> [LigandEntry] {
+        let decoded = try decodeVersionedEntries(from: data)
+        guard Set(decoded.map(\.id)).count == decoded.count else {
+            throw LigandImportError(message: "Duplicate ligand IDs in the database")
+        }
+        return decoded
+    }
+
+    private static func decodeVersionedEntries(from data: Data) throws -> [LigandEntry] {
         if let wrapper = try? JSONDecoder().decode(DatabaseWrapper.self, from: data) {
             if wrapper.version >= 3 {
-                return decodeEntriesV3(wrapper.entries)
+                var decoded = decodeEntriesV3(wrapper.entries)
+                if wrapper.version < 8 {
+                    let parents = Dictionary(grouping: decoded.filter { !$0.isEnumerated }, by: \.name)
+                    for i in decoded.indices where decoded[i].parentID == nil {
+                        guard let name = decoded[i].parentName, let candidates = parents[name] else { continue }
+                        if candidates.count == 1 {
+                            decoded[i].parentID = candidates[0].id
+                        } else {
+                            ActivityLog.shared.warn("Ambiguous parent \(name). Keeping \(decoded[i].name) separate.", category: .molecule)
+                        }
+                    }
+                }
+                return decoded
             }
             // v2 format: flat parent+child hierarchy → migrate to forms
             return decodeEntriesV2(wrapper.entries)
@@ -807,7 +984,7 @@ final class LigandDatabase {
             let desc = decodeDescriptors(s)
 
             var entry = LigandEntry(
-                name: s.name, smiles: s.smiles, atoms: atoms, bonds: bonds,
+                id: s.id ?? UUID(), name: s.name, smiles: s.smiles, atoms: atoms, bonds: bonds,
                 descriptors: desc, isPrepared: s.isPrepared,
                 conformerCount: s.conformerCount ?? 0,
                 ki: s.ki, pKi: s.pKi, ic50: s.ic50
@@ -815,12 +992,18 @@ final class LigandDatabase {
 
             // v4 flat model fields
             entry.parentName = s.parentName
+            entry.parentID = s.parentID.flatMap(UUID.init(uuidString:))
             entry.populationWeight = s.populationWeight
             entry.formKind = s.formKind.flatMap { ChemicalFormKind(rawValue: $0) }
             entry.relativeEnergy = s.formRelativeEnergy
 
             // v5 user-imported properties (empty for v3/v4 entries)
             entry.userProperties = s.userProperties ?? [:]
+
+            // v7 workbench metadata
+            entry.preparedSMILES = s.preparedSMILES
+            entry.tags = s.tags ?? []
+            entry.predictedPKaSites = s.predictedPKaSites ?? []
 
             // Decode per-entry conformers
             if let serConfs = s.entryConformers, !serConfs.isEmpty {
@@ -867,7 +1050,7 @@ final class LigandDatabase {
             )
 
             var entry = LigandEntry(
-                name: s.name, smiles: s.smiles, atoms: atoms, bonds: bonds,
+                id: s.id ?? UUID(), name: s.name, smiles: s.smiles, atoms: atoms, bonds: bonds,
                 descriptors: desc, isPrepared: s.isPrepared,
                 conformerCount: s.conformerCount ?? 0,
                 ki: s.ki, pKi: s.pKi, ic50: s.ic50,
@@ -912,6 +1095,7 @@ final class LigandDatabase {
         return decoded.map { d in
             var entry = d.entry
             if let pid = d.legacyParentID {
+                entry.parentID = pid
                 entry.parentName = idToName[pid] ?? "Unknown"
                 let kind: ChemicalFormKind = switch d.legacyVariantKind {
                 case .tautomer: .tautomer
@@ -942,8 +1126,8 @@ extension LigandDatabase {
     /// Entries that are one docking job each: prepared, and not a source molecule whose
     /// enumerated forms are in the database (those forms are docked instead).
     var dockableEntries: [LigandEntry] {
-        let parentsWithForms = Set(entries.compactMap(\.parentName))
-        return entries.filter { $0.isPrepared && !($0.parentName == nil && parentsWithForms.contains($0.name)) }
+        let parentsWithForms = Set(entries.compactMap(\.parentID))
+        return entries.filter { $0.hasPreparedStructure && !($0.parentName == nil && parentsWithForms.contains($0.id)) }
     }
 }
 
@@ -1128,15 +1312,100 @@ extension LigandDatabase {
                 smiles = molecule.molBlock.flatMap(RDKitBridge.smilesFromMolBlock)
                     ?? RDKitBridge.atomsBondsToSMILES(atoms: molecule.atoms, bonds: molecule.bonds) ?? ""
             }
+            // The CTfile dimension flag distinguishes a planar 3D structure from a drawing.
+            let header = molecule.molBlock?.components(separatedBy: "\n").dropFirst().first ?? ""
+            let dimension = header.dropFirst(20).prefix(2)
+            let firstZ = molecule.atoms.first?.position.z ?? 0
+            let hasDepth = molecule.atoms.contains { abs($0.position.z - firstZ) > 0.001 }
+            let has3D = dimension == "3D" || (dimension != "2D" && (hasDepth || url.pathExtension.lowercased() == "mol2"))
+            let prepared = coordinatesArePrepared && has3D
             var entry = LigandEntry(
                 name: molecule.name.isEmpty ? url.deletingPathExtension().lastPathComponent : molecule.name,
                 smiles: smiles, atoms: molecule.atoms, bonds: molecule.bonds,
                 descriptors: smiles.isEmpty ? nil : RDKitBridge.computeDescriptors(smiles: smiles),
-                isPrepared: coordinatesArePrepared, conformerCount: coordinatesArePrepared ? 1 : 0
+                isPrepared: prepared, conformerCount: prepared ? 1 : 0
             )
             entry.userProperties = properties
             setAffinity(&entry, ki: ki, pKi: pKi, ic50: ic50)
             return entry
         }
+    }
+}
+
+/// Groups a source `LigandEntry` together with all of its enumerated chemical states
+/// (protomers, tautomers, stereoisomers) so the Studio Database Viewer always displays
+/// **1 compound = 1 row/card** with zero ambiguous "sub-molecule" clutter.
+struct CompoundGroup: Identifiable {
+    /// Stable identity anchored on the source (parent) entry.
+    let id: UUID
+    let sourceEntry: LigandEntry
+    /// Chemical states sorted by highest Boltzmann population (or lowest relative energy).
+    /// When the compound was prepared with Dominant/Basic or is still 2D-only, this contains `[sourceEntry]`.
+    let states: [LigandEntry]
+
+    var name: String { sourceEntry.name }
+    var dominantState: LigandEntry { states.first ?? sourceEntry }
+    var displaySMILES: String { dominantState.smiles }
+    var isPrepared: Bool { states.contains { $0.hasPreparedStructure } }
+    var hasError: Bool { !isPrepared && (sourceEntry.preparationError != nil || states.contains { $0.preparationError != nil }) }
+    var errorMessage: String? { sourceEntry.preparationError ?? states.compactMap(\.preparationError).first }
+    var stateCount: Int { states.count }
+    var totalConformers: Int {
+        states.reduce(0) { $0 + max($1.conformerCount, $1.conformers.count) }
+    }
+    var descriptors: LigandDescriptors? { dominantState.descriptors ?? sourceEntry.descriptors }
+    var effectivePKi: Float? { sourceEntry.effectivePKi ?? dominantState.effectivePKi }
+    var allEntryIDs: Set<UUID> {
+        var set = Set(states.map(\.id))
+        set.insert(sourceEntry.id)
+        return set
+    }
+
+    /// Build Studio `mseq` compound groups from the flat `LigandDatabase.entries` array.
+    static func buildGroups(from entries: [LigandEntry]) -> [CompoundGroup] {
+        var childrenByParent: [UUID: [LigandEntry]] = [:]
+        var parents: [LigandEntry] = []
+        var orphans: [LigandEntry] = []
+
+        let parentIDs = Set(entries.filter { !$0.isEnumerated }.map(\.id))
+
+        for entry in entries {
+            if entry.isEnumerated {
+                if let pn = entry.parentID, parentIDs.contains(pn) {
+                    childrenByParent[pn, default: []].append(entry)
+                } else {
+                    orphans.append(entry)
+                }
+            } else {
+                parents.append(entry)
+            }
+        }
+
+        func sortStates(_ list: [LigandEntry]) -> [LigandEntry] {
+            list.sorted { a, b in
+                let pa = a.populationWeight ?? -1
+                let pb = b.populationWeight ?? -1
+                if abs(pa - pb) > 1e-6 { return pa > pb }
+                let ea = a.relativeEnergy ?? .infinity
+                let eb = b.relativeEnergy ?? .infinity
+                if abs(ea - eb) > 1e-6 { return ea < eb }
+                return a.name < b.name
+            }
+        }
+
+        var groups: [CompoundGroup] = []
+        groups.reserveCapacity(parents.count + orphans.count)
+
+        for parent in parents {
+            let children = sortStates(childrenByParent[parent.id] ?? [])
+            let states = children.isEmpty ? [parent] : children
+            groups.append(CompoundGroup(id: parent.id, sourceEntry: parent, states: states))
+        }
+
+        // A missing or ambiguous legacy parent must never merge unrelated rows.
+        for entry in orphans {
+            groups.append(CompoundGroup(id: entry.id, sourceEntry: entry, states: [entry]))
+        }
+        return groups
     }
 }

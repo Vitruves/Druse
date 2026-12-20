@@ -20,17 +20,25 @@ import AppKit
 
 @MainActor
 private enum LigandDepictionCache {
-    static var images: [String: NSImage] = [:]
-    static let limit = 128
+    private static let cache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 256
+        return c
+    }()
 
-    static func store(_ image: NSImage, for smiles: String) {
-        if images.count >= limit { images.removeAll(keepingCapacity: true) }
-        images[smiles] = image
+    static func image(for key: String) -> NSImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    static func store(_ image: NSImage, for key: String) {
+        cache.setObject(image, forKey: key as NSString)
     }
 }
 
 struct LigandDepictionView: View {
     let smiles: String
+    /// Compact thumbnail mode (e.g. inside table cells or tight bars): smaller padding, no empty caption.
+    var compact: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var image: NSImage?
@@ -69,7 +77,7 @@ struct LigandDepictionView: View {
     }
 
     private var content: some View {
-        let shape = RoundedRectangle(cornerRadius: DS.Radius.s, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: compact ? DS.Radius.xs : DS.Radius.s, style: .continuous)
         return ZStack {
             if let image {
                 depiction(image)
@@ -78,7 +86,11 @@ struct LigandDepictionView: View {
                     Self.draw(context: context, size: size, coords: coords)
                 }
             } else if isLoading {
-                ProgressView().controlSize(.small)
+                ProgressView().controlSize(compact ? .mini : .small)
+            } else if compact {
+                Image(systemName: "hexagon")
+                    .font(DS.Font.caption)
+                    .foregroundStyle(.tertiary)
             } else {
                 VStack(spacing: DS.Space.xs) {
                     Image(systemName: "hexagon")
@@ -105,7 +117,7 @@ struct LigandDepictionView: View {
             .resizable()
             .interpolation(.high)
             .scaledToFit()
-            .padding(DS.Space.xs)
+            .padding(compact ? DS.Space.xxs : DS.Space.xs)
         if colorScheme == .dark {
             base
                 .colorInvert()
@@ -126,7 +138,7 @@ struct LigandDepictionView: View {
             isLoading = false
             return
         }
-        if let cached = LigandDepictionCache.images[key.cacheKey] {
+        if let cached = LigandDepictionCache.image(for: key.cacheKey) {
             image = cached
             coords = nil
             isLoading = false
@@ -134,8 +146,8 @@ struct LigandDepictionView: View {
         }
 
         isLoading = true
-        // Debounce rapid selection changes (task(id:) cancels the previous run).
-        try? await Task.sleep(for: .milliseconds(80))
+        // Brief debounce for rapid selection changes (task(id:) cancels the previous run).
+        try? await Task.sleep(for: .milliseconds(20))
         guard !Task.isCancelled else { return }
 
         // RDKit line widths and fonts are in canvas pixels: a canvas 1.5× the

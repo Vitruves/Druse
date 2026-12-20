@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Johan H.G. Natter
 // SPDX-License-Identifier: Apache-2.0
 
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Docking step (step 5)
 
@@ -15,22 +17,40 @@ struct DockingTabView: View {
     @AppStorage("ui.confirmBeforeDocking") private var confirmBeforeDocking = true
     @AppStorage("ui.docking.advancedExpanded") private var advancedExpanded = false
     @AppStorage("ui.docking.flexibilityExpanded") private var flexibilityExpanded = false
+    @AppStorage("ui.docking.ensembleExpanded") private var ensembleExpanded = false
+    @AppStorage("ui.docking.covalentExpanded") private var covalentExpanded = false
     @AppStorage("ui.docking.refinementExpanded") private var refinementExpanded = false
     @State private var showPreDockSheet = false
+    @State private var ensembleAggregation: ReceptorEnsembleAggregation = .boltzmann
+    @State private var covalentTargetKey: String = ""
+    @State private var covalentReactionID: String = "auto"
+    @State private var covalentRefineComplex: Bool = true
+    @State private var specializedRunStatus: String? = nil
 
     private var site: DockingSite { DockingSite(viewModel: viewModel) }
 
-    /// Available scoring methods: Vina, Drusina, DruseAF (Metal), and PIGNet2 if weights present.
+    @MainActor private static var mwCacheID: UUID?
+    @MainActor private static var mwCacheValue: Float = 0
+    @MainActor private static func cachedParentMW(for ligand: Molecule) -> Float {
+        if mwCacheID == ligand.id { return mwCacheValue }
+        let mw = RDKitBridge.parentMolecularWeight(of: ligand)
+        mwCacheID = ligand.id
+        mwCacheValue = mw
+        return mw
+    }
+
     private var scoringMethodsAvailable: [ScoringMethod] {
-        var methods: [ScoringMethod] = [.vina, .drusina, .druseAffinity]
-        if Bundle.main.url(forResource: "PIGNet2", withExtension: "weights") != nil {
-            methods.append(.pignet2)
+        var methods: [ScoringMethod] = [.vina, .drusina]
+        for model in [ScoringMethod.drusML1, .pignet2] {
+            if Bundle.main.url(forResource: model.rawValue, withExtension: "weights") != nil {
+                methods.append(model)
+            }
         }
         return methods
     }
 
     private var isRunning: Bool { viewModel.docking.isDocking || viewModel.docking.isBatchDocking }
-    private var isBatchQueued: Bool { viewModel.docking.batchQueue.count > 1 }
+    private var isBatchQueued: Bool { !viewModel.docking.batchQueue.isEmpty }
 
     var body: some View {
         @Bindable var vm = viewModel
@@ -55,11 +75,21 @@ struct DockingTabView: View {
                 }
                 inputsCard
                 searchCard
+                    .disabled(isRunning)
                 constraintsCard
                 if viewModel.docking.selectedPocket != nil {
-                    flexibilityCard
+                    if viewModel.docking.scoringMethod == .drusML1,
+                       viewModel.docking.flexibleResidueConfig.flexibleResidueIndices.isEmpty {
+                        PanelHint(text: "DrusML1 uses a rigid receptor during the search.", icon: "lock")
+                    } else {
+                        flexibilityCard
+                    }
                 }
                 refinementCard
+                ensembleCard
+                    .disabled(isRunning)
+                covalentCard
+                    .disabled(isRunning)
             }
         } footer: {
             if isRunning {
@@ -82,7 +112,7 @@ struct DockingTabView: View {
     @ViewBuilder
     private var completionBanner: some View {
         let results = viewModel.docking.dockingResults
-        let method = viewModel.docking.scoringMethod
+        let method = viewModel.docking.resultScoringMethod
         let clusters = Set(results.map(\.clusterID)).count
         VStack(alignment: .leading, spacing: DS.Space.s) {
             HStack(alignment: .firstTextBaseline, spacing: DS.Space.s) {
@@ -99,7 +129,7 @@ struct DockingTabView: View {
                 }
                 Spacer(minLength: DS.Space.xs)
                 if let best = results.first {
-                    DSScoreBadge(best.displayScore(method: method), method: method)
+                    DSScoreBadge(best.energy, method: method)
                         .help("Best pose score")
                 }
             }
@@ -181,7 +211,8 @@ struct DockingTabView: View {
             detail = parts.joined(separator: " · ")
         } else if let lig {
             title = lig.name
-            detail = String(format: "%d heavy atoms · MW %.1f Da", lig.heavyAtomCount, RDKitBridge.parentMolecularWeight(of: lig))
+            let mw = Self.cachedParentMW(for: lig)
+            detail = String(format: "%d heavy atoms · MW %.1f Da", lig.heavyAtomCount, mw)
         } else {
             title = nil
             detail = nil
@@ -301,59 +332,52 @@ struct DockingTabView: View {
     }
 
     private var searchMethodSection: some View {
-        VStack(alignment: .leading, spacing: DS.Space.s) {
+        @Bindable var vm = viewModel
+        return VStack(alignment: .leading, spacing: DS.Space.s) {
             PanelSubheader(title: "Method")
-            // Stable methods fill a 2×2 grid; experimental ones get a full-width row so the BETA tag never truncates the label.
-            PanelChoiceGrid(columns: 2) {
-                ForEach(SearchMethod.allCases.filter { !$0.isExperimental }, id: \.self) { method in
-                    searchMethodButton(method)
+            Picker("Search method", selection: $vm.docking.dockingConfig.searchMethod) {
+                ForEach(SearchMethod.allCases, id: \.self) { method in
+                    Label(method.shortLabel, systemImage: method.icon)
+                        .tag(method)
                 }
             }
-            ForEach(SearchMethod.allCases.filter(\.isExperimental), id: \.self) { method in
-                searchMethodButton(method)
-            }
+            .pickerStyle(.menu)
+            .labelsHidden()
             descriptionText(viewModel.docking.dockingConfig.searchMethod.description)
-        }
-    }
-
-    private func searchMethodButton(_ method: SearchMethod) -> some View {
-        PanelChoiceButton(
-            title: method.shortLabel,
-            icon: method.icon,
-            isSelected: viewModel.docking.dockingConfig.searchMethod == method,
-            help: method.isExperimental ? "Experimental. " + method.description : method.description
-        ) {
-            viewModel.docking.dockingConfig.searchMethod = method
-            if method == .diffusionGuided && viewModel.docking.scoringMethod != .druseAffinity {
-                viewModel.docking.scoringMethod = .druseAffinity
-            }
-        }
-        .overlay(alignment: .trailing) {
-            if method.isExperimental {
-                DSTag("BETA", tone: .warning)
-                    .padding(.trailing, DS.Space.m)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
         }
     }
 
     private var scoringFunctionSection: some View {
         VStack(alignment: .leading, spacing: DS.Space.s) {
             PanelSubheader(title: "Scoring")
-            PanelChoiceGrid(columns: 2) {
+            Picker("Scoring function", selection: Binding(
+                get: { viewModel.docking.scoringMethod },
+                set: { viewModel.docking.scoringMethod = $0 }
+            )) {
                 ForEach(scoringMethodsAvailable, id: \.self) { method in
-                    PanelChoiceButton(
-                        title: method.shortLabel,
-                        icon: method.icon,
-                        isSelected: viewModel.docking.scoringMethod == method,
-                        help: method.description
-                    ) { viewModel.docking.scoringMethod = method }
+                    Text(method.shortLabel).tag(method)
                 }
             }
+            .pickerStyle(.segmented)
+            .labelsHidden()
             VStack(alignment: .leading, spacing: DS.Space.s) {
                 descriptionText(viewModel.docking.scoringMethod.description)
                 ScoringInteractionsBadgeRow(method: viewModel.docking.scoringMethod)
+                if viewModel.docking.scoringMethod == .vina {
+                    PanelLabeledRow("Pose order", help: "Site consensus uses polar contacts, nearby residues and agreement between poses. Requires rigid Vina docking without constraints. Vina energies stay in kcal/mol.") {
+                        Picker("Pose order", selection: Binding(
+                            get: { viewModel.docking.dockingConfig.vinaRanking },
+                            set: { viewModel.docking.dockingConfig.vinaRanking = $0 }
+                        )) {
+                            Text("Energy").tag(VinaRanking.energy)
+                            Text("Site consensus").tag(VinaRanking.site)
+                        }
+                        .pickerStyle(.menu)
+                        .controlSize(.small)
+                        .labelsHidden()
+                        .fixedSize()
+                    }
+                }
             }
         }
     }
@@ -443,17 +467,21 @@ struct DockingTabView: View {
     private var torsionSearchSection: some View {
         VStack(alignment: .leading, spacing: DS.Space.m) {
             PanelSubheader(title: "Torsion Search", icon: "arrow.triangle.2.circlepath")
-            PanelChoiceGrid(columns: 2) {
-                ForEach(TorsionSearchPreset.allCases, id: \.self) { preset in
-                    PanelChoiceButton(
-                        title: preset.rawValue,
-                        isSelected: viewModel.docking.dockingConfig.torsionSearchPreset == preset,
-                        help: preset.help
-                    ) {
-                        viewModel.docking.dockingConfig.applyTorsionSearchPreset(preset)
+            PanelLabeledRow("Preset", help: "Starting values for the torsion search sliders below") {
+                Picker("Torsion search preset", selection: Binding(
+                    get: { viewModel.docking.dockingConfig.torsionSearchPreset },
+                    set: { viewModel.docking.dockingConfig.applyTorsionSearchPreset($0) }
+                )) {
+                    ForEach(TorsionSearchPreset.allCases, id: \.self) { preset in
+                        Text(preset.rawValue).tag(preset)
                     }
                 }
+                .pickerStyle(.menu)
+                .controlSize(.small)
+                .labelsHidden()
+                .fixedSize()
             }
+            descriptionText(viewModel.docking.dockingConfig.torsionSearchPreset.help)
             torsionSlider("Exact", \.torsionExactFraction, range: 0...1, step: 0.05, clamp: 0...1) {
                 String(format: "%.0f%%", $0 * 100)
             }
@@ -545,7 +573,6 @@ struct DockingTabView: View {
         switch viewModel.docking.dockingConfig.searchMethod {
         case .fragmentBased:     fragmentMethodOptions
         case .parallelTempering: parallelTemperingOptions
-        case .diffusionGuided:   diffusionMethodOptions
         default:                 EmptyView()
         }
     }
@@ -610,39 +637,6 @@ struct DockingTabView: View {
         }
     }
 
-    private var diffusionMethodOptions: some View {
-        VStack(alignment: .leading, spacing: DS.Space.m) {
-            PanelSubheader(title: "Diffusion", icon: "waveform.path.ecg")
-            PanelSliderRow(
-                label: "Denoising",
-                value: Binding(
-                    get: { Float(viewModel.docking.dockingConfig.diffusion.numDenoisingSteps) },
-                    set: { viewModel.docking.dockingConfig.diffusion.numDenoisingSteps = Int($0) }
-                ),
-                range: 10...100, step: 5,
-                format: { "\(Int($0)) steps" }
-            )
-            PanelLabeledRow("Schedule") {
-                Picker("Schedule", selection: Binding(
-                    get: { viewModel.docking.dockingConfig.diffusion.noiseSchedule },
-                    set: { viewModel.docking.dockingConfig.diffusion.noiseSchedule = $0 }
-                )) {
-                    ForEach(DiffusionDockingConfig.NoiseSchedule.allCases, id: \.self) { sched in
-                        Text(sched.rawValue).tag(sched)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.small)
-            }
-            PanelHint(
-                text: "Experimental. DruseAF was trained for affinity prediction, not denoising; the gradient is heuristic. Use GA or Fragment for production work.",
-                icon: "exclamationmark.triangle.fill",
-                color: DS.Color.warning
-            )
-        }
-    }
-
     // MARK: - Constraints card
 
     private var constraintsCard: some View {
@@ -679,7 +673,120 @@ struct DockingTabView: View {
                                      help: "Create constraints from a reference ligand's pharmacophoric features") {
                     viewModel.docking.showPharmacophoreEditor = true
                 }
+
+                PanelLabeledDivider(title: "Template / Core Restraint", icon: "link")
+                templateRestraintSection
             }
+        }
+    }
+
+    @ViewBuilder
+    private var templateRestraintSection: some View {
+        let tmpl = viewModel.docking.templateConfig
+        VStack(alignment: .leading, spacing: DS.Space.s) {
+            if tmpl.templateAtoms.isEmpty {
+                PanelHint(text: "Lock a common substructure onto a reference ligand pose (tethered or hard core).",
+                          icon: "info.circle")
+            } else {
+                HStack(spacing: DS.Space.s) {
+                    DSTag(tmpl.templateName.isEmpty ? "Template" : tmpl.templateName, tone: .accent)
+                    Text("\(tmpl.templateAtoms.filter { $0.element != .H }.count) heavy atoms")
+                        .font(DS.Font.secondary)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    Button("Clear") { viewModel.docking.templateConfig.clear() }
+                        .buttonStyle(.borderless)
+                        .font(DS.Font.secondary.weight(.medium))
+                        .foregroundStyle(DS.Color.danger)
+                }
+                PanelLabeledRow("Mode", help: tmpl.mode.help) {
+                    Picker("Template mode", selection: Binding(
+                        get: { viewModel.docking.templateConfig.mode },
+                        set: { viewModel.docking.templateConfig.mode = $0 }
+                    )) {
+                        ForEach(TemplateDockingMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.menu)
+                    .controlSize(.small)
+                    .labelsHidden()
+                    .fixedSize()
+                }
+                if tmpl.mode != .off {
+                    PanelSliderRow(
+                        label: "Tether K",
+                        value: Binding(
+                            get: { viewModel.docking.templateConfig.tetherForceConstant },
+                            set: { viewModel.docking.templateConfig.tetherForceConstant = $0 }
+                        ),
+                        range: 1...50, step: 1,
+                        format: { String(format: "%.0f kcal/mol/Å²", $0) }
+                    )
+                    PanelSliderRow(
+                        label: "Flat radius",
+                        value: Binding(
+                            get: { viewModel.docking.templateConfig.flatBottomRadius },
+                            set: { viewModel.docking.templateConfig.flatBottomRadius = $0 }
+                        ),
+                        range: 0...2.0, step: 0.1,
+                        format: { String(format: "%.1f Å", $0) }
+                    )
+                }
+            }
+            PanelButtonGrid(columns: 2) {
+                PanelSecondaryButton(
+                    title: "Use Active Ligand",
+                    icon: "scope",
+                    isDisabled: viewModel.molecules.ligand == nil,
+                    help: "Use the currently placed 3D ligand as the core restraint template"
+                ) {
+                    if let lig = viewModel.molecules.ligand {
+                        viewModel.docking.templateConfig.templateAtoms = lig.atoms
+                        viewModel.docking.templateConfig.templateBonds = lig.bonds
+                        viewModel.docking.templateConfig.templateName = lig.name
+                        if viewModel.docking.templateConfig.mode == .off {
+                            viewModel.docking.templateConfig.mode = .tethered
+                        }
+                    }
+                }
+                PanelSecondaryButton(
+                    title: "Load File…",
+                    icon: "doc",
+                    help: "Load a 3D reference ligand (SDF/MOL2/PDB) as the core restraint template"
+                ) { importTemplateFile() }
+            }
+        }
+    }
+
+    private func importTemplateFile() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.data]
+        panel.title = "Select Template Ligand (SDF, MOL2, PDB)"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let ext = url.pathExtension.lowercased()
+        let loaded: (name: String, atoms: [Atom], bonds: [Bond])? = {
+            switch ext {
+            case "sdf", "mol":
+                return (try? SDFParser.parse(url: url).first).map { ($0.name.isEmpty ? url.deletingPathExtension().lastPathComponent : $0.name, $0.atoms, $0.bonds) }
+            case "mol2":
+                return (try? MOL2Parser.parse(url: url).first).map { ($0.name.isEmpty ? url.deletingPathExtension().lastPathComponent : $0.name, $0.atoms, $0.bonds) }
+            case "pdb", "ent":
+                return (try? PDBParser.parse(url: url)).flatMap { $0.ligands.first ?? $0.protein }.map { ($0.name.isEmpty ? url.deletingPathExtension().lastPathComponent : $0.name, $0.atoms, $0.bonds) }
+            default:
+                return nil
+            }
+        }()
+        if let mol = loaded, !mol.atoms.isEmpty {
+            viewModel.docking.templateConfig.templateAtoms = mol.atoms
+            viewModel.docking.templateConfig.templateBonds = mol.bonds
+            viewModel.docking.templateConfig.templateName = mol.name
+            if viewModel.docking.templateConfig.mode == .off {
+                viewModel.docking.templateConfig.mode = .tethered
+            }
+        } else {
+            ActivityLog.shared.warn("Template load failed: could not read 3D atoms from \(url.lastPathComponent)", category: .dock)
         }
     }
 
@@ -761,6 +868,29 @@ struct DockingTabView: View {
                 } else {
                     manualFlexResidues
                 }
+
+                PanelLabeledDivider(title: "Pocket Waters", icon: "drop")
+                PanelLabeledRow("Water handling", help: viewModel.docking.dockingConfig.waterDockingMode.help) {
+                    Picker("Water handling", selection: Binding(
+                        get: { viewModel.docking.dockingConfig.waterDockingMode },
+                        set: { viewModel.docking.dockingConfig.waterDockingMode = $0 }
+                    )) {
+                        ForEach(WaterDockingMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.menu)
+                    .controlSize(.small)
+                    .labelsHidden()
+                    .fixedSize()
+                }
+                if !viewModel.docking.activeDisplaceableWaters.isEmpty {
+                    let count = viewModel.docking.activeDisplaceableWaters.count
+                    let avgCost = viewModel.docking.activeDisplaceableWaters.map(\.displacementPenalty).reduce(0, +) / Float(count)
+                    PanelHint(
+                        text: String(format: "%d displaceable pocket water(s) active (mean cost %.2f kcal/mol)", count, avgCost),
+                        icon: "drop.fill",
+                        color: DS.Color.water
+                    )
+                }
             }
         }
     }
@@ -820,30 +950,47 @@ struct DockingTabView: View {
     // MARK: - Refinement card
 
     private var refinementCard: some View {
-        let afOn = viewModel.docking.dockingConfig.useAFv4Rescore
+        let pocket = viewModel.docking.dockingConfig.pocketRefinement
+        let complexOn = viewModel.docking.dockingConfig.complexRefinementEnabled
         let xtbOn = viewModel.docking.dockingConfig.gfn2Refinement.enabled
-        let summary: String = {
-            if afOn && xtbOn { return "DruseAF + xTB" }
-            if afOn { return "DruseAF" }
-            if xtbOn { return "GFN2-xTB" }
-            return "Off"
-        }()
+        let methods = [
+            pocket == .off ? nil : pocket.title,
+            complexOn ? "GBSA" : nil,
+            xtbOn ? "xTB" : nil
+        ].compactMap { $0 }
         return DockCollapsibleCard(
             "Post-docking Refinement",
             icon: "wand.and.rays",
             isExpanded: $refinementExpanded,
-            accessory: { DSTag(summary, tone: afOn || xtbOn ? .accent : .neutral) }
+            accessory: { DSTag(methods.isEmpty ? "Off" : methods.joined(separator: " + "),
+                               tone: methods.isEmpty ? .neutral : .accent) }
         ) {
             VStack(alignment: .leading, spacing: DS.Space.m) {
+                PanelLabeledRow("Pocket relaxation",
+                                help: "Relax the receptor around the top three poses without changing their ranks. Metal retries with OpenMM if needed.") {
+                    Picker("Pocket relaxation", selection: Binding(
+                        get: { viewModel.docking.dockingConfig.pocketRefinement },
+                        set: { viewModel.docking.dockingConfig.pocketRefinement = $0 }
+                    )) {
+                        ForEach(PocketRefinement.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.menu)
+                    .controlSize(.small)
+                    .labelsHidden()
+                    .fixedSize()
+                }
                 PanelToggleRow(
-                    title: "DruseAF rescoring",
-                    subtitle: "Re-rank top poses with DruseAF v4 (~0.1 ms/pose)",
-                    icon: "brain",
+                    title: "Complex FF (OBC-II GBSA)",
+                    subtitle: "Joint ligand+pocket minimization with GBVI/WSA rescoring",
+                    icon: "sparkles",
                     isOn: Binding(
-                        get: { viewModel.docking.dockingConfig.useAFv4Rescore },
-                        set: { viewModel.docking.dockingConfig.useAFv4Rescore = $0 }
+                        get: { viewModel.docking.dockingConfig.complexRefinementEnabled },
+                        set: { viewModel.docking.dockingConfig.complexRefinementEnabled = $0 }
                     )
                 )
+                if complexOn {
+                    complexRefinementOptions
+                }
                 PanelToggleRow(
                     title: "GFN2-xTB rescoring",
                     subtitle: "Semi-empirical QM optimization of top poses (~15 ms/pose)",
@@ -855,6 +1002,257 @@ struct DockingTabView: View {
                 )
                 if xtbOn {
                     gfn2Options
+                }
+            }
+        }
+    }
+
+    private var complexRefinementOptions: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s) {
+            PanelLabeledRow("Mode", help: viewModel.docking.dockingConfig.complexRefinement.mode.help) {
+                Picker("Complex FF mode", selection: Binding(
+                    get: { viewModel.docking.dockingConfig.complexRefinement.mode },
+                    set: { viewModel.docking.dockingConfig.complexRefinement.mode = $0 }
+                )) {
+                    ForEach(ComplexRefinementMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.menu)
+                .controlSize(.small)
+                .labelsHidden()
+                .fixedSize()
+            }
+            PanelLabeledRow("Top poses", help: "Number of top poses to refine with Complex FF") {
+                PanelNumberField(
+                    value: Binding(
+                        get: { viewModel.docking.dockingConfig.complexRefinement.topPoses },
+                        set: { viewModel.docking.dockingConfig.complexRefinement.topPoses = max(1, $0) }
+                    )
+                )
+            }
+            PanelToggleRow(
+                title: "Implicit OBC-II GBSA",
+                subtitle: "Include Generalized Born + SASA solvation",
+                isOn: Binding(
+                    get: { viewModel.docking.dockingConfig.complexRefinement.useGBSA },
+                    set: { viewModel.docking.dockingConfig.complexRefinement.useGBSA = $0 }
+                )
+            )
+            PanelToggleRow(
+                title: "Rerank by GBVI/WSA",
+                subtitle: "Sort refined poses by calibrated implicit-solvent binding score",
+                isOn: Binding(
+                    get: { viewModel.docking.dockingConfig.complexRefinement.rerankByGBWSA },
+                    set: { viewModel.docking.dockingConfig.complexRefinement.rerankByGBWSA = $0 }
+                )
+            )
+        }
+        .padding(.leading, DS.Space.xl)
+    }
+
+    // MARK: - Receptor Ensemble card
+
+    private var ensembleCard: some View {
+        let members = viewModel.docking.receptorEnsemble
+        return DockCollapsibleCard(
+            "Receptor Ensemble",
+            icon: "square.3.layers.3d",
+            isExpanded: $ensembleExpanded,
+            accessory: {
+                DSTag(members.isEmpty ? "Off" : "\(members.count) conf.",
+                      tone: members.isEmpty ? .neutral : .accent,
+                      monospaced: true)
+            }
+        ) {
+            VStack(alignment: .leading, spacing: DS.Space.m) {
+                if members.isEmpty {
+                    PanelHint(text: "Load multiple PDB/mmCIF receptor conformations (or multi-MODEL NMR/MD PDB) to dock across an ensemble.",
+                              icon: "info.circle")
+                } else {
+                    FlowLayout(spacing: DS.Space.xs) {
+                        ForEach(members) { m in
+                            DSTag(m.name, tone: .pocket)
+                        }
+                    }
+                }
+                PanelButtonGrid(columns: 2) {
+                    PanelSecondaryButton(title: "Add Conformations…", icon: "plus",
+                                         help: "Load PDB or mmCIF structures into the receptor ensemble") {
+                        importEnsembleFiles()
+                    }
+                    PanelSecondaryButton(
+                        title: "Align to Receptor",
+                        icon: "arrow.triangle.2.circlepath",
+                        isDisabled: members.isEmpty || viewModel.molecules.protein == nil,
+                        help: "Superpose all ensemble conformations onto the active receptor"
+                    ) {
+                        guard let ref = viewModel.molecules.protein else { return }
+                        let pocketSeqs = viewModel.docking.selectedPocket.map { Set($0.residueIndices) } ?? []
+                        viewModel.docking.receptorEnsemble = ReceptorEnsembleLoader.alignMembers(
+                            viewModel.docking.receptorEnsemble,
+                            onto: ref.atoms,
+                            pocketResidueSeqs: pocketSeqs
+                        )
+                    }
+                }
+                if !members.isEmpty {
+                    PanelLabeledRow("Aggregation", help: ensembleAggregation.help) {
+                        Picker("Aggregation", selection: $ensembleAggregation) {
+                            ForEach(ReceptorEnsembleAggregation.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                        }
+                        .pickerStyle(.menu)
+                        .controlSize(.small)
+                        .labelsHidden()
+                        .fixedSize()
+                    }
+                    PanelButtonGrid(columns: 2) {
+                        PanelSecondaryButton(
+                            title: "Run Ensemble Dock",
+                            icon: "play.fill",
+                            tint: DS.Color.accent,
+                            isDisabled: viewModel.docking.engineBusy || viewModel.molecules.ligand == nil || viewModel.docking.selectedPocket == nil
+                        ) {
+                            let agg = ensembleAggregation
+                            Task {
+                                do {
+                                    let out = try await viewModel.runReceptorEnsembleDocking(aggregation: agg)
+                                    specializedRunStatus = String(format: "Ensemble: %d poses across %d conformations (agg %.2f kcal/mol)",
+                                                                  out.totalPoses, out.receptors, out.aggregateEnergy)
+                                } catch {
+                                    specializedRunStatus = "Ensemble docking failed: \(error.localizedDescription)"
+                                }
+                            }
+                        }
+                        PanelSecondaryButton(title: "Clear Ensemble", icon: "trash", tint: DS.Color.danger) {
+                            viewModel.docking.receptorEnsemble.removeAll()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func importEnsembleFiles() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.data]
+        panel.title = "Select Receptor Conformations (PDB / mmCIF)"
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls {
+            if url.pathExtension.lowercased() == "pdb" || url.pathExtension.lowercased() == "ent" {
+                if let loaded = try? ReceptorEnsembleLoader.loadPDBModels(url: url) {
+                    viewModel.docking.receptorEnsemble.append(contentsOf: loaded)
+                }
+            } else if let member = try? ReceptorEnsembleLoader.loadSingleFile(url: url) {
+                viewModel.docking.receptorEnsemble.append(member)
+            }
+        }
+    }
+
+    // MARK: - Covalent Docking card
+
+    private struct CovalentCandidate: Identifiable, Hashable {
+        let id: String       // e.g. "A:CYS145"
+        let chainID: String
+        let residueName: String
+        let residueSeq: Int
+    }
+
+    private var covalentCandidates: [CovalentCandidate] {
+        guard let prot = viewModel.molecules.protein else { return [] }
+        let reactiveNames: Set<String> = ["CYS", "SER", "THR", "LYS", "TYR", "HIS"]
+        let pocketSet = viewModel.docking.selectedPocket.map { Set($0.residueIndices) }
+        var seen = Set<String>()
+        var list: [CovalentCandidate] = []
+        for atom in prot.atoms where !atom.isHetAtom {
+            let res = atom.residueName.uppercased()
+            guard reactiveNames.contains(res) else { continue }
+            if let pocketSet, !pocketSet.isEmpty, !pocketSet.contains(atom.residueSeq) { continue }
+            let key = "\(atom.chainID):\(res)\(atom.residueSeq)"
+            if seen.insert(key).inserted {
+                list.append(CovalentCandidate(id: key, chainID: atom.chainID, residueName: res, residueSeq: atom.residueSeq))
+            }
+        }
+        return list.sorted { ($0.chainID, $0.residueSeq) < ($1.chainID, $1.residueSeq) }
+    }
+
+    private var covalentCard: some View {
+        let candidates = covalentCandidates
+        let selectedCandidate = candidates.first(where: { $0.id == covalentTargetKey }) ?? candidates.first
+        return DockCollapsibleCard(
+            "Covalent Docking",
+            icon: "link.badge.plus",
+            isExpanded: $covalentExpanded,
+            accessory: {
+                DSTag(selectedCandidate?.id ?? "No target",
+                      tone: selectedCandidate == nil ? .neutral : .pocket,
+                      monospaced: true)
+            }
+        ) {
+            VStack(alignment: .leading, spacing: DS.Space.m) {
+                if candidates.isEmpty {
+                    PanelHint(text: "No reactive CYS/SER/THR/LYS/TYR/HIS residues found in the selected pocket.",
+                              icon: "info.circle")
+                } else {
+                    PanelLabeledRow("Target residue", help: "Nucleophilic residue forming the covalent bond") {
+                        Picker("Target residue", selection: Binding(
+                            get: { selectedCandidate?.id ?? "" },
+                            set: { covalentTargetKey = $0 }
+                        )) {
+                            ForEach(candidates) { c in
+                                Text(c.id).tag(c.id)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .controlSize(.small)
+                        .labelsHidden()
+                        .fixedSize()
+                    }
+                    PanelLabeledRow("Warhead reaction", help: "Automatic SMARTS detection or explicit covalent reaction") {
+                        Picker("Warhead reaction", selection: $covalentReactionID) {
+                            Text("Auto-detect").tag("auto")
+                            ForEach(CovalentReactionLibrary.all) { rxn in
+                                Text(rxn.name).tag(rxn.id)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .controlSize(.small)
+                        .labelsHidden()
+                    }
+                    PanelToggleRow(
+                        title: "Joint covalent GBSA refinement",
+                        subtitle: "Relax adduct + pocket with explicit covalent bond tether",
+                        isOn: $covalentRefineComplex
+                    )
+                    PanelSecondaryButton(
+                        title: "Run Covalent Docking",
+                        icon: "bolt.horizontal.fill",
+                        tint: DS.Color.accent,
+                        isDisabled: viewModel.docking.engineBusy || selectedCandidate == nil || viewModel.molecules.ligand == nil
+                    ) {
+                        guard let target = selectedCandidate else { return }
+                        let rxnArg: String? = (covalentReactionID == "auto") ? nil : covalentReactionID
+                        let refine = covalentRefineComplex
+                        Task {
+                            do {
+                                let out = try await viewModel.runCovalentDocking(
+                                    chainID: target.chainID,
+                                    residueSeq: target.residueSeq,
+                                    reactionID: rxnArg,
+                                    refineComplex: refine
+                                )
+                                let distStr = out.bondDistance.map { String(format: ", %.2f Å", $0) } ?? ""
+                                specializedRunStatus = String(format: "Covalent (%@ @ %@): %d poses, best %.2f kcal/mol%@",
+                                                              out.reactionName, out.targetLabel, out.poseCount, out.bestEnergy, distStr)
+                            } catch {
+                                specializedRunStatus = "Covalent docking failed: \(error.localizedDescription)"
+                            }
+                        }
+                    }
+                }
+                if let status = specializedRunStatus {
+                    PanelHint(text: status, icon: "info.circle")
                 }
             }
         }
@@ -912,12 +1310,7 @@ struct DockingTabView: View {
 
     // MARK: - Footer: run summary + Run
 
-    private var canDock: Bool {
-        site.hasGrid
-            && viewModel.molecules.ligand != nil
-            && viewModel.molecules.protein != nil
-            && !viewModel.docking.isDocking
-    }
+    private var canDock: Bool { site.launchIssue == nil }
 
     @ViewBuilder
     private var runFooter: some View {
@@ -927,6 +1320,9 @@ struct DockingTabView: View {
         if let warning = vramWarning() {
             PanelHint(text: warning, icon: "exclamationmark.triangle.fill", color: DS.Color.warning)
         }
+        if let issue = viewModel.docking.drusML1SetupIssue {
+            PanelHint(text: issue, icon: "exclamationmark.triangle.fill", color: DS.Color.warning)
+        }
         PanelRunButton(
             title: isBatchQueued
                 ? "Dock \(viewModel.docking.batchQueue.count) Ligands"
@@ -934,7 +1330,7 @@ struct DockingTabView: View {
             icon: "play.fill",
             isDisabled: !canDock
         ) { startDocking() }
-        .help(confirmBeforeDocking && !isBatchQueued
+        .help(confirmBeforeDocking
               ? "Review the run, then start docking"
               : "Start docking now")
         .accessibilityIdentifier(AccessibilityID.dockStartButton)
@@ -964,20 +1360,16 @@ struct DockingTabView: View {
         let c = viewModel.docking.dockingConfig
         switch c.searchMethod {
         case .fragmentBased:   return "beam \(c.fragment.beamWidth)"
-        case .diffusionGuided: return "\(c.diffusion.numDenoisingSteps) steps"
         default:               return "\(c.populationSize)×\(c.generationsPerRun)×\(c.numRuns)"
         }
     }
 
     private func startDocking() {
         site.ensurePocketFromGrid()
-        if isBatchQueued {
-            viewModel.dockEntries(viewModel.docking.batchQueue)
-            viewModel.docking.batchQueue = []
-        } else if confirmBeforeDocking {
+        if confirmBeforeDocking {
             showPreDockSheet = true
-        } else {
-            viewModel.runDocking()
+        } else if !site.launch() {
+            viewModel.workspace.statusMessage = site.launchIssue ?? "The run could not start. Check Logs."
         }
     }
 
@@ -1010,6 +1402,7 @@ struct DockingTabView: View {
     @ViewBuilder
     private var runningFooter: some View {
         let isBatch = viewModel.docking.isBatchDocking
+        let stopping = viewModel.docking.isStoppingDocking
         if isBatch {
             let p = viewModel.docking.batchProgress
             let label = "Ligand \(min(p.current + 1, max(p.total, 1))) of \(p.total)"
@@ -1029,7 +1422,7 @@ struct DockingTabView: View {
                 .accessibilityLabel(label)
         }
         PanelRunButton(
-            title: isBatch ? "Stop All" : "Stop Docking",
+            title: stopping ? "Stopping…" : (isBatch ? "Stop All" : "Stop Docking"),
             icon: "stop.fill",
             color: DS.Color.danger
         ) {
@@ -1039,6 +1432,7 @@ struct DockingTabView: View {
                 viewModel.stopDocking()
             }
         }
+        .disabled(stopping)
         .help("Cancel the active docking run and keep the best pose found so far")
         .accessibilityIdentifier(AccessibilityID.dockCancelButton)
     }
@@ -1072,8 +1466,6 @@ struct DockingTabView: View {
         let cfg = viewModel.docking.dockingConfig
         let total: Int
         switch cfg.searchMethod {
-        case .diffusionGuided:
-            total = cfg.populationSize * max(cfg.diffusion.numDenoisingSteps, 1)
         case .fragmentBased:
             return "≈ beam × frags"
         default:

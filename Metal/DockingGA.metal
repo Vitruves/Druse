@@ -51,16 +51,18 @@ kernel void initializeBatchScreenPoses(
     pose.clashPenalty = 0.0f;
 }
 
+/// Score batched rigid prescreen poses using exact Vina XS-type affinity maps.
+/// Replaces the 3 legacy steric/hydrophobic/hbond grids (fixing the like-charge H-bond bug
+/// and removing the need to build legacy maps during virtual screening).
 kernel void scoreBatchRigidPoses(
-    device BatchScreenPose      *poses         [[buffer(0)]],
-    constant BatchLigandInfo    *ligands       [[buffer(1)]],
-    constant DockLigandAtom     *ligandAtoms   [[buffer(2)]],
-    device const half           *stericGrid    [[buffer(3)]],
-    device const half           *hydrophobGrid [[buffer(4)]],
-    device const half           *hbondGrid     [[buffer(5)]],
-    constant GridParams         &gridParams    [[buffer(6)]],
-    constant BatchScreenParams  &params        [[buffer(7)]],
-    uint                         tid           [[thread_position_in_grid]])
+    device BatchScreenPose      *poses           [[buffer(0)]],
+    constant BatchLigandInfo    *ligands         [[buffer(1)]],
+    constant DockLigandAtom     *ligandAtoms     [[buffer(2)]],
+    device const half           *affinityMaps    [[buffer(3)]],
+    device const int32_t        *typeIndexLookup [[buffer(4)]],
+    constant GridParams         &gridParams      [[buffer(5)]],
+    constant BatchScreenParams  &params          [[buffer(6)]],
+    uint                         tid             [[thread_position_in_grid]])
 {
     if (tid >= params.totalPoses) return;
 
@@ -70,9 +72,7 @@ kernel void scoreBatchRigidPoses(
     BatchLigandInfo ligand = ligands[pose.ligandIndex];
     uint nAtoms = min(ligand.atomCount, 128u);
 
-    float totalSteric = 0.0f;
-    float totalHydrophobic = 0.0f;
-    float totalHBond = 0.0f;
+    float totalInter = 0.0f;
     float penalty = 0.0f;
     float3 boxMin = searchBoxMin(gridParams);
     float3 boxMax = searchBoxMax(gridParams);
@@ -84,27 +84,72 @@ kernel void scoreBatchRigidPoses(
         penalty += outOfBoxPenalty(r, boxMin, boxMax);
         if (!insideGrid(r, gridParams)) continue;
 
-        totalSteric += trilinearInterpolate(stericGrid, r, gridParams.origin,
-                                            gridParams.spacing, gridParams.dims);
+        totalInter += sampleTypedAffinityMap(
+            affinityMaps, typeIndexLookup, atom.vinaType, r, gridParams);
+    }
 
-        int ligVinaType = atom.vinaType;
-        if (xsIsHydrophobic(ligVinaType)) {
-            totalHydrophobic += trilinearInterpolate(hydrophobGrid, r, gridParams.origin,
-                                                     gridParams.spacing, gridParams.dims);
-        }
+    pose.stericEnergy = totalInter;
+    pose.hydrophobicEnergy = 0.0f;
+    pose.hbondEnergy = 0.0f;
+    pose.clashPenalty = wPenalty * penalty;
+    pose.energy = totalInter + pose.clashPenalty;
+}
 
-        bool ligHBondCapable = xsIsDonor(ligVinaType) || xsIsAcceptor(ligVinaType);
-        if (ligHBondCapable) {
-            totalHBond += trilinearInterpolate(hbondGrid, r, gridParams.origin,
-                                               gridParams.spacing, gridParams.dims);
+/// GPU per-ligand argmin reduction for batched prescreen.
+/// Dispatched with `numLigands` threadgroups of 32 threads (1 SIMDgroup per ligand).
+kernel void reduceBatchScreenBest(
+    device const BatchScreenPose *poses     [[buffer(0)]],
+    constant BatchLigandInfo     *ligands   [[buffer(1)]],
+    device BatchScreenPose       *bestOut   [[buffer(2)]],
+    constant BatchScreenParams   &params    [[buffer(3)]],
+    uint                          ligIdx    [[threadgroup_position_in_grid]],
+    uint                          lane      [[thread_index_in_simdgroup]])
+{
+    if (ligIdx >= params.numLigands) return;
+    BatchLigandInfo info = ligands[ligIdx];
+    uint start = info.poseStart;
+    uint count = info.poseCount;
+
+    float bestE = 1e30f;
+    uint bestIdx = start;
+    for (uint i = lane; i < count; i += 32u) {
+        uint idx = start + i;
+        if (idx >= params.totalPoses) break;
+        float e = poses[idx].energy;
+        if (isfinite(e) && e < bestE) {
+            bestE = e;
+            bestIdx = idx;
         }
     }
 
-    pose.stericEnergy = totalSteric;
-    pose.hydrophobicEnergy = totalHydrophobic;
-    pose.hbondEnergy = totalHBond;
-    pose.clashPenalty = wPenalty * penalty;
-    pose.energy = totalSteric + totalHydrophobic + totalHBond + pose.clashPenalty;
+    // SIMDgroup argmin reduction
+    for (ushort offset = 16u; offset > 0u; offset >>= 1u) {
+        float otherE = simd_shuffle_down(bestE, offset);
+        uint otherIdx = simd_shuffle_down(bestIdx, offset);
+        if (otherE < bestE || (otherE == bestE && otherIdx < bestIdx)) {
+            bestE = otherE;
+            bestIdx = otherIdx;
+        }
+    }
+
+    if (lane == 0u) {
+        if (bestE < 1e29f && bestIdx < params.totalPoses) {
+            bestOut[ligIdx] = poses[bestIdx];
+        } else {
+            BatchScreenPose emptyPose;
+            emptyPose.translation = float3(0.0f);
+            emptyPose.energy = 1e10f;
+            emptyPose.rotation = float4(0.0f, 0.0f, 0.0f, 1.0f);
+            emptyPose.ligandIndex = ligIdx;
+            emptyPose.poseIndex = 0u;
+            emptyPose.stericEnergy = 0.0f;
+            emptyPose.hydrophobicEnergy = 0.0f;
+            emptyPose.hbondEnergy = 0.0f;
+            emptyPose.clashPenalty = 1e10f;
+            emptyPose._pad0 = 0.0f;
+            bestOut[ligIdx] = emptyPose;
+        }
+    }
 }
 
 /// Initialize population with conformer-aware seeding.
@@ -115,14 +160,22 @@ kernel void scoreBatchRigidPoses(
 kernel void initializePopulation(
     device DockPose            *poses        [[buffer(0)]],
     constant GridParams        &gridParams   [[buffer(1)]],
-    constant GAParams          &gaParams     [[buffer(2)]],
-    uint                        tid          [[thread_position_in_grid]])
+    constant GAParams          *runs         [[buffer(2)]],
+    uint2                       gid          [[thread_position_in_grid]])
 {
+    // Each row owns an independent population. Keep ranks and random streams local to it.
+    constant GAParams &gaParams = runs[gid.y];
+    uint tid = gid.x;
+    poses += gid.y * gaParams.populationSize;
     if (tid >= gaParams.populationSize) return;
 
     // Per-run seed ensures truly independent MC trajectories.
     uint seed = tid * 747796405u + gaParams.runSeed * 2891336453u + 67890u;
     uint popSize = gaParams.populationSize;
+    // When running REMC (replicaPopSize > 0), stratify focus and torsion tiers within
+    // each replica so cold replicas receive the full mix of positions and conformations.
+    uint stratumSize = (gaParams.replicaPopSize > 0u) ? gaParams.replicaPopSize : popSize;
+    uint localTid    = (gaParams.replicaPopSize > 0u) ? (tid % gaParams.replicaPopSize) : tid;
     float3 center = gridParams.searchCenter;
     float3 halfExtent = gridParams.searchHalfExtent;
 
@@ -133,7 +186,7 @@ kernel void initializePopulation(
     // --- Translation: 40% focused near center, 60% full box ---
     // Tuned for broader pocket coverage (see docking_tuning.md).
     float3 spread;
-    if (tid < popSize * 4 / 10) {
+    if (localTid < stratumSize * 4u / 10u) {
         spread = float3(focusSpread);
     } else {
         spread = halfExtent;
@@ -159,14 +212,14 @@ kernel void initializePopulation(
     float exactFraction = clamp(gaParams.torsionExactFraction, 0.0f, 1.0f);
     float localFraction = clamp(gaParams.torsionLocalFraction, 0.0f, 1.0f - exactFraction);
     float localAmplitude = max(gaParams.torsionLocalAmplitude, 0.0f);
-    uint tier1End = uint(float(popSize) * exactFraction);
-    uint tier2End = uint(float(popSize) * (exactFraction + localFraction));
+    uint tier1End = uint(float(stratumSize) * exactFraction);
+    uint tier2End = uint(float(stratumSize) * (exactFraction + localFraction));
 
-    if (tid < tier1End) {
+    if (localTid < tier1End) {
         for (uint t = 0; t < gaParams.numTorsions; t++) {
             poses[tid].torsions[t] = 0.0f;
         }
-    } else if (tid < tier2End) {
+    } else if (localTid < tier2End) {
         for (uint t = 0; t < gaParams.numTorsions; t++) {
             poses[tid].torsions[t] = (gpuRandom(seed, 6 + t) * 2.0f - 1.0f) * localAmplitude;
         }
@@ -225,25 +278,48 @@ inline float gaWrapAngle(float a) {
 kernel void gaEvolve(
     device DockPose            *offspring    [[buffer(0)]],
     device const DockPose      *population   [[buffer(1)]],
-    constant GAParams          &gaParams     [[buffer(2)]],
+    constant GAParams          *runs         [[buffer(2)]],
     constant GridParams        &gridParams   [[buffer(3)]],
-    uint                        tid          [[thread_position_in_grid]])
+    uint2                       gid          [[thread_position_in_grid]],
+    uint                        lid          [[thread_index_in_threadgroup]],
+    uint2                       tgSize       [[threads_per_threadgroup]])
 {
-    if (tid >= gaParams.populationSize) return;
-
+    // Each row owns an independent population. Keep ranks and random streams local to it.
+    constant GAParams &gaParams = runs[gid.y];
+    uint tid = gid.x;
+    population += gid.y * gaParams.populationSize;
+    offspring += gid.y * gaParams.populationSize;
     uint popSize = gaParams.populationSize;
+    bool active = tid < popSize;
+
+    // --- Energy rank of this slot (cooperative tiled load into threadgroup memory
+    // eliminates strided 304-byte device reads per thread) ---
+    float myE = active ? gaRankEnergy(population[tid].energy) : 1e30f;
+    uint rank = 0u;
+    threadgroup float tileE[256];
+    uint tileSpan = min(tgSize.x, 256u);
+    for (uint base = 0u; base < popSize; base += tileSpan) {
+        uint count = min(tileSpan, popSize - base);
+        if (lid < count) {
+            tileE[lid] = gaRankEnergy(population[base + lid].energy);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (active) {
+            for (uint j = 0u; j < count; j++) {
+                float e = tileE[j];
+                uint idx = base + j;
+                if (e < myE || (e == myE && idx < tid)) rank++;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (!active) return;
+
     uint nTor = min(gaParams.numTorsions, 32u);
     uint seed = tid * 31337u + gaParams.generation * 99991u + gaParams.runSeed * 777767u;
 
     device DockPose &child = offspring[tid];
-
-    // --- Energy rank of this slot (ties broken by index so ranks are a permutation) ---
-    float myE = gaRankEnergy(population[tid].energy);
-    uint rank = 0;
-    for (uint i = 0; i < popSize; i++) {
-        float e = gaRankEnergy(population[i].energy);
-        if (e < myE || (e == myE && i < tid)) rank++;
-    }
 
     // --- Elite pass-through: the best slots survive the generation intact ---
     uint numElite = max(popSize / 50u, 1u);

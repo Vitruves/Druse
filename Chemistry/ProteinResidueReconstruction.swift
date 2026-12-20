@@ -79,7 +79,8 @@ extension ProteinPreparation {
         bonds: [Bond],
         pH: Float = 7.4,
         polarOnly: Bool = false,
-        device: MTLDevice? = nil
+        device: MTLDevice? = nil,
+        extraRebuiltResidueKeys: Set<String> = []
     ) -> (atoms: [Atom], bonds: [Bond], report: ReconstructionReport, protonation: [Protonation.ResiduePrediction]) {
         let logSync = { (msg: String) in
             _ = Task { @MainActor in ActivityLog.shared.debug(msg, category: .prep) }
@@ -87,52 +88,131 @@ extension ProteinPreparation {
 
         logSync("[Phase2] Reconstructing heavy atoms (\(atoms.count) input)...")
         let reconstructed = reconstructMissingHeavyAtoms(atoms: atoms, bonds: bonds)
+        let allRebuiltKeys = reconstructed.sidechainRebuiltResidueKeys.union(extraRebuiltResidueKeys)
+        var addedResidueKeys = allRebuiltKeys
+        if reconstructed.addedAtomCount > 0 {
+            for idx in atoms.count..<reconstructed.atoms.count {
+                let a = reconstructed.atoms[idx]
+                addedResidueKeys.insert(FASPRSidechainPacker.residueKey(
+                    chainID: a.chainID, residueSeq: a.residueSeq, insertionCode: a.insertionCode
+                ))
+            }
+        }
         logSync("[Phase2] Reconstruction done: \(reconstructed.atoms.count) atoms (+\(reconstructed.addedAtomCount) added)")
 
-        // Phase 2b: FASPR sidechain packing
+        // Phase 2b: FASPR sidechain packing (rebuilt missing sidechains + newly built loop residues)
         var workAtoms = reconstructed.atoms
         var workBonds = reconstructed.bonds
-        if DunbrackRotamerLibrary.shared.isLoaded {
-            logSync("[Phase2b] FASPR sidechain packing (\(reconstructed.sidechainRebuiltResidueKeys.count) rebuilt residues)...")
-            // Only residues whose sidechain was rebuilt from the template are repacked;
-            // crystal sidechain conformations (incl. the binding site) are kept as-is.
+        if DunbrackRotamerLibrary.shared.isLoaded && !allRebuiltKeys.isEmpty {
+            logSync("[Phase2b] FASPR sidechain packing (\(allRebuiltKeys.count) rebuilt/loop residues)...")
+            // Only residues whose sidechain was rebuilt from templates or built as a missing loop
+            // are repacked; crystal sidechain conformations (incl. the binding site) are kept as-is.
             let packed = FASPRSidechainPacker.packSidechains(
                 atoms: workAtoms,
                 bonds: workBonds,
                 device: device,
                 onlyIncomplete: true,
-                reconstructedResidueKeys: reconstructed.sidechainRebuiltResidueKeys
+                reconstructedResidueKeys: allRebuiltKeys
             )
             workAtoms = packed.atoms
             workBonds = packed.bonds
             logSync("[Phase2b] Packing done: \(packed.report.residuesPacked) residues in \(String(format: "%.0f", packed.report.elapsedMs))ms")
         }
 
-        // Phase 2c: Preparation minimization
-        if let dev = device, let minimizer = PreparationMinimizer(device: dev) {
-            logSync("[Phase2c] Preparation minimization (\(workAtoms.count) atoms)...")
-            let regions: [PreparationMinimizer.AtomRegion] = workAtoms.map { atom in
+        // Phase 2c: Localized preparation minimization (only needed when heavy atoms were
+        // reconstructed/repacked). Restrict to the 8 Å active / 16 Å shell around rebuilt/added
+        // atoms so crystal sidechains far from the edit are untouched, and keep crystal backbone
+        // heavy atoms fixed in place.
+        if (!addedResidueKeys.isEmpty),
+           let dev = device, let minimizer = PreparationMinimizer(device: dev) {
+            let fullRegions: [PreparationMinimizer.AtomRegion] = workAtoms.map { atom in
                 if atom.element == .H { return .hydrogen }
+                let resKey = FASPRSidechainPacker.residueKey(
+                    chainID: atom.chainID,
+                    residueSeq: atom.residueSeq,
+                    insertionCode: atom.insertionCode
+                )
                 let name = ProteinResidueTemplateStore.normalizeAtomName(atom.name)
                 if name == "N" || name == "CA" || name == "C" || name == "O" {
                     return .backbone
                 }
+                if addedResidueKeys.contains(resKey) {
+                    return .reconstructed
+                }
                 return .existingSidechain
             }
 
-            let result = minimizer.minimize(
-                input: PreparationMinimizer.MinimizationInput(
-                    atoms: workAtoms,
-                    bonds: workBonds,
-                    atomRegions: regions
-                ),
-                maxIterations: 100
-            )
+            let seedPositions = workAtoms.indices
+                .filter { fullRegions[$0] == .reconstructed }
+                .map { workAtoms[$0].position }
+            if !seedPositions.isEmpty {
+                let activeRadiusSq: Float = 8.0 * 8.0
+                let shellRadiusSq: Float = 16.0 * 16.0
+                var localToGlobal: [Int] = []
+                var localIsActive: [Bool] = []
+                var localRegions: [PreparationMinimizer.AtomRegion] = []
+                var globalToLocal = [Int: Int]()
 
-            for i in 0..<min(result.positions.count, workAtoms.count) {
-                workAtoms[i].position = result.positions[i]
+                // Fast AABB prefilter around all seed atoms before checking per-seed distances.
+                var seedMin = SIMD3<Float>(repeating: .infinity)
+                var seedMax = SIMD3<Float>(repeating: -.infinity)
+                for sp in seedPositions {
+                    seedMin = simd_min(seedMin, sp)
+                    seedMax = simd_max(seedMax, sp)
+                }
+                let pad = SIMD3<Float>(repeating: 16.0)
+                let boxMin = seedMin - pad
+                let boxMax = seedMax + pad
+
+                for i in workAtoms.indices {
+                    let p = workAtoms[i].position
+                    if p.x < boxMin.x || p.y < boxMin.y || p.z < boxMin.z ||
+                       p.x > boxMax.x || p.y > boxMax.y || p.z > boxMax.z {
+                        continue
+                    }
+                    var minDistSq: Float = .infinity
+                    for sp in seedPositions {
+                        let d2 = simd_distance_squared(p, sp)
+                        if d2 < minDistSq {
+                            minDistSq = d2
+                            if minDistSq <= activeRadiusSq { break }
+                        }
+                    }
+                    if minDistSq <= shellRadiusSq {
+                        let isActive = minDistSq <= activeRadiusSq
+                        globalToLocal[i] = localToGlobal.count
+                        localToGlobal.append(i)
+                        localIsActive.append(isActive)
+                        localRegions.append(isActive ? fullRegions[i] : .backbone)
+                    }
+                }
+
+                if !localToGlobal.isEmpty {
+                    let localAtoms = localToGlobal.map { workAtoms[$0] }
+                    var localBonds: [Bond] = []
+                    localBonds.reserveCapacity(localAtoms.count * 2)
+                    for b in workBonds {
+                        if let la = globalToLocal[b.atomIndex1], let lb = globalToLocal[b.atomIndex2] {
+                            localBonds.append(Bond(id: localBonds.count, atomIndex1: la, atomIndex2: lb,
+                                                   order: b.order, isRotatable: b.isRotatable))
+                        }
+                    }
+                    logSync("[Phase2c] Localized preparation minimization (\(localAtoms.count)/\(workAtoms.count) atoms around \(seedPositions.count) rebuilt)...")
+                    let result = minimizer.minimize(
+                        input: PreparationMinimizer.MinimizationInput(
+                            atoms: localAtoms,
+                            bonds: localBonds,
+                            atomRegions: localRegions
+                        ),
+                        maxIterations: 100
+                    )
+                    for localIdx in 0..<min(result.positions.count, localToGlobal.count)
+                        where localIsActive[localIdx] && localRegions[localIdx] != .backbone {
+                        workAtoms[localToGlobal[localIdx]].position = result.positions[localIdx]
+                    }
+                    logSync("[Phase2c] Minimization done: E=\(String(format: "%.1f", result.finalEnergy)) kcal/mol, \(result.iterations) iterations, converged=\(result.converged)")
+                }
             }
-            logSync("[Phase2c] Minimization done: E=\(String(format: "%.1f", result.finalEnergy)) kcal/mol, \(result.iterations) iterations, converged=\(result.converged)")
         }
 
         logSync("[Phase2] Predicting protonation states at pH \(pH)...")
@@ -155,12 +235,13 @@ extension ProteinPreparation {
         )
         logSync("[Phase3] Hydrogens added: \(hydrogenated.atoms.count) atoms (+\(hydrogenated.addedAtomCount) H)")
 
-        // Phase 4: H-bond network optimization (rotamer search, flips, scoring)
+        // Phase 4: H-bond network optimization (rotamer search, flips, water orientation, scoring)
         logSync("[Phase4] H-bond network optimization (\(hydrogenated.atoms.count) atoms)...")
         let network = HBondNetworkOptimizer.optimizeNetwork(
             atoms: hydrogenated.atoms,
             bonds: hydrogenated.bonds,
-            predictions: protonation
+            predictions: protonation,
+            device: device
         )
         logSync("[Phase4] Network done: \(network.report.moveableGroups) groups, \(network.report.cliques) cliques")
 
@@ -192,15 +273,26 @@ extension ProteinPreparation {
         bonds: [Bond]
     ) -> (atoms: [Atom], bonds: [Bond], addedAtomCount: Int, sidechainRebuiltResidueKeys: Set<String>) {
         var workingAtoms = atoms
-        var workingBonds = bonds
+        // For recognized atoms of one standard residue the CCD defines connectivity.
+        // Distance perception can add spurious bonds in folded or incomplete side chains.
+        var workingBonds: [Bond] = []
+        var bondIndices: [UInt64: Int] = [:]
+        for bond in bonds {
+            let a = atoms[bond.atomIndex1], b = atoms[bond.atomIndex2]
+            if a.element != .H, b.element != .H, a.residueSeq == b.residueSeq,
+               ResidueLookupKey(atom: a) == ResidueLookupKey(atom: b),
+               let template = ProteinResidueReferenceTemplateStore.template(for: a.residueName),
+               let lhs = template.atom(named: a.name), let rhs = template.atom(named: b.name),
+               !template.bondedAtomNames(to: lhs.atomName).contains(rhs.atomName) {
+                continue
+            }
+            let index = workingBonds.count
+            bondIndices[bondKey(bond.atomIndex1, bond.atomIndex2)] = index
+            workingBonds.append(Bond(id: index, atomIndex1: bond.atomIndex1, atomIndex2: bond.atomIndex2,
+                                     order: bond.order, isRotatable: bond.isRotatable))
+        }
         var addedAtomCount = 0
         var sidechainRebuiltResidueKeys: Set<String> = []
-
-        // Tier 3: Build Set<UInt64> for O(1) bond existence checks
-        var bondSet = Set<UInt64>(minimumCapacity: bonds.count)
-        for bond in bonds {
-            bondSet.insert(bondKey(bond.atomIndex1, bond.atomIndex2))
-        }
 
         let residueOrder = residueKeys(in: workingAtoms)
         let externalBondedAtoms = externalBondedAtomNamesByResidue(atoms: workingAtoms, bonds: workingBonds)
@@ -271,18 +363,22 @@ extension ProteinPreparation {
                 guard let atomIndex1 = refreshedAtomIndices[bondTemplate.atomName1],
                       let atomIndex2 = refreshedAtomIndices[bondTemplate.atomName2],
                       workingAtoms[atomIndex1].element != .H,
-                      workingAtoms[atomIndex2].element != .H,
-                      !bondSet.contains(bondKey(atomIndex1, atomIndex2)) else {
+                      workingAtoms[atomIndex2].element != .H else {
                     continue
                 }
 
+                let key = bondKey(atomIndex1, atomIndex2)
+                if let index = bondIndices[key] {
+                    workingBonds[index].order = bondTemplate.order
+                    continue
+                }
+                bondIndices[key] = workingBonds.count
                 workingBonds.append(Bond(
                     id: workingBonds.count,
                     atomIndex1: atomIndex1,
                     atomIndex2: atomIndex2,
                     order: bondTemplate.order
                 ))
-                bondSet.insert(bondKey(atomIndex1, atomIndex2))
             }
         }
 
@@ -290,7 +386,7 @@ extension ProteinPreparation {
     }
 
     /// Builds a pre-computed adjacency list from bonds, for O(1) neighbor lookup per atom.
-    private static func buildAdjacencyList(atomCount: Int, bonds: [Bond]) -> [[Int]] {
+    static func buildAdjacencyList(atomCount: Int, bonds: [Bond]) -> [[Int]] {
         var adj = [[Int]](repeating: [], count: atomCount)
         for bond in bonds {
             adj[bond.atomIndex1].append(bond.atomIndex2)
@@ -358,9 +454,18 @@ extension ProteinPreparation {
             let cTermPrediction = predictionMap["\(residuePrefix):*C-term*"]
             let freeNTerminus = !residueExternalBondedAtoms.contains("N")
             let freeCTerminus = !residueExternalBondedAtoms.contains("C")
-            let directTitratableAtoms = titratableParentAtoms(for: residueKey.residueName)
-            let protonatedDirectAtoms = directPrediction?.protonatedAtoms ?? []
-            let protonatedCTermAtoms = cTermPrediction?.protonatedAtoms ?? []
+            // Each managed parent has an explicit hydrogen budget, including zero
+            // for a cystine sulfur whose titration site was excluded.
+            var remainingHydrogens = Dictionary(uniqueKeysWithValues:
+                Protonation.managedSideChainAtoms(for: residueKey.residueName).map { ($0, 0) })
+            if freeCTerminus {
+                remainingHydrogens["O"] = 0
+                remainingHydrogens["OXT"] = 0
+            }
+            for prediction in [directPrediction, freeCTerminus ? cTermPrediction : nil,
+                               freeNTerminus ? nTermPrediction : nil].compactMap({ $0 }) {
+                remainingHydrogens.merge(prediction.hydrogenCounts) { _, predicted in predicted }
+            }
 
             let filteredTemplateAtomNames = template.filteredAtomNames(
                 externalBondedAtoms: residueExternalBondedAtoms,
@@ -386,14 +491,9 @@ extension ProteinPreparation {
                     continue
                 }
 
-                if freeCTerminus && (parentAtomName == "OXT" || parentAtomName == "O") {
-                    guard protonatedCTermAtoms.contains(parentAtomName) else {
-                        continue
-                    }
-                } else if directTitratableAtoms.contains(parentAtomName) {
-                    guard protonatedDirectAtoms.contains(parentAtomName) else {
-                        continue
-                    }
+                if let count = remainingHydrogens[parentAtomName] {
+                    guard count > 0 else { continue }
+                    remainingHydrogens[parentAtomName] = count - 1
                 }
 
                 let hydrogenIndex = workingAtoms.count
@@ -403,6 +503,7 @@ extension ProteinPreparation {
                     template: template,
                     atomIndices: atomIndices,
                     atoms: workingAtoms,
+                    adjacency: adjacency,
                     fallbackTransform: transform
                 )
 
@@ -449,7 +550,7 @@ extension ProteinPreparation {
                 addedAtomCount += 1
             }
 
-            if freeNTerminus, nTermPrediction?.state == .protonated, let nitrogenIndex = atomIndices["N"] {
+            if freeNTerminus, remainingHydrogens["N", default: 0] > 0, let nitrogenIndex = atomIndices["N"] {
                 let existingHydrogenNames = Set(residueAtomIndices[residueKey.lookupKey, default: []].map { index in
                     ProteinResidueTemplateStore.normalizeAtomName(workingAtoms[index].name)
                 })
@@ -486,6 +587,70 @@ extension ProteinPreparation {
                     adjacency.append([nitrogenIndex])
                     if nitrogenIndex < adjacency.count - 1 {
                         adjacency[nitrogenIndex].append(extraHydrogenIndex)
+                    }
+                    addedAtomCount += 1
+                }
+            }
+        }
+
+        // Place hydrogens on retained water molecules (HOH / WAT / DOD / H2O) that lack them,
+        // using ideal TIP3P geometry (r(O-H) = 0.9572 Å, ∠H-O-H = 104.52°); HBondNetworkOptimizer
+        // subsequently optimizes their 3D orientations against nearby acceptors/donors.
+        let waterNames: Set<String> = ["HOH", "WAT", "DOD", "H2O"]
+        let initialCount = workingAtoms.count
+        var waterResidueOxygenIndices: [(oIdx: Int, existingHCount: Int)] = []
+        var waterSeen = Set<ResidueLookupKey>()
+        for index in 0..<initialCount {
+            let atom = workingAtoms[index]
+            let resName = ProteinResidueTemplateStore.normalizeAtomName(atom.residueName)
+            guard waterNames.contains(resName), atom.element == .O else { continue }
+            let key = ResidueLookupKey(atom: atom)
+            guard waterSeen.insert(key).inserted else { continue }
+            let hCount = (index < adjacency.count ? adjacency[index] : []).filter {
+                workingAtoms[$0].element == .H
+            }.count
+            if hCount < 2 {
+                waterResidueOxygenIndices.append((index, hCount))
+            }
+        }
+
+        if !waterResidueOxygenIndices.isEmpty {
+            let ohLen: Float = 0.9572
+            let hohAngle: Float = 104.52 * .pi / 180.0
+            let cosAngle = cos(hohAngle)
+            let sinAngle = sin(hohAngle)
+
+            for (oIdx, existingHCount) in waterResidueOxygenIndices {
+                let oAtom = workingAtoms[oIdx]
+                let oPos = oAtom.position
+                let needCount = 2 - existingHCount
+                let dir1 = SIMD3<Float>(1, 0, 0)
+                let dir2 = SIMD3<Float>(cosAngle, sinAngle, 0)
+                let hOffsets = [dir1 * ohLen, dir2 * ohLen]
+                let hNames = ["H1", "H2"]
+
+                for k in (2 - needCount)..<2 {
+                    let hIdx = workingAtoms.count
+                    workingAtoms.append(Atom(
+                        id: hIdx,
+                        element: .H,
+                        position: oPos + hOffsets[k],
+                        name: hNames[k],
+                        residueName: oAtom.residueName,
+                        residueSeq: oAtom.residueSeq,
+                        chainID: oAtom.chainID,
+                        isHetAtom: oAtom.isHetAtom,
+                        insertionCode: oAtom.insertionCode
+                    ))
+                    workingBonds.append(Bond(
+                        id: workingBonds.count,
+                        atomIndex1: oIdx,
+                        atomIndex2: hIdx,
+                        order: .single
+                    ))
+                    adjacency.append([oIdx])
+                    if oIdx < adjacency.count - 1 {
+                        adjacency[oIdx].append(hIdx)
                     }
                     addedAtomCount += 1
                 }
@@ -723,27 +888,6 @@ extension ProteinPreparation {
         ])
     }
 
-    private static func titratableParentAtoms(for residueName: String) -> Set<String> {
-        switch residueName {
-        case "ASP":
-            return ["OD1", "OD2"]
-        case "GLU":
-            return ["OE1", "OE2"]
-        case "CYS":
-            return ["SG"]
-        case "TYR":
-            return ["OH"]
-        case "HIS":
-            return ["ND1", "NE2"]
-        case "LYS":
-            return ["NZ"]
-        case "ARG":
-            return ["NE", "NH1", "NH2"]
-        default:
-            return []
-        }
-    }
-
     private static func nextTerminalHydrogenName(existingHydrogenNames: Set<String>) -> String? {
         for candidate in ["H2", "H3"] where !existingHydrogenNames.contains(candidate) {
             return candidate
@@ -790,6 +934,7 @@ extension ProteinPreparation {
         template: ProteinResidueReferenceTemplateStore.Template,
         atomIndices: [String: Int],
         atoms: [Atom],
+        adjacency: [[Int]],
         fallbackTransform: OverlayTransform
     ) -> SIMD3<Float> {
         guard let parentIndex = atomIndices[parentAtomName],
@@ -805,6 +950,30 @@ extension ProteinPreparation {
         let parentIdeal = parentTemplate.idealPosition
         let hIdeal = hydrogenTemplate.idealPosition
         let bondLength = simd_distance(hIdeal, parentIdeal)
+
+        // Peptide backbone amide H: place in the C(prev)–N–CA sp² plane bisecting the
+        // exterior angle so H is trans to the preceding carbonyl O rather than using the
+        // template's arbitrary φ dihedral.
+        if parentAtomName == "N",
+           let caIndex = atomIndices["CA"],
+           parentIndex < adjacency.count {
+            let parentKey = ResidueLookupKey(atom: atoms[parentIndex])
+            if let prevCIndex = adjacency[parentIndex].first(where: { nbr in
+                let a = atoms[nbr]
+                return a.element == .C && ResidueLookupKey(atom: a) != parentKey
+            }) {
+                let toPrevC = atoms[prevCIndex].position - parentPos
+                let toCA = atoms[caIndex].position - parentPos
+                let l1 = simd_length(toPrevC), l2 = simd_length(toCA)
+                if l1 > 1e-6 && l2 > 1e-6 {
+                    let bisector = -(toPrevC / l1 + toCA / l2)
+                    let bl = simd_length(bisector)
+                    if bl > 1e-4 {
+                        return parentPos + (bisector / bl) * bondLength
+                    }
+                }
+            }
+        }
 
         // Collect all heavy neighbors of parent that exist in the actual structure
         let parentHeavyNeighbors = template.bondedAtomNames(to: parentAtomName)

@@ -1,0 +1,106 @@
+name: Update Homebrew Cask
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish to Homebrew tap (e.g. 1.0.0 or v1.0.0)"
+        required: true
+        type: string
+
+jobs:
+  update-cask:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Determine version and DMG URL
+        id: meta
+        env:
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${EVENT_TAG:-$INPUT_TAG}"
+          VERSION="${TAG#v}"
+          DMG_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/Druse-${VERSION}.dmg"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "dmg_url=${DMG_URL}" >> "$GITHUB_OUTPUT"
+          echo "Target release: tag=${TAG}, version=${VERSION}"
+
+      - name: Check Homebrew tap token
+        id: check_token
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::warning::Secret HOMEBREW_TAP_TOKEN is not set. Skipping automatic push to Vitruves/homebrew-druse."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download signed DMG and compute SHA256
+        if: steps.check_token.outputs.ready == 'true'
+        id: sha
+        run: |
+          curl -fSL "${{ steps.meta.outputs.dmg_url }}" -o Druse.dmg
+          SHA256=$(sha256sum Druse.dmg | awk '{print $1}')
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+          echo "Computed SHA256: ${SHA256}"
+
+      - name: Checkout Vitruves/homebrew-druse
+        if: steps.check_token.outputs.ready == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: Vitruves/homebrew-druse
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-druse
+
+      - name: Update Casks/druse.rb and push
+        if: steps.check_token.outputs.ready == 'true'
+        env:
+          CASK_VERSION: ${{ steps.meta.outputs.version }}
+          CASK_TAG: ${{ steps.meta.outputs.tag }}
+          CASK_SHA256: ${{ steps.sha.outputs.sha256 }}
+        run: |
+          mkdir -p homebrew-druse/Casks
+          python3 - <<'PY'
+          import os, pathlib
+          v = os.environ["CASK_VERSION"]
+          tag = os.environ["CASK_TAG"]
+          sha = os.environ["CASK_SHA256"]
+          content = f'''cask "druse" do
+            version "{v}"
+            sha256 "{sha}"
+
+            url "https://github.com/Vitruves/Druse/releases/download/{tag}/Druse-#{{version}}.dmg"
+            name "Druse"
+            desc "GPU-accelerated structure-based drug design for Apple Silicon"
+            homepage "https://vitruves.github.io/Druse/"
+
+            depends_on arch: :arm64
+            depends_on macos: ">= :tahoe"
+
+            app "Druse.app"
+            binary "#{{appdir}}/Druse.app/Contents/MacOS/Druse", target: "druse"
+
+            zap trash: [
+              "~/Library/Containers/com.druse.app",
+              "~/Library/Preferences/com.druse.app.plist",
+            ]
+          end
+          '''
+          pathlib.Path("homebrew-druse/Casks/druse.rb").write_text(content)
+          PY
+
+          cd homebrew-druse
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/druse.rb
+          if git diff --cached --quiet; then
+            echo "Casks/druse.rb already up to date."
+          else
+            git commit -m "Update druse to ${CASK_VERSION}"
+            git push
+          fi

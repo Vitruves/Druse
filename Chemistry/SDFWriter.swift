@@ -98,12 +98,6 @@ enum SDFWriter {
         return lines.joined(separator: "\n") + "\n"
     }
 
-    /// Write a single Molecule object as V2000 SDF.
-    @MainActor
-    static func writeMolecule(_ mol: Molecule) -> String {
-        molBlock(name: mol.name, atoms: mol.atoms, bonds: mol.bonds)
-    }
-
     /// Write all docking result poses as a multi-molecule SDF with score properties.
     @MainActor
     static func writeDockingResults(_ results: [DockingResult], ligand: Molecule) -> String {
@@ -120,13 +114,16 @@ enum SDFWriter {
         _ poses: [(rank: Int, result: DockingResult)],
         ligand: Molecule,
         method: ScoringMethod
-    ) -> String {
+    ) throws -> String {
         let template = heavyAtomTemplate(ligand)
-        return poses.map { pose in
+        return try poses.map { pose in
             var atoms = template.atoms
-            for j in 0..<min(atoms.count, pose.result.transformedAtomPositions.count) {
-                atoms[j].position = pose.result.transformedAtomPositions[j]
+            let xyz = pose.result.transformedAtomPositions
+            guard !atoms.isEmpty, xyz.count == atoms.count,
+                  xyz.allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.z.isFinite }) else {
+                throw PoseExportError.invalidCoordinates(pose.rank)
             }
+            for j in atoms.indices { atoms[j].position = xyz[j] }
             var properties = Dictionary(
                 DockingPoseRecord.fields(rank: pose.rank, result: pose.result, method: method)
                     .filter { !$0.value.isEmpty }
@@ -185,7 +182,7 @@ enum SDFWriter {
                 )
             }
 
-            let props: [String: String] = [
+            var props: [String: String] = [
                 "Rank": "\(i + 1)",
                 "Energy": String(format: "%.2f", result.energy),
                 "VdW_Energy": String(format: "%.2f", result.stericEnergy),
@@ -196,6 +193,9 @@ enum SDFWriter {
                 "Generation": "\(result.generation)"
             ]
 
+            if let delta = result.siteRankDelta, delta.isFinite {
+                props["Site_Rank_Delta"] = String(format: "%.6f", delta)
+            }
             blocks.append(molBlock(
                 name: "\(ligandName)_pose\(i + 1)",
                 atoms: dockedAtoms, bonds: bonds,
@@ -241,34 +241,48 @@ enum SDFWriter {
     }
 }
 
+private enum PoseExportError: LocalizedError {
+    case invalidCoordinates(Int)
+    var errorDescription: String? {
+        switch self {
+        case .invalidCoordinates(let rank): "Pose #\(rank) has missing or incompatible heavy atom coordinates"
+        }
+    }
+}
+
 // MARK: - Docking pose record
 
 /// The exported description of one docked pose, shared by the pose SDF properties and the
 /// results CSV so both name and format every field identically. Optional quantities that a run
 /// did not compute (strain, GFN2 refinement, validity, chemical form), and non-finite values, are empty strings.
 enum DockingPoseRecord {
+    static func rows(_ poses: [(rank: Int, result: DockingResult)], ligandName: String,
+                     method: ScoringMethod) -> [[String]] {
+        var rows = [[String]]()
+        for pose in poses {
+            let values = fields(rank: pose.rank, result: pose.result, method: method)
+            if rows.isEmpty { rows.append(["Ligand"] + values.map(\.name)) }
+            rows.append([ligandName] + values.map(\.value))
+        }
+        return rows
+    }
+
 
     /// Ordered (name, value) fields of a pose. Energy-based scoring (Vina, Drusina, PIGNet2)
     /// reports the intermolecular terms, torsion penalty and `Intra_and_Other` (ligand internal
-    /// energy plus penalties and corrections, so the terms sum to `Energy`); affinity scoring
-    /// (DruseAF) reports pKd and confidence instead, since its stored "terms" are not energies.
+    /// energy plus penalties and corrections). DrusML1 reports only its total interaction energy.
     static func fields(rank: Int, result r: DockingResult, method: ScoringMethod) -> [(name: String, value: String)] {
         let f3 = { (value: Float) in String(format: "%.3f", value) }
         let optional = { (value: Float?) in value.flatMap { $0.isFinite ? f3($0) : nil } ?? "" }
         var fields: [(name: String, value: String)] = [
             ("Rank", "\(rank)"),
             ("Scoring", method.rawValue),
-            ("Score", f3(r.displayScore(method: method))),
-            ("Score_Unit", method.unitLabel)
+            ("Score", f3(r.energy)),
+            ("Score_Unit", method.unitLabel),
+            ("Energy", f3(r.energy))
         ]
-        if method.isAffinityScore {
+        if method != .drusML1 {
             fields += [
-                ("pKd", f3(r.displayScore(method: method))),
-                ("Confidence", f3(r.afConfidence))
-            ]
-        } else {
-            fields += [
-                ("Energy", f3(r.energy)),
                 ("Steric", f3(r.stericEnergy)),
                 ("Hydrophobic", f3(r.hydrophobicEnergy)),
                 ("HBond", f3(r.hbondEnergy)),
@@ -279,6 +293,8 @@ enum DockingPoseRecord {
             ]
         }
         fields += [
+            (method == .drusML1 ? "Pose_Rank_Delta" : "Site_Rank_Delta",
+             r.siteRankDelta.flatMap { $0.isFinite ? String(format: "%.6f", $0) : nil } ?? ""),
             ("Cluster", "\(r.clusterID)"),
             ("Cluster_Rank", "\(r.clusterRank)"),
             ("Generation", "\(r.generation)"),

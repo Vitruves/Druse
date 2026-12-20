@@ -108,12 +108,11 @@ enum TableFormat {
 // MARK: - Derived metrics
 
 enum LigandMetrics {
-    /// Ligand efficiency in kcal/mol per heavy atom: −ΔG / HA for energy scores,
-    /// 1.37 · pK / HA (ΔG at 298 K) for affinity scores.
+    /// Ligand efficiency in kcal/mol per heavy atom.
     static func ligandEfficiency(score: Float, method: ScoringMethod, heavyAtoms: Int) -> Float? {
-        guard heavyAtoms > 0 else { return nil }
-        let deltaG = method.isAffinityScore ? -1.37 * score : score
-        return -deltaG / Float(heavyAtoms)
+        // A minimized interaction energy is not a binding free energy.
+        guard heavyAtoms > 0, method != .drusML1 else { return nil }
+        return -score / Float(heavyAtoms)
     }
 
     /// Lipophilic ligand efficiency (LLE / LipE): pKi − cLogP.
@@ -182,7 +181,7 @@ struct TableScoreCell: View {
 
     var body: some View {
         if let value {
-            let tone = method.isAffinityScore ? DSScore.tone(pK: value) : DSScore.tone(energy: value)
+            let tone = DSScore.tone(energy: value)
             Text(TableFormat.score(value))
                 .font(DS.Font.secondary.weight(.semibold))
                 .monospacedDigit()
@@ -196,7 +195,7 @@ struct TableScoreCell: View {
 
 /// Header title of the score column for the active scoring method.
 extension ScoringMethod {
-    var scoreColumnTitle: String { isAffinityScore ? "Score (\(unitLabel))" : "Score (kcal/mol)" }
+    var scoreColumnTitle: String { "Score (\(unitLabel))" }
 }
 
 // MARK: - Ligand preparation status
@@ -271,17 +270,16 @@ struct LigandPrepStatusCell: View {
 // MARK: - Docking results per ligand
 
 extension AppViewModel {
-    /// Best pose per ligand name across the batch results and the current run,
-    /// so the ligand table can show each compound's docking score.
-    var bestDockingResultByLigand: [String: DockingResult] {
-        var best: [String: DockingResult] = [:]
+    /// A table row represents one chemical form, even when several share a name.
+    var bestDockingResultByLigand: [UUID: DockingResult] {
+        var best: [UUID: DockingResult] = [:]
         for entry in docking.batchResults {
-            if let top = entry.results.first { best[entry.ligandName] = top }
+            if let top = entry.results.first { best[entry.id] = top }
         }
         if docking.batchResults.isEmpty,
-           let name = (docking.originalDockingLigand ?? molecules.ligand)?.name,
+           let id = activeLigandEntryID,
            let top = docking.dockingResults.first {
-            best[name] = top
+            best[id] = top
         }
         return best
     }

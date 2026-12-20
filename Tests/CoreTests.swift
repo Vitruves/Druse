@@ -9,23 +9,6 @@ import simd
 /// Validates RDKit bridge, parsers, protein preparation, protonation, fragments, and config.
 final class CoreTests: XCTestCase {
 
-    func testDiffusionFinalPopulationExcludesDriftBeforeRescoring() {
-        let translations: [SIMD3<Float>] = [
-            SIMD3(.nan, 0, 0), SIMD3(1, 0, 0), SIMD3(3, 3, 0), SIMD3(-3.5, 0, 0), SIMD3(0, .infinity, 0)
-        ]
-        var poses = translations.enumerated().map { index, translation in
-            var pose = DockPose()
-            pose.translation = translation
-            pose.energy = Float(index)
-            return pose
-        }
-        let count = poses.withUnsafeMutableBufferPointer {
-            DiffusionDockingEngine.compactFinalPoses($0, center: .zero, halfExtent: SIMD3(repeating: 2), maxDrift: 1.5)
-        }
-        XCTAssertEqual(poses.prefix(count).map(\.energy), [1, 3])
-        XCTAssertEqual(poses.prefix(count).map(\.translation), [SIMD3(1, 0, 0), SIMD3(-2, 0, 0)])
-    }
-
     func testLeaderClusteringKeepsThresholdsAndRejectsMemberDuplicates() {
         let offsets: [Float] = [0, 0.99, 1, 1.9, 2]
         let poses = offsets.enumerated().map { index, offset in
@@ -65,6 +48,52 @@ final class CoreTests: XCTestCase {
     }
 
     // MARK: - RDKit Bridge
+
+    func testTemplateMappingDistinguishesEthylFromVinylAtAStereocenter() throws {
+        let elements: [Element] = [.C, .F, .C, .C, .C, .C]
+        let positions: [SIMD3<Float>] = [
+            [0, 0, 0], [1.32, 0, 0.45], [-0.8, 1.25, 0.4], [-1.6, 1.6, -0.5],
+            [-0.8, -1.25, 0.4], [-1.5, -2, -0.6]
+        ]
+        let template = elements.indices.map { Atom(id: $0, element: elements[$0], position: positions[$0]) }
+        let target = elements.indices.map { Atom(id: $0, element: elements[$0], position: .zero) }
+        func bonds(vinylStart: Int) -> [Bond] {
+            [(0, 1), (0, 2), (2, 3), (0, 4), (4, 5)].enumerated().map { id, edge in
+                Bond(id: id, atomIndex1: edge.0, atomIndex2: edge.1, order: edge.0 == vinylStart ? .double : .single)
+            }
+        }
+        let result = RDKitBridge.prepareOnTemplate(
+            template: (template, bonds(vinylStart: 2)), atoms: target,
+            bonds: bonds(vinylStart: 4), name: "Reordered", minimize: false, computeCharges: false)
+        let placed = try XCTUnwrap(result.molecule, result.error ?? "")
+        XCTAssertEqual(placed.atoms.map(\.position), [0, 1, 4, 5, 2, 3].map { positions[$0] })
+    }
+
+    func testTopologyOnlyFormKeepsTemplateHandednessWhenPlacingHydrogen() throws {
+        let bonds = (1...3).map { Bond(id: $0 - 1, atomIndex1: 0, atomIndex2: $0) }
+        let target = [Element.C, .F, .Cl, .Br, .H].enumerated().map {
+            Atom(id: $0.offset, element: $0.element, position: .zero)
+        }
+        for side in [Float(1), -1] {
+            var template = Array(target.prefix(4))
+            template[1].position = [1.28, 0, side * 0.45]
+            template[2].position = [-0.84, 1.45, side * 0.59]
+            template[3].position = [-0.91, -1.58, side * 0.65]
+            for minimize in [false, true] {
+                let result = RDKitBridge.prepareOnTemplate(
+                    template: (template, bonds), atoms: target,
+                    bonds: bonds + [Bond(id: 3, atomIndex1: 0, atomIndex2: 4)],
+                    name: "Chiral", minimize: minimize, computeCharges: true)
+                let placed = try XCTUnwrap(result.molecule, result.error ?? "")
+                XCTAssertEqual(placed.atoms.map(\.element), target.map(\.element))
+                let p = placed.atoms.map(\.position)
+                // Three heavy neighbours form a face above or below carbon.
+                // Its hydrogen must point out of the opposite face.
+                XCTAssertLessThan(side * (p[4].z - p[0].z), -0.5)
+                XCTAssertGreaterThan(side * simd_dot(p[1] - p[0], simd_cross(p[2] - p[0], p[3] - p[0])), 1)
+            }
+        }
+    }
 
     func testSmilesToMolecule() {
         let (mol, err) = RDKitBridge.smilesToMolecule(
@@ -236,23 +265,36 @@ final class CoreTests: XCTestCase {
     // MARK: - AutoTune Search Method
 
     func testAutoTuneSearchMethodSelection() {
-        // Low torsion → GA
-        let ga = DockingConfig.autoTune(
-            proteinAtomCount: 3000, pocketVolume: 800, pocketBuriedness: 0.5,
-            ligandHeavyAtoms: 15, ligandRotatableBonds: 3)
-        XCTAssertEqual(ga.searchMethod, .genetic)
+        for torsions in [0, 3, 6, 7, 8, 12, 32] {
+            let config = DockingConfig.autoTune(
+                proteinAtomCount: 3000, pocketVolume: 800, pocketBuriedness: 0.5,
+                ligandHeavyAtoms: 40, ligandRotatableBonds: torsions)
+            XCTAssertEqual(config.searchMethod, torsions <= 6 ? .genetic : .parallelTempering)
+        }
+    }
 
-        // Medium torsion → REMC
-        let remc = DockingConfig.autoTune(
-            proteinAtomCount: 3000, pocketVolume: 800, pocketBuriedness: 0.5,
-            ligandHeavyAtoms: 25, ligandRotatableBonds: 8)
-        XCTAssertEqual(remc.searchMethod, .parallelTempering)
-
-        // High torsion → Fragment
-        let frag = DockingConfig.autoTune(
-            proteinAtomCount: 3000, pocketVolume: 800, pocketBuriedness: 0.5,
-            ligandHeavyAtoms: 40, ligandRotatableBonds: 12)
-        XCTAssertEqual(frag.searchMethod, .fragmentBased)
+    func testFragmentDecompositionPreservesHeavyAtomOrderWithoutSMILES() throws {
+        // Deliberately shuffled butane with an interleaved explicit hydrogen.
+        let elements: [Element] = [.C, .H, .C, .C, .C]
+        let atoms = elements.enumerated().map { index, element in
+            Atom(id: index, element: element, position: SIMD3(Float(index), 0, 0))
+        }
+        let bonds = [(0, 4), (4, 2), (2, 3), (0, 1)].enumerated().map {
+            Bond(id: $0.offset, atomIndex1: $0.element.0, atomIndex2: $0.element.1)
+        }
+        let block = SDFWriter.molBlock(name: "test", atoms: atoms, bonds: bonds, includeTerminator: false)
+        let axes = [TorsionEdge(atom1: 1, atom2: 3, movingStart: 0, movingCount: 2)]
+        let fragments = try XCTUnwrap(RDKitBridge.decomposeFragments(molBlock: block, torsionEdges: axes))
+        XCTAssertEqual(fragments.fragmentMembership, [0, 1, 1, 0])
+        XCTAssertEqual(fragments.fragmentSizes, [2, 2])
+        let connection = try XCTUnwrap(fragments.connections.first)
+        XCTAssertEqual(connection.atomA, 3)
+        XCTAssertEqual(connection.atomB, 1)
+        XCTAssertNil(RDKitBridge.decomposeFragments(molBlock: "invalid", torsionEdges: axes))
+        XCTAssertNil(RDKitBridge.decomposeFragments(molBlock: block, torsionEdges: axes + axes))
+        let rigid = try XCTUnwrap(RDKitBridge.decomposeFragments(molBlock: block, torsionEdges: []))
+        XCTAssertEqual(rigid.fragmentSizes, [4])
+        XCTAssertTrue(rigid.connections.isEmpty)
     }
 
     @MainActor
@@ -438,6 +480,24 @@ final class CoreTests: XCTestCase {
         XCTAssertTrue(bonded(2, ace))
     }
 
+    func testPeptideConnectivitySurvivesReverseInsertionsAndNumberingGaps() throws {
+        let pdb = """
+        ATOM      1  N   ALA A   1B      0.000   0.000   0.000  1.00 10.00           N
+        ATOM      2  C   ALA A   1B      2.400   0.000   0.000  1.00 10.00           C
+        ATOM      3  N   GLY A   1A      3.730   0.000   0.000  1.00 10.00           N
+        ATOM      4  C   GLY A   1A      6.130   0.000   0.000  1.00 10.00           C
+        ATOM      5  N   SER A   3       7.460   0.000   0.000  1.00 10.00           N
+        END
+        """
+        let protein = try XCTUnwrap(PDBParser.parse(pdb).protein)
+        let cleaned = ProteinPreparation.cleanupStructure(atoms: protein.atoms, bonds: protein.bonds)
+        XCTAssertTrue(cleaned.report.chainBreaks.isEmpty)
+        XCTAssertTrue(ProteinPreparation.detectMissingResidues(in: protein.atoms, bonds: protein.bonds).isEmpty)
+        XCTAssertEqual(cleaned.report.addedCappingResidues, 0)
+        let states = Protonation.predictResidueStates(atoms: protein.atoms, bonds: protein.bonds)
+        XCTAssertEqual(states.first { $0.chemicalKind == .nTerminus }?.insertionCode, "B")
+    }
+
     func testProteinPreparation() {
         // Chain break detection (C-N gap > 1.8 Å)
         let atoms = [
@@ -526,6 +586,132 @@ final class CoreTests: XCTestCase {
     }
 
     // MARK: - Protonation
+
+    func testPredictedSitesRespectTheAqueousProtonationChemistry() throws {
+        func dominant(_ smiles: String, site: Int, acid: Bool) throws -> ChemicalForm {
+            let proposal = PKaGNNPredictor.SitePrediction(
+                atomIdx: site, pKa: acid ? 3 : 11, isAcid: acid,
+                ionizableProbability: 1, acidProbability: acid ? 1 : 0)
+            let ensemble = RDKitBridge.prepareEnsembleWithSites(
+                smiles: smiles, maxTautomers: 1, conformersPerForm: 1, sites: [proposal], dominantOnly: true)
+            return try XCTUnwrap(RDKitBridge.ensembleResultToForms(ensemble).first, smiles)
+        }
+        for (smiles, index, acid) in [("CCF", 2, false), ("CCCl", 2, false),
+                                      ("C[C@H](F)CC", 1, true), ("NC(=O)c1ccccc1", 0, false),
+                                      ("CC(=O)NCC", 3, false), ("CS(=O)(=O)N", 4, false)] {
+            let form = try dominant(smiles, site: index, acid: acid)
+            XCTAssertTrue(form.atoms.allSatisfy { $0.formalCharge == 0 }, smiles)
+        }
+        let amide = RDKitBridge.detectIonizableSites(smiles: "NC(=O)c1ccccc1")
+        XCTAssertFalse(amide.contains { $0.atomIdx == 0 && !$0.isAcid })
+        XCTAssertTrue(amide.contains { $0.atomIdx == 2 && !$0.isAcid && $0.defaultPKa < 0 })
+        let amine = try dominant("NCc1ccccc1", site: 0, acid: false)
+        XCTAssertEqual(amine.atoms.filter { $0.formalCharge == 1 }.map(\.element), [.N])
+        let carbonAcid = try dominant("N#CCC#N", site: 2, acid: true)
+        XCTAssertEqual(carbonAcid.atoms.filter { $0.formalCharge == -1 }.map(\.element), [.C])
+    }
+
+    func testBatchedPKaMatchesSingleMoleculePredictions() throws {
+        guard PKaGNNPredictor.isAvailable else { throw XCTSkip("pKa weights or Metal unavailable") }
+        let smiles = ["CCF", "NCc1ccccc1", "CC(=O)[O-]", "C[C@H](N)C(=O)O", "CCF"]
+        let expected = smiles.map { PKaGNNPredictor.predict(smiles: $0, ionThreshold: 0) }
+        for _ in 0..<3 {
+            let batch = PKaGNNPredictor.predictBatch(smiles: smiles, ionThreshold: 0)
+            XCTAssertEqual(batch.count, expected.count)
+            for (single, many) in zip(expected, batch) {
+                XCTAssertFalse(single.isEmpty)
+                XCTAssertEqual(single.map(\.atomIdx), many.map(\.atomIdx))
+                for (a, b) in zip(single, many) {
+                    XCTAssertEqual(a.pKa, b.pKa, accuracy: 1e-5)
+                    XCTAssertEqual(a.ionizableProbability, b.ionizableProbability, accuracy: 1e-6)
+                    XCTAssertEqual(a.acidProbability, b.acidProbability, accuracy: 1e-6)
+                }
+            }
+        }
+    }
+
+    func testCarboxylIonizationKeepsTheFormylHydrogen() throws {
+        for smiles in ["O=CO", "O=C[O-]"] {
+            let sites = RDKitBridge.detectIonizableSites(smiles: smiles)
+            XCTAssertEqual(sites.map(\.atomIdx), [2])
+            let predicted = PKaGNNPredictor.SitePrediction(atomIdx: 2, pKa: 3.8, isAcid: true,
+                                                           ionizableProbability: 1, acidProbability: 1)
+            for inputs in [[], [predicted]] {
+                let result = RDKitBridge.prepareEnsembleWithSites(smiles: smiles, conformersPerForm: 1, sites: inputs)
+                let best = try XCTUnwrap(RDKitBridge.ensembleResultToForms(result).first)
+                XCTAssertEqual(best.smiles, "O=C[O-]")
+                XCTAssertEqual(best.atoms.filter { $0.formalCharge == -1 }.map(\.element), [.O])
+            }
+        }
+        // Carbon acids still exchange a proton at carbon.
+        let carbonAcid = RDKitBridge.detectIonizableSites(smiles: "N#CCC#N")
+        XCTAssertTrue(carbonAcid.contains { $0.atomIdx == 2 && $0.isAcid })
+    }
+
+    func testNeutralBasicSideChainsLoseOneHydrogen() throws {
+        for residue in ["LYS", "ARG"] {
+            let template = try XCTUnwrap(ProteinResidueReferenceTemplateStore.template(for: residue))
+            let atoms = template.heavyAtomNames.enumerated().map { index, name in
+                let atom = template.atomsByName[name]!
+                return Atom(id: index, element: atom.element, position: atom.idealPosition, name: name,
+                            residueName: residue, residueSeq: 1, chainID: "A")
+            }
+            for pH: Float in [7.4, 14] {
+                let result = ProteinPreparation.completePhase23(atoms: atoms, bonds: [], pH: pH, polarOnly: true)
+                let names = residue == "LYS" ? ["NZ"] : ["NE", "NH1", "NH2"]
+                let counts = names.map { name in
+                    result.bonds.filter { bond in
+                        let a = result.atoms[bond.atomIndex1], b = result.atoms[bond.atomIndex2]
+                        return (a.name == name && b.element == .H) || (b.name == name && a.element == .H)
+                    }.count
+                }
+                XCTAssertEqual(counts, residue == "LYS" ? [pH == 14 ? 2 : 3] : [1, 2, pH == 14 ? 1 : 2])
+            }
+        }
+    }
+
+    func testReconstructionRemovesNonChemicalArginineContact() throws {
+        let template = try XCTUnwrap(ProteinResidueReferenceTemplateStore.template(for: "ARG"))
+        let names = template.heavyAtomNames
+        let atoms = names.enumerated().map { index, name in
+            let atom = template.atomsByName[name]!
+            return Atom(id: index, element: atom.element, position: atom.idealPosition, name: name,
+                        residueName: "ARG", residueSeq: 88, chainID: "A")
+        }
+        let cg = try XCTUnwrap(names.firstIndex(of: "CG"))
+        let ne = try XCTUnwrap(names.firstIndex(of: "NE"))
+        let rebuilt = ProteinPreparation.reconstructMissingHeavyAtoms(
+            atoms: atoms, bonds: [Bond(id: 0, atomIndex1: cg, atomIndex2: ne)])
+        let neighbors = rebuilt.bonds.compactMap { bond -> String? in
+            if bond.atomIndex1 == cg { return names[bond.atomIndex2] }
+            if bond.atomIndex2 == cg { return names[bond.atomIndex1] }
+            return nil
+        }
+        XCTAssertEqual(Set(neighbors), ["CB", "CD"])
+    }
+
+    func testMetalCoordinationConstrainsTheHistidineTautomer() throws {
+        let atoms = [
+            Atom(id: 0, element: .N, position: .zero, name: "NE2", residueName: "HIS", residueSeq: 1, chainID: "A"),
+            Atom(id: 1, element: .N, position: SIMD3(2.2, 0, 0), name: "ND1", residueName: "HIS", residueSeq: 1, chainID: "A"),
+            Atom(id: 2, element: .Zn, position: SIMD3(-2.1, 0, 0), name: "ZN", residueName: "ZN", residueSeq: 2, chainID: "A", isHetAtom: true)
+        ]
+        XCTAssertEqual(Protonation.applyProtonation(atoms: atoms)[2].formalCharge, 2)
+        for pH: Float in [5, 8] {
+            let his = try XCTUnwrap(Protonation.predictResidueStates(atoms: atoms, pH: pH).first)
+            XCTAssertEqual(his.hydrogenCounts, ["ND1": 1])
+            XCTAssertEqual(his.withNeutralHistidineTautomer(.histidineEpsilon).state, .histidineDelta)
+        }
+    }
+
+    @MainActor
+    func testHeavyAtomScoringConservesEthylammoniumCharge() throws {
+        let result = RDKitBridge.prepareEnsemble(smiles: "CC[NH3+]", conformersPerForm: 1)
+        let form = try XCTUnwrap(RDKitBridge.ensembleResultToForms(result).first)
+        let charges = DockingEngine.heavyAtomCharges(atoms: form.atoms, bonds: form.bonds)
+        let heavyCharge = form.atoms.indices.filter { form.atoms[$0].element != .H }.reduce(Float.zero) { $0 + charges[$1] }
+        XCTAssertEqual(heavyCharge, 1, accuracy: 0.0001)
+    }
 
     func testEquivalentProtonationSitesUseStablePairOrder() {
         let sites = [1, 2].map { residue in

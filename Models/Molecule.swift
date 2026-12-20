@@ -27,6 +27,12 @@ final class Molecule: Identifiable {
 
     // Adjacency list: atomIndex → [atomIndex]
     private var adjacency: [[Int]] = []
+    private var residueByAtom: [Int] = []
+
+    private static let standardAminoAcids: Set<String> = [
+        "ALA","ARG","ASN","ASP","CYS","GLN","GLU","GLY","HIS","ILE",
+        "LEU","LYS","MET","PHE","PRO","SER","THR","TRP","TYR","VAL"
+    ]
 
     init(name: String, atoms: [Atom] = [], bonds: [Bond] = [], title: String = "", smiles: String? = nil) {
         self.name = name
@@ -63,73 +69,65 @@ final class Molecule: Identifiable {
 
     private func rebuildGeometry() {
         let pts = positions
-        guard !pts.isEmpty else { return }
+        guard !pts.isEmpty else {
+            center = .zero
+            radius = 5
+            return
+        }
         center = centroid(pts)
         radius = boundingRadius(positions: pts, center: center)
     }
 
     private func rebuildAdjacency() {
-        adjacency = Array(repeating: [], count: atoms.count)
+        var neighbors = [[Int]](repeating: [], count: atoms.count)
         for bond in bonds {
             let a = bond.atomIndex1
             let b = bond.atomIndex2
-            guard a < atoms.count, b < atoms.count else { continue }
-            adjacency[a].append(b)
-            adjacency[b].append(a)
+            guard neighbors.indices.contains(a), neighbors.indices.contains(b), a != b else { continue }
+            neighbors[a].append(b)
+            neighbors[b].append(a)
         }
+        adjacency = neighbors
     }
 
     /// Sanitize a chain ID: keep only printable ASCII, limit to 3 chars.
     /// Returns "X" for empty or fully-garbled IDs.
     private static func sanitizeChainID(_ raw: String) -> String {
-        let cleaned = String(raw.unicodeScalars.filter { $0.isASCII && !$0.properties.isWhitespace && $0.value >= 0x21 }.prefix(3))
+        let cleaned = String(raw.unicodeScalars.filter { (0x21...0x7E).contains($0.value) }.prefix(3))
         return cleaned.isEmpty ? "X" : cleaned
     }
 
     private func rebuildResiduesAndChains() {
-        // Sanitize atom chain IDs in-place to prevent garbled chains
-        for i in 0..<atoms.count {
+        // A chain ID is usually repeated thousands of times. Sanitize
+        // once per contiguous chain and publish the completed indices once.
+        var lastChain: String?
+        var cleanChain = ""
+        var index: [Atom.ResidueKey: Int] = [:]
+        var grouped: [Residue] = []
+        var membership: [Int] = []
+        membership.reserveCapacity(atoms.count)
+        for i in atoms.indices {
             let raw = atoms[i].chainID
-            let clean = Molecule.sanitizeChainID(raw)
-            if clean != raw {
-                atoms[i].chainID = clean
+            if raw != lastChain {
+                cleanChain = Self.sanitizeChainID(raw)
+                lastChain = raw
             }
-        }
-
-        // Group atoms by (chainID, residueSeq, residueName)
-        struct ResKey: Hashable {
-            let chainID: String
-            let seq: Int
-            let name: String
-        }
-
-        var resMap: [ResKey: [Int]] = [:]
-        var resOrder: [ResKey] = []
-
-        for (i, atom) in atoms.enumerated() {
-            let key = ResKey(chainID: atom.chainID, seq: atom.residueSeq, name: atom.residueName)
-            if resMap[key] == nil {
-                resOrder.append(key)
+            if raw != cleanChain { atoms[i].chainID = cleanChain }
+            let key = Atom.ResidueKey(atoms[i])
+            let id = index[key] ?? grouped.count
+            if id == grouped.count {
+                index[key] = id
+                grouped.append(Residue(
+                    id: id, name: key.name, sequenceNumber: key.sequence, chainID: key.chain,
+                    isStandard: Self.standardAminoAcids.contains(key.name),
+                    isWater: Residue.isWaterName(key.name)
+                ))
             }
-            resMap[key, default: []].append(i)
+            grouped[id].atomIndices.append(i)
+            membership.append(id)
         }
-
-        residues = resOrder.enumerated().map { idx, key in
-            let isWater = key.name == "HOH" || key.name == "WAT"
-            let standardAA = Set([
-                "ALA","ARG","ASN","ASP","CYS","GLN","GLU","GLY","HIS","ILE",
-                "LEU","LYS","MET","PHE","PRO","SER","THR","TRP","TYR","VAL"
-            ])
-            return Residue(
-                id: idx,
-                name: key.name,
-                sequenceNumber: key.seq,
-                chainID: key.chainID,
-                atomIndices: resMap[key] ?? [],
-                isStandard: standardAA.contains(key.name),
-                isWater: isWater
-            )
-        }
+        residueByAtom = membership
+        residues = grouped
 
         // Group residues by chainID
         var chainMap: [String: [Int]] = [:]
@@ -164,24 +162,23 @@ final class Molecule: Identifiable {
     // MARK: - Queries
 
     func neighbors(of atomIndex: Int) -> [Int] {
-        guard atomIndex < adjacency.count else { return [] }
+        guard adjacency.indices.contains(atomIndex) else { return [] }
         return adjacency[atomIndex]
     }
 
     func residue(forAtom atomIndex: Int) -> Residue? {
-        guard atomIndex >= 0 && atomIndex < atoms.count else { return nil }
-        let atom = atoms[atomIndex]
-        return residues.first { $0.chainID == atom.chainID && $0.sequenceNumber == atom.residueSeq }
+        guard let index = residueIndex(forAtom: atomIndex) else { return nil }
+        return residues[index]
     }
 
     func residueIndex(forAtom atomIndex: Int) -> Int? {
-        guard atomIndex >= 0 && atomIndex < atoms.count else { return nil }
-        let atom = atoms[atomIndex]
-        return residues.firstIndex { $0.chainID == atom.chainID && $0.sequenceNumber == atom.residueSeq }
+        guard atoms.indices.contains(atomIndex), residueByAtom.indices.contains(atomIndex) else { return nil }
+        let index = residueByAtom[atomIndex]
+        return residues.indices.contains(index) ? index : nil
     }
 
     func atomIndices(forResidueIndex resIdx: Int) -> [Int] {
-        guard resIdx < residues.count else { return [] }
+        guard residues.indices.contains(resIdx) else { return [] }
         return residues[resIdx].atomIndices
     }
 
@@ -200,30 +197,25 @@ final class Molecule: Identifiable {
         // Collect atom indices to remove
         var atomsToRemove = Set<Int>()
         for resIdx in residueIndices {
-            guard resIdx < residues.count else { continue }
+            guard residues.indices.contains(resIdx) else { continue }
             atomsToRemove.formUnion(residues[resIdx].atomIndices)
         }
         guard !atomsToRemove.isEmpty else { return }
 
-        // Build old → new atom index mapping
-        var indexMap = [Int: Int]()
-        var newIdx = 0
-        for i in 0..<atoms.count {
-            if !atomsToRemove.contains(i) {
-                indexMap[i] = newIdx
-                newIdx += 1
-            }
+        // Compact once even when a large set of waters is removed.
+        var indexMap = [Int](repeating: -1, count: atoms.count)
+        var kept: [Atom] = []
+        kept.reserveCapacity(max(0, atoms.count - atomsToRemove.count))
+        for (i, atom) in atoms.enumerated() where !atomsToRemove.contains(i) {
+            indexMap[i] = kept.count
+            kept.append(atom)
         }
+        atoms = kept
 
-        // Remove atoms (reverse order to preserve indices)
-        for idx in atomsToRemove.sorted().reversed() {
-            atoms.remove(at: idx)
-        }
-
-        // Remap bonds, dropping any that reference removed atoms
         bonds = bonds.compactMap { bond in
-            guard let newA = indexMap[bond.atomIndex1],
-                  let newB = indexMap[bond.atomIndex2] else { return nil }
+            guard indexMap.indices.contains(bond.atomIndex1), indexMap.indices.contains(bond.atomIndex2) else { return nil }
+            let newA = indexMap[bond.atomIndex1], newB = indexMap[bond.atomIndex2]
+            guard newA >= 0, newB >= 0 else { return nil }
             return Bond(id: bond.id, atomIndex1: newA, atomIndex2: newB,
                         order: bond.order, isRotatable: bond.isRotatable)
         }
@@ -255,15 +247,6 @@ final class Molecule: Identifiable {
 
     /// Merge source chain into target chain: reassigns all atoms from source to target chainID.
     func mergeChains(from sourceID: String, into targetID: String) {
-        guard sourceID != targetID else { return }
-        for i in 0..<atoms.count where atoms[i].chainID == sourceID {
-            atoms[i].chainID = targetID
-        }
-        for i in 0..<secondaryStructureAssignments.count {
-            if secondaryStructureAssignments[i].chain == sourceID {
-                secondaryStructureAssignments[i].chain = targetID
-            }
-        }
-        rebuildDerivedData()
+        renameChain(from: sourceID, to: targetID)
     }
 }

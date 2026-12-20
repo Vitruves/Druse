@@ -236,10 +236,7 @@ enum FASPRSearch {
                 }
             }
 
-            var ndeadDEE = 1
-            while ndeadDEE != 0 {
-                ndeadDEE = deeGoldstein(pos: pos, nrots: nrots, eTableSelf: &eTableSelf, eTablePair: eTablePair)
-            }
+            runDEELoopNeon(isSplit: false, pos: pos, nrots: nrots, eTableSelf: &eTableSelf, eTablePair: eTablePair)
 
             var fixres = [Int]()
             var unfixres = [Int]()
@@ -279,10 +276,7 @@ enum FASPRSearch {
                 if nrots[i] > 1 { pos.append(i) }
             }
 
-            ndeadDEE = 1
-            while ndeadDEE != 0 {
-                ndeadDEE = deeSplit(pos: pos, nrots: nrots, eTableSelf: &eTableSelf, eTablePair: eTablePair)
-            }
+            runDEELoopNeon(isSplit: true, pos: pos, nrots: nrots, eTableSelf: &eTableSelf, eTablePair: eTablePair)
 
             fixres.removeAll()
             unfixres.removeAll()
@@ -341,127 +335,90 @@ enum FASPRSearch {
         }
     }
 
-    // MARK: - DEE Goldstein
+    // MARK: - C + ARM64 NEON DEE Loop (Goldstein & Split)
 
-    private static func deeGoldstein(
+    private static func runDEELoopNeon(
+        isSplit: Bool,
         pos: [Int],
         nrots: [Int],
         eTableSelf: inout [[Float]],
         eTablePair: [Int: [Int: [[Float]]]]
-    ) -> Int {
-        var elimination = 0
-        for i in 0..<pos.count {
+    ) {
+        let nSites = pos.count
+        guard nSites > 0 else { return }
+
+        var globalToLocal = [Int: Int32](minimumCapacity: nSites)
+        var localNrots = [Int32](repeating: 0, count: nSites)
+        var selfOffsets = [Int32](repeating: 0, count: nSites + 1)
+        var totalSelf: Int32 = 0
+        for i in 0..<nSites {
             let ip = pos[i]
-            let neighbors = interactingNeighbors(of: i, pos: pos, eTablePair: eTablePair)
-            for s in 0..<nrots[ip] {
-                if eTableSelf[ip][s] > DEAD_ENERGY { continue }
-                for r in 0..<nrots[ip] {
-                    if r == s { continue }
-                    if eTableSelf[ip][r] > DEAD_ENERGY { continue }
-                    var ex = eTableSelf[ip][s] - eTableSelf[ip][r]
-                    for nb in neighbors {
-                        let jp = nb.site
-                        let pairIJ = nb.pair
-                        var ey: Float = 1e8
-                        for t in 0..<nrots[jp] {
-                            if eTableSelf[jp][t] > DEAD_ENERGY { continue }
-                            let em = pairIJ[s][t] - pairIJ[r][t]
-                            if em < ey { ey = em }
-                        }
-                        ex += ey
-                    }
-                    if ex > DEE_THRESHOLD {
-                        eTableSelf[ip][s] = DEAD_MARK
-                        elimination += 1
-                        break  // rotamer s eliminated, move to next s
-                    }
+            globalToLocal[ip] = Int32(i)
+            let nr = Int32(nrots[ip])
+            localNrots[i] = nr
+            selfOffsets[i] = totalSelf
+            totalSelf += nr
+        }
+        selfOffsets[nSites] = totalSelf
+
+        var selfData = [Float](repeating: 0, count: Int(totalSelf))
+        for i in 0..<nSites {
+            let ip = pos[i]
+            let off = Int(selfOffsets[i])
+            let nr = nrots[ip]
+            for r in 0..<nr { selfData[off + r] = eTableSelf[ip][r] }
+        }
+
+        // Build CSR neighbor list & flat pair matrices once for the entire convergence loop
+        var nbOffsets = [Int32](repeating: 0, count: nSites + 1)
+        var nbSite: [Int32] = []
+        var pairOffsets: [Int64] = []
+        var pairData: [Float] = []
+
+        for i in 0..<nSites {
+            nbOffsets[i] = Int32(nbSite.count)
+            let ip = pos[i]
+            let nrI = nrots[ip]
+            guard let rowMap = eTablePair[ip] else { continue }
+            for j in 0..<nSites where j != i {
+                let jp = pos[j]
+                guard let mat = rowMap[jp] else { continue }
+                let nrJ = nrots[jp]
+                nbSite.append(Int32(j))
+                pairOffsets.append(Int64(pairData.count))
+                pairData.reserveCapacity(pairData.count + nrI * nrJ)
+                for s in 0..<nrI {
+                    let row = mat[s]
+                    pairData.append(contentsOf: row[0..<nrJ])
                 }
             }
         }
-        return elimination
-    }
+        nbOffsets[nSites] = Int32(nbSite.count)
 
-    // MARK: - DEE Split
-
-    private static func deeSplit(
-        pos: [Int],
-        nrots: [Int],
-        eTableSelf: inout [[Float]],
-        eTablePair: [Int: [Int: [[Float]]]]
-    ) -> Int {
-        var elimination = 0
-        for i in 0..<pos.count {
-            let ip = pos[i]
-            let neighbors = interactingNeighbors(of: i, pos: pos, eTablePair: eTablePair)
-            for s in 0..<nrots[ip] {
-                if eTableSelf[ip][s] > DEAD_ENERGY { continue }
-
-                // Precompute min_t(pair[s,t] - pair[r,t]) for each (r, neighbour)
-                var storeYjr = [[Float]](repeating: [Float](repeating: 0, count: neighbors.count), count: nrots[ip])
-                for r in 0..<nrots[ip] {
-                    if r == s { continue }
-                    if eTableSelf[ip][r] > DEAD_ENERGY { continue }
-                    for (n, nb) in neighbors.enumerated() {
-                        let jp = nb.site
-                        let pairIJ = nb.pair
-                        var ey: Float = 1e8
-                        for t in 0..<nrots[jp] {
-                            if eTableSelf[jp][t] > DEAD_ENERGY { continue }
-                            let em = pairIJ[s][t] - pairIJ[r][t]
-                            if em < ey { ey = em }
-                        }
-                        storeYjr[r][n] = ey
-                    }
-                }
-
-                var eliminated = false
-                for (kn, nbK) in neighbors.enumerated() {
-                    let kp = nbK.site
-                    let pairIK = nbK.pair
-
-                    var elim = [Int](repeating: 0, count: nrots[kp])
-                    for r in 0..<nrots[ip] {
-                        if r == s { continue }
-                        if eTableSelf[ip][r] > DEAD_ENERGY { continue }
-
-                        var ex = eTableSelf[ip][s] - eTableSelf[ip][r]
-                        for n in 0..<neighbors.count where n != kn {
-                            ex += storeYjr[r][n]
-                        }
-                        for v in 0..<nrots[kp] {
-                            if eTableSelf[kp][v] > DEAD_ENERGY { continue }
-                            if ex + pairIK[s][v] - pairIK[r][v] > DEE_THRESHOLD {
-                                elim[v] = 1
-                            }
-                        }
-                    }
-                    let allElim = elim.allSatisfy { $0 != 0 }
-                    if allElim {
-                        eTableSelf[ip][s] = DEAD_MARK
-                        elimination += 1
-                        eliminated = true
-                        break  // goto FLAG_SPLIT equivalent
-                    }
-                }
-                if eliminated { continue }
+        while true {
+            let elim: Int32
+            if isSplit {
+                elim = druse_neon_faspr_dee_split(
+                    nSites, localNrots, selfOffsets, &selfData,
+                    nbOffsets, nbSite, pairOffsets, pairData,
+                    DEAD_ENERGY, DEAD_MARK, DEE_THRESHOLD
+                )
+            } else {
+                elim = druse_neon_faspr_dee_goldstein(
+                    nSites, localNrots, selfOffsets, &selfData,
+                    nbOffsets, nbSite, pairOffsets, pairData,
+                    DEAD_ENERGY, DEAD_MARK, DEE_THRESHOLD
+                )
             }
+            if elim == 0 { break }
         }
-        return elimination
-    }
 
-    /// Positions in `pos` (other than `i`) that have a pair table with `pos[i]`,
-    /// with the table, so DEE inner loops skip the per-iteration dictionary lookups.
-    private static func interactingNeighbors(
-        of i: Int,
-        pos: [Int],
-        eTablePair: [Int: [Int: [[Float]]]]
-    ) -> [(site: Int, pair: [[Float]])] {
-        guard let row = eTablePair[pos[i]] else { return [] }
-        var result: [(site: Int, pair: [[Float]])] = []
-        for j in 0..<pos.count where j != i {
-            if let pair = row[pos[j]] { result.append((pos[j], pair)) }
+        for i in 0..<nSites {
+            let ip = pos[i]
+            let off = Int(selfOffsets[i])
+            let nr = nrots[ip]
+            for r in 0..<nr { eTableSelf[ip][r] = selfData[off + r] }
         }
-        return result
     }
 
     // MARK: - Graph Construction
@@ -621,72 +578,29 @@ enum FASPRSearch {
                 let l = unfixres[j]
                 guard adjMatrix[i][j] == 1, let pairKL = eTablePair[k]?[l] else { continue }
 
-                var countM = 0
-                var countN = 0
-                for m in 0..<nrots[k] {
-                    if eTableSelf[k][m] <= DEAD_ENERGY { countM += 1 }
+                let nM = nrots[k]
+                let nN = nrots[l]
+                var flatPair = [Float](repeating: 0, count: nM * nN)
+                for m in 0..<nM {
+                    let row = pairKL[m]
+                    for nn in 0..<nN { flatPair[m * nN + nn] = row[nn] }
                 }
-                for nn in 0..<nrots[l] {
-                    if eTableSelf[l][nn] <= DEAD_ENERGY { countN += 1 }
-                }
-                guard countM > 0 && countN > 0 else { continue }
-
-                // Compute mean pair energy
-                var abar: Float = 0
-                for m in 0..<nrots[k] {
-                    if eTableSelf[k][m] > DEAD_ENERGY { continue }
-                    for nn in 0..<nrots[l] {
-                        if eTableSelf[l][nn] > DEAD_ENERGY { continue }
-                        abar += pairKL[m][nn]
-                    }
-                }
-                abar /= (2.0 * Float(countM) * Float(countN))
-
-                // Row means
-                var ak = [Float](repeating: DEAD_MARK, count: nrots[k])
-                for m in 0..<nrots[k] {
-                    if eTableSelf[k][m] > DEAD_ENERGY { continue }
-                    var temp: Float = 0
-                    for nn in 0..<nrots[l] {
-                        if eTableSelf[l][nn] > DEAD_ENERGY { continue }
-                        temp += pairKL[m][nn]
-                    }
-                    temp /= Float(countN)
-                    ak[m] = temp - abar
-                }
-
-                // Column means
-                var bl = [Float](repeating: DEAD_MARK, count: nrots[l])
-                for nn in 0..<nrots[l] {
-                    if eTableSelf[l][nn] > DEAD_ENERGY { continue }
-                    var temp: Float = 0
-                    for m in 0..<nrots[k] {
-                        if eTableSelf[k][m] > DEAD_ENERGY { continue }
-                        temp += pairKL[m][nn]
-                    }
-                    temp /= Float(countM)
-                    bl[nn] = temp - abar
-                }
-
-                // Max deviation
-                var maxdev: Float = -1e8
-                for m in 0..<nrots[k] {
-                    if eTableSelf[k][m] > DEAD_ENERGY { continue }
-                    for nn in 0..<nrots[l] {
-                        if eTableSelf[l][nn] > DEAD_ENERGY { continue }
-                        let dev = abs(pairKL[m][nn] - ak[m] - bl[nn])
-                        if dev > maxdev { maxdev = dev }
-                    }
-                }
-
-                if maxdev <= threshold {
+                var ak = [Float](repeating: 0, count: nM)
+                var bl = [Float](repeating: 0, count: nN)
+                let decomposed = druse_neon_faspr_edge_decomp(
+                    flatPair, Int32(nM), Int32(nN),
+                    eTableSelf[k], eTableSelf[l],
+                    DEAD_ENERGY, threshold,
+                    &ak, &bl
+                )
+                if decomposed != 0 {
                     adjMatrix[i][j] = 0
                     adjMatrix[j][i] = 0
-                    for m in 0..<nrots[k] {
+                    for m in 0..<nM {
                         if eTableSelf[k][m] > DEAD_ENERGY { continue }
                         eTableSelf[k][m] += ak[m]
                     }
-                    for nn in 0..<nrots[l] {
+                    for nn in 0..<nN {
                         if eTableSelf[l][nn] > DEAD_ENERGY { continue }
                         eTableSelf[l][nn] += bl[nn]
                     }

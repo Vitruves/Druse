@@ -68,13 +68,17 @@ struct LogEntry: Identifiable, Sendable {
     let category: LogCategory
     let message: String
 
+    var needsWriteThrough: Bool {
+        level == .error || level == .warning || category == .dock
+    }
+
     var formattedTime: String {
         Self.formatter.string(from: timestamp)
     }
 
     /// Full-precision timestamp for file logging: `2026-03-23 14:05:12.345`
     var fileFormattedTime: String {
-        Self.fileFormatter.string(from: timestamp)
+        Self.formatFileTimestamp(timestamp)
     }
 
     /// Single formatted line for file output.
@@ -82,94 +86,70 @@ struct LogEntry: Identifiable, Sendable {
         "\(fileFormattedTime) [\(level.tag)] [\(category.rawValue)] \(message)"
     }
 
+    /// Thread-safe timestamp formatter using POSIX `localtime_r` (safe from any thread/queue,
+    /// avoiding data races on non-thread-safe `DateFormatter`).
+    static func formatFileTimestamp(_ date: Date) -> String {
+        let interval = date.timeIntervalSince1970
+        let secFloor = floor(interval)
+        var t = time_t(secFloor)
+        let ms = Int((interval - secFloor) * 1000.0)
+        var tmVal = tm()
+        localtime_r(&t, &tmVal)
+        return String(
+            format: "%04d-%02d-%02d %02d:%02d:%02d.%03d",
+            Int(tmVal.tm_year) + 1900,
+            Int(tmVal.tm_mon) + 1,
+            Int(tmVal.tm_mday),
+            Int(tmVal.tm_hour),
+            Int(tmVal.tm_min),
+            Int(tmVal.tm_sec),
+            max(0, min(999, ms))
+        )
+    }
+
     private static let formatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss.SSS"
         return f
     }()
-
-    private static let fileFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
-        f.locale = Locale(identifier: "en_US_POSIX")
-        return f
-    }()
-}
-
-// MARK: - File Log Writer
-
-/// Async file writer that appends log lines to a session log file.
-/// Thread-safe: all writes go through a serial actor.
-private actor FileLogWriter {
-    private var fileHandle: FileHandle?
-    private let fileURL: URL
-
-    init(fileURL: URL) {
-        self.fileURL = fileURL
-    }
-
-    func open() {
-        let dir = fileURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-
-        if !FileManager.default.fileExists(atPath: fileURL.path) {
-            FileManager.default.createFile(atPath: fileURL.path, contents: nil)
-        }
-        fileHandle = try? FileHandle(forWritingTo: fileURL)
-        fileHandle?.seekToEndOfFile()
-
-        // Write session header
-        let header = "=== Druse session started at \(LogEntry.fileFormatterStatic.string(from: Date())) ===\n"
-        if let data = header.data(using: .utf8) {
-            fileHandle?.write(data)
-        }
-    }
-
-    func write(_ lines: [String]) {
-        guard let fh = fileHandle else { return }
-        let block = lines.joined(separator: "\n") + "\n"
-        if let data = block.data(using: .utf8) {
-            fh.write(data)
-        }
-    }
-
-    func close() {
-        fileHandle?.closeFile()
-        fileHandle = nil
-    }
-
-    deinit {
-        fileHandle?.closeFile()
-    }
 }
 
 // MARK: - Crash-Safe Synchronous Writer
 
 /// Minimal synchronous file writer for crash handlers.
-/// Uses POSIX write() — safe to call from signal handlers (no locks, no allocations).
-/// Shared mutable state is unavoidable here: signal handlers cannot use Swift actors.
+/// Uses POSIX write() with StaticString pointers inside signal handlers (no locks, no malloc).
 private enum CrashLogWriter {
     nonisolated(unsafe) static var fd: Int32 = -1
-    nonisolated(unsafe) static var logPath: String = ""
 
     static func open(path: String) {
-        logPath = path
-        fd = Darwin.open(path, O_WRONLY | O_APPEND | O_CREAT, 0o644)
+        fd = Darwin.open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o644)
     }
 
-    /// Synchronous write — safe from signal handlers.
+    /// Async-signal-safe write for compile-time static literals (zero heap allocation).
+    static func writeStaticSignalSafe(_ literal: StaticString) {
+        let currentFD = fd
+        guard currentFD >= 0 else { return }
+        _ = Darwin.write(currentFD, literal.utf8Start, literal.utf8CodeUnitCount)
+    }
+
+    /// Synchronous write for normal logging / uncaught ObjC exceptions (serialized on fileQueue).
     static func writeSync(_ message: String) {
-        guard fd >= 0 else { return }
-        message.withCString { ptr in
-            let len = strlen(ptr)
-            _ = Darwin.write(fd, ptr, len)
+        let currentFD = fd
+        guard currentFD >= 0 else { return }
+        message.utf8.withContiguousStorageIfAvailable { buf in
+            if let base = buf.baseAddress {
+                _ = Darwin.write(currentFD, base, buf.count)
+            }
+        } ?? message.withCString { ptr in
+            _ = Darwin.write(currentFD, ptr, strlen(ptr))
         }
     }
 
     static func close() {
-        guard fd >= 0 else { return }
-        Darwin.close(fd)
+        let currentFD = fd
+        guard currentFD >= 0 else { return }
         fd = -1
+        Darwin.close(currentFD)
     }
 }
 
@@ -204,19 +184,17 @@ enum CrashReporter {
                     raise(signum)
                     return
                 }
-                // Write crash marker — all strings are literals, signal-safe
-                let msg: String
+                // Write crash marker using StaticString literals only (strictly async-signal-safe: no malloc/locks).
                 switch signum {
-                case SIGABRT: msg = "\n=== CRASH: SIGABRT ===\n"
-                case SIGSEGV: msg = "\n=== CRASH: SIGSEGV ===\n"
-                case SIGBUS:  msg = "\n=== CRASH: SIGBUS ===\n"
-                case SIGILL:  msg = "\n=== CRASH: SIGILL ===\n"
-                case SIGFPE:  msg = "\n=== CRASH: SIGFPE ===\n"
-                case SIGTRAP: msg = "\n=== CRASH: SIGTRAP ===\n"
-                default:      msg = "\n=== CRASH: SIGNAL \(signum) ===\n"
+                case SIGABRT: CrashLogWriter.writeStaticSignalSafe("\n=== CRASH: SIGABRT ===\n")
+                case SIGSEGV: CrashLogWriter.writeStaticSignalSafe("\n=== CRASH: SIGSEGV ===\n")
+                case SIGBUS:  CrashLogWriter.writeStaticSignalSafe("\n=== CRASH: SIGBUS ===\n")
+                case SIGILL:  CrashLogWriter.writeStaticSignalSafe("\n=== CRASH: SIGILL ===\n")
+                case SIGFPE:  CrashLogWriter.writeStaticSignalSafe("\n=== CRASH: SIGFPE ===\n")
+                case SIGTRAP: CrashLogWriter.writeStaticSignalSafe("\n=== CRASH: SIGTRAP ===\n")
+                default:      CrashLogWriter.writeStaticSignalSafe("\n=== CRASH: FATAL SIGNAL ===\n")
                 }
-                CrashLogWriter.writeSync(msg)
-                CrashLogWriter.writeSync("Check log entries above for the last operation before crash.\n=== END CRASH ===\n")
+                CrashLogWriter.writeStaticSignalSafe("Check log entries above for the last operation before crash.\n=== END CRASH ===\n")
                 _ = fsync(CrashLogWriter.fd)
                 Darwin.close(CrashLogWriter.fd)
                 CrashLogWriter.fd = -1
@@ -231,27 +209,8 @@ enum CrashReporter {
         }
     }
 
-    /// Check if the most recent log file from a previous session ended with a crash marker.
-    /// Returns the crash summary if found, nil otherwise.
-    static func checkPreviousSessionCrash() -> String? {
-        let dir = URL(fileURLWithPath: LogSettings.logDirectory, isDirectory: true)
-        guard let files = try? FileManager.default.contentsOfDirectory(
-            at: dir, includingPropertiesForKeys: [.creationDateKey],
-            options: .skipsHiddenFiles
-        ) else { return nil }
-
-        // Find the most recent .log file that is NOT the current session
-        let currentFile = LogSettings.sessionFileURL().lastPathComponent
-        let logFiles = files
-            .filter { $0.pathExtension == "log" && $0.lastPathComponent != currentFile }
-            .sorted {
-                let d1 = (try? $0.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
-                let d2 = (try? $1.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
-                return d1 > d2
-            }
-
-        guard let lastLog = logFiles.first,
-              let content = try? String(contentsOf: lastLog, encoding: .utf8),
+    static func crashSummary(in lastLog: URL) -> String? {
+        guard let content = try? String(contentsOf: lastLog, encoding: .utf8),
               content.contains("=== CRASH:") || content.contains("=== UNCAUGHT EXCEPTION ===")
         else { return nil }
 
@@ -286,6 +245,7 @@ struct LogSettings {
     private static let enabledKey = "logFileEnabled"
     private static let directoryKey = "logFileDirectory"
     private static let retentionKey = "logFileRetentionDays"
+    private static let lastSessionKey = "lastDruseSessionLog"
 
     static var isFileLoggingEnabled: Bool {
         get { UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true }
@@ -302,7 +262,10 @@ struct LogSettings {
             let v = UserDefaults.standard.integer(forKey: retentionKey)
             return v > 0 ? v : 7
         }
-        set { UserDefaults.standard.set(max(newValue, 1), forKey: retentionKey) }
+        set {
+            UserDefaults.standard.set(max(newValue, 1), forKey: retentionKey)
+            UserDefaults.standard.removeObject(forKey: lastSessionKey)
+        }
     }
 
     static var defaultLogDirectory: String {
@@ -314,26 +277,63 @@ struct LogSettings {
     static func sessionFileURL() -> URL {
         let dir = URL(fileURLWithPath: logDirectory, isDirectory: true)
         let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd_HHmmss"
+        formatter.dateFormat = "yyyy-MM-dd_HHmmss_SSS"
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        let filename = "druse_\(formatter.string(from: Date())).log"
+        // Concurrent headless processes can start in the same millisecond.
+        let filename = "druse_\(formatter.string(from: Date()))_\(ProcessInfo.processInfo.processIdentifier).log"
         return dir.appendingPathComponent(filename)
     }
 
-    /// Delete log files older than retention period.
-    static func pruneOldLogs() {
-        let dir = URL(fileURLWithPath: logDirectory, isDirectory: true)
-        guard let files = try? FileManager.default.contentsOfDirectory(
-            at: dir, includingPropertiesForKeys: [.creationDateKey], options: .skipsHiddenFiles
-        ) else { return }
+    private static let fileKeys: Set<URLResourceKey> = [.creationDateKey, .isRegularFileKey, .isSymbolicLinkKey]
 
-        let cutoff = Date().addingTimeInterval(-Double(retentionDays) * 86400)
-        for file in files where file.pathExtension == "log" {
-            if let attrs = try? file.resourceValues(forKeys: [.creationDateKey]),
-               let created = attrs.creationDate, created < cutoff {
-                try? FileManager.default.removeItem(at: file)
+    private static func sessionDate(_ file: URL) -> Date? {
+        // Accept both the original second-resolution names and the new process suffix.
+        let session = #/druse_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}(?:_[0-9]{3}_[0-9]+)?\.log/#
+        guard file.lastPathComponent.wholeMatch(of: session) != nil,
+              let attrs = try? file.resourceValues(forKeys: fileKeys),
+              attrs.isRegularFile == true, attrs.isSymbolicLink == false else { return nil }
+        return attrs.creationDate
+    }
+
+    /// A large CLI run can launch thousands of processes in one day. Check
+    /// the previous log directly and do the retention scan on a day change,
+    /// a settings change or a missing/invalid entry. Never trust a saved path
+    /// to select a file outside the active log directory.
+    static func previousSession(excluding current: URL, now: Date = Date(),
+                                defaults: UserDefaults = .standard) -> URL? {
+        let directory = current.deletingLastPathComponent()
+        let last = defaults.string(forKey: lastSessionKey)
+        defaults.set(current.path, forKey: lastSessionKey)
+        if let last, last != current.path {
+            let file = URL(fileURLWithPath: last)
+            if file.deletingLastPathComponent().path == directory.path,
+               let created = sessionDate(file), created <= now, Calendar.current.isDate(created, inSameDayAs: now) {
+                return file
             }
         }
+        return pruneOldLogs(in: directory, excluding: current, now: now)
+    }
+
+    /// One metadata read per file for both retention and crash reporting.
+    /// The log directory is user-selectable and may also hold unrelated files.
+    @discardableResult
+    static func pruneOldLogs(in directory: URL = URL(fileURLWithPath: logDirectory, isDirectory: true),
+                             excluding current: URL? = nil, now: Date = Date()) -> URL? {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: Array(fileKeys), options: .skipsHiddenFiles
+        ) else { return nil }
+
+        let cutoff = now.addingTimeInterval(-Double(retentionDays) * 86400)
+        var last: (url: URL, date: Date)?
+        for file in files where file.lastPathComponent != current?.lastPathComponent {
+            guard let created = sessionDate(file) else { continue }
+            if created < cutoff {
+                try? FileManager.default.removeItem(at: file)
+            } else if created > (last?.date ?? .distantPast) {
+                last = (file, created)
+            }
+        }
+        return last?.url
     }
 }
 
@@ -353,7 +353,9 @@ final class ActivityLog {
     private let flushInterval: Duration = .milliseconds(100)
 
     // File logging
-    private var fileWriter: FileLogWriter?
+    // A single append descriptor prevents buffered lines from overwriting
+    // synchronous docking diagnostics. Drain the queue before CLI exit.
+    private let fileQueue = DispatchQueue(label: "Druse.ActivityLog", qos: .utility)
     private(set) var currentLogFileURL: URL?
 
     /// When true, every log entry is also printed to stdout (for benchmark CLI monitoring).
@@ -376,15 +378,6 @@ final class ActivityLog {
     private init() {
         startFileLogging()
         CrashReporter.install()
-
-        // Check if previous session crashed
-        if let crashSummary = CrashReporter.checkPreviousSessionCrash() {
-            // Defer to avoid logging during init
-            Task { @MainActor in
-                ActivityLog.shared.warn("Previous session crashed — check log file for details", category: .system)
-                ActivityLog.shared.debug(crashSummary, category: .system)
-            }
-        }
     }
 
     // MARK: - File Logging Lifecycle
@@ -396,48 +389,38 @@ final class ActivityLog {
             return
         }
 
-        // Close existing writer if any
-        if let old = fileWriter {
-            Task { await old.close() }
-        }
-        CrashLogWriter.close()
-
+        if currentLogFileURL != nil { stopFileLogging() }
         let url = LogSettings.sessionFileURL()
-        currentLogFileURL = url
-
-        // Ensure directory exists BEFORE opening POSIX fd
         let dir = url.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-
-        // Synchronous POSIX writer for crash-time logging — must open first
-        // so crash handler can write even if async writer hasn't started yet
         CrashLogWriter.open(path: url.path)
+        guard CrashLogWriter.fd >= 0 else { return }
+        currentLogFileURL = url
+        CrashLogWriter.writeSync("=== Druse session started at \(LogEntry.fileFormatterStatic.string(from: Date())) ===\n")
 
-        // Async writer for normal (buffered) logs
-        let writer = FileLogWriter(fileURL: url)
-        fileWriter = writer
-        Task { await writer.open() }
-
-        // Prune old logs on startup
+        // Never block a docking command on the number of previous CLI sessions.
         Task.detached(priority: .utility) {
-            LogSettings.pruneOldLogs()
+            guard let previous = LogSettings.previousSession(excluding: url),
+                  let summary = CrashReporter.crashSummary(in: previous) else { return }
+            await MainActor.run {
+                let log = ActivityLog.shared
+                guard log.currentLogFileURL == url else { return }
+                log.warn("Previous session crashed — check log file for details", category: .system)
+                log.debug(summary, category: .system)
+            }
         }
     }
 
     func stopFileLogging() {
-        CrashLogWriter.writeSync("\n=== Druse session ended cleanly at \(LogEntry.fileFormatterStatic.string(from: Date())) ===\n")
-        if let writer = fileWriter {
-            Task { await writer.close() }
+        flush()
+        fileQueue.sync {
+            CrashLogWriter.writeSync("\n=== Druse session ended cleanly at \(LogEntry.formatFileTimestamp(Date())) ===\n")
+            CrashLogWriter.close()
         }
-        CrashLogWriter.close()
-        fileWriter = nil
         currentLogFileURL = nil
     }
 
-    /// Call on app termination to mark a clean shutdown in the log.
     func shutdown() {
-        // Flush any pending entries synchronously
-        flush()
         stopFileLogging()
     }
 
@@ -457,10 +440,12 @@ final class ActivityLog {
             FileHandle.standardError.write(Data("[\(level.tag)] [\(category.rawValue)] \(message)\n".utf8))
         }
 
-        // Write-through: errors and warnings are always flushed immediately to survive crashes.
-        // Docking category is also write-through since crashes most often occur during GPU docking.
-        if level == .error || level == .warning || category == .dock {
-            CrashLogWriter.writeSync(entry.fileLine + "\n")
+        // Write-through serialized on fileQueue to avoid racing with flush()/close() on fd.
+        if currentLogFileURL != nil && entry.needsWriteThrough {
+            let line = entry.fileLine + "\n"
+            fileQueue.async {
+                CrashLogWriter.writeSync(line)
+            }
         }
     }
 
@@ -486,10 +471,11 @@ final class ActivityLog {
             entries.removeFirst(entries.count - maxEntries)
         }
 
-        // Write to file asynchronously
-        if let writer = fileWriter {
-            let lines = batch.map(\.fileLine)
-            Task { await writer.write(lines) }
+        if currentLogFileURL != nil {
+            fileQueue.async {
+                let lines = batch.filter { !$0.needsWriteThrough }.map(\.fileLine)
+                if !lines.isEmpty { CrashLogWriter.writeSync(lines.joined(separator: "\n") + "\n") }
+            }
         }
     }
 

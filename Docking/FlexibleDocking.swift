@@ -87,7 +87,12 @@ struct RotamerLibrary {
     /// Penrose backbone-dependent rotamer library (simplified).
     /// Returns allowed rotamers for standard amino acids.
     static func rotamers(for residueName: String) -> ResidueRotamers? {
-        switch residueName {
+        let normalized: String
+        switch residueName.trimmingCharacters(in: .whitespaces).uppercased() {
+        case "HID", "HIE", "HIP", "HSD", "HSE", "HSP": normalized = "HIS"
+        default: normalized = residueName.trimmingCharacters(in: .whitespaces).uppercased()
+        }
+        switch normalized {
         case "PHE":
             return ResidueRotamers(residueName: "PHE", chiAngles: [
                 ChiAngle(atomNames: ("N", "CA", "CB", "CG"), allowedAngles: [-177, -65, 62]),
@@ -185,136 +190,5 @@ struct RotamerLibrary {
     static func rotamerCount(for residueName: String) -> Int {
         guard let r = rotamers(for: residueName) else { return 1 }
         return r.chiAngles.reduce(1) { $0 * $1.allowedAngles.count }
-    }
-}
-
-/// Applies a rotamer state to a residue's sidechain atoms.
-struct RotamerApplicator {
-
-    /// Apply a specific rotamer state to sidechain atoms.
-    /// rotamerIndex encodes the combination of chi angles.
-    static func applyRotamer(
-        atoms: inout [Atom],
-        residueAtomIndices: [Int],
-        residueName: String,
-        rotamerIndex: Int
-    ) {
-        guard let rotDef = RotamerLibrary.rotamers(for: residueName) else { return }
-
-        // Decode rotamer index into per-chi-angle selections
-        var remaining = rotamerIndex
-        var selectedAngles: [Float] = []
-        for chi in rotDef.chiAngles.reversed() {
-            let n = chi.allowedAngles.count
-            guard n > 0 else { continue }
-            selectedAngles.insert(chi.allowedAngles[remaining % n], at: 0)
-            remaining /= n
-        }
-
-        // Apply each chi angle rotation
-        let atomsByName = Dictionary(uniqueKeysWithValues: residueAtomIndices.compactMap { idx -> (String, Int)? in
-            guard idx < atoms.count else { return nil }
-            return (atoms[idx].name, idx)
-        })
-
-        for (chiIdx, chi) in rotDef.chiAngles.enumerated() {
-            guard chiIdx < selectedAngles.count else { continue }
-            let targetAngle = selectedAngles[chiIdx] * Float.pi / 180.0
-
-            // Find the 4 atoms defining the dihedral
-            guard let idx2 = atomsByName[chi.atomNames.1],
-                  let idx3 = atomsByName[chi.atomNames.2]
-            else { continue }
-
-            let axis = simd_normalize(atoms[idx3].position - atoms[idx2].position)
-            let pivot = atoms[idx2].position
-
-            // Find atoms on the rotating side (downstream of bond 2-3)
-            let downstreamAtoms = findDownstreamAtoms(
-                from: idx3, excluding: idx2,
-                atoms: atoms, residueIndices: residueAtomIndices
-            )
-
-            // Compute current dihedral angle
-            if let idx1 = atomsByName[chi.atomNames.0],
-               let idx4 = atomsByName[chi.atomNames.3] {
-                let currentAngle = dihedralAngle(
-                    atoms[idx1].position, atoms[idx2].position,
-                    atoms[idx3].position, atoms[idx4].position
-                )
-                let delta = targetAngle - currentAngle
-
-                // Rotate downstream atoms
-                let rotation = simd_quatf(angle: delta, axis: axis)
-                for atomIdx in downstreamAtoms {
-                    let relative = atoms[atomIdx].position - pivot
-                    atoms[atomIdx].position = pivot + rotation.act(relative)
-                }
-            }
-        }
-    }
-
-    /// Find all atoms downstream of `from` excluding `excluding` within the residue.
-    private static func findDownstreamAtoms(
-        from startIdx: Int, excluding: Int,
-        atoms: [Atom], residueIndices: [Int]
-    ) -> [Int] {
-        // BFS through bonds within the residue
-        let residueSet = Set(residueIndices)
-        var visited = Set<Int>([excluding])
-        var queue = [startIdx]
-        var result: [Int] = []
-
-        while !queue.isEmpty {
-            let current = queue.removeFirst()
-            guard !visited.contains(current) else { continue }
-            visited.insert(current)
-            result.append(current)
-
-            // Find bonded neighbors within residue (distance-based)
-            for idx in residueIndices {
-                if !visited.contains(idx) && residueSet.contains(idx) {
-                    let d = simd_distance(atoms[current].position, atoms[idx].position)
-                    if d < 1.9 && d > 0.4 { // bond distance
-                        queue.append(idx)
-                    }
-                }
-            }
-        }
-
-        return result
-    }
-
-    /// Compute dihedral angle from 4 positions.
-    private static func dihedralAngle(
-        _ p1: SIMD3<Float>, _ p2: SIMD3<Float>,
-        _ p3: SIMD3<Float>, _ p4: SIMD3<Float>
-    ) -> Float {
-        let b1 = p2 - p1
-        let b2 = p3 - p2
-        let b3 = p4 - p3
-
-        let n1 = simd_cross(b1, b2)
-        let n2 = simd_cross(b2, b3)
-
-        let m1 = simd_cross(n1, simd_normalize(b2))
-
-        let x = simd_dot(n1, n2)
-        let y = simd_dot(m1, n2)
-
-        return atan2(y, x)
-    }
-}
-
-// MARK: - Extended DockPose for Flexible Docking
-
-/// A flexible docking pose includes both ligand pose and sidechain rotamer states.
-struct FlexibleDockPose: Sendable {
-    var ligandPose: DockPoseSwift
-    var rotamerStates: [Int]  // one rotamer index per flexible residue
-
-    /// Total degrees of freedom = ligand DOF + sum of chi angles
-    var totalDOF: Int {
-        7 + ligandPose.torsions.count + rotamerStates.count
     }
 }

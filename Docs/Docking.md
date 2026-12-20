@@ -4,7 +4,7 @@ Druse runs its whole pose search on the GPU: four search engines (Metropolis ite
 
 Contents: [Prerequisites](#prerequisites) · [Worked example](#worked-example) · [Search presets](#search-presets) · [Search methods](#search-methods) · [GA / Metropolis ILS](#ga--metropolis-iterated-local-search) · [Local search](#local-search) · [Replica exchange](#replica-exchange-monte-carlo) · [Fragment docking](#fragment-based-docking) · [Flexible side chains](#flexible-side-chain-docking) · [Diffusion](#diffusion-guided-docking-beta) · [Grid maps](#grid-map-generation) · [Pharmacophore constraints](#pharmacophore-constraints) · [Auto-tuning](#auto-tuning) · [Batch docking](#batch-docking) · [Output selection](#output-selection) · [Settings reference](#settings-reference)
 
-![Docking step](../img/docking.png)
+![Doxepin docked in 3RZE](../img/doxepin_docking.png)
 
 ## Prerequisites
 
@@ -92,11 +92,13 @@ dock config budget
 
 `search=auto` resolves at launch from the number of torsions the engine actually optimizes: more than 10 → `fragment`, more than 6 → `remc`, otherwise `ga`. The choice is written to the activity log.
 
-`search=diffusion` requires DruseAF scoring. The console and the Docking step both promote `scoring` to `druseaf` automatically and say so.
+The experimental `search=diffusion` uses legacy DruseAF weights. To use DrusML1, choose a Vina search such as `search=remc`, keep the receptor rigid and enable explicit rescoring. See [DrusML1 settings](Scoring.md#drusml1).
 
 ## GA / Metropolis iterated local search
 
-The default engine runs `numRuns` independent restarts. Each restart seeds a fresh population, then iterates `generationsPerRun` Monte Carlo steps. The per-step GPU pipeline is: perturb → score → (periodically) gradient local search → Metropolis accept/reject, with a separate per-pose "best so far" buffer that only ever improves.
+The default genetic algorithm runs `numRuns` independent restarts. Each restart seeds a fresh population and evolves it for `generationsPerRun` steps. Metal proposes offspring, refines them when local search is scheduled, scores the poses and applies Metropolis acceptance. A separate buffer tracks each walker's best pose.
+
+With Vina or Drusina and a rigid receptor, Metal can process several restarts together. Each population retains its own rankings, parents, random seed and generation numbers. The GPU shares the scoring and local search dispatches across the populations. Progress counts the generations completed across all runs, and the live view shows the best pose in the current batch. The search budget stays the same.
 
 **Population seeding** (`initializePopulation` in `DockingGA.metal`). Each restart draws a new `runSeed`, so the trajectories are genuinely independent.
 
@@ -207,7 +209,7 @@ flex clear
 
 `search=diffusion` generates poses by reverse diffusion from noise, steered by per-atom attention gradients from the DruseAF network (`DiffusionDockingEngine.swift`, `DiffusionDocking.metal`). It is marked **BETA** in the Docking step because the DruseAF model was trained for affinity prediction, not denoising: the gradients are heuristic and pose quality is currently poor. Use `ga` or `fragment` for production work.
 
-- Requires DruseAF scoring and loaded DruseAF weights; `scoring` is promoted to `druseaf` automatically.
+- Druse selects its legacy DruseAF model for diffusion. The model weights must be available.
 - `diffusion-steps` (default 50) denoising steps run from *T−1* down to 0.
 - `diffusion-schedule` selects the variance schedule: `cosine` (default, with the usual 0.008 offset so β₀ is non-zero), `linear` (β from 1e-4 to 0.02) or `quadratic` (same endpoints, quadratic ramp). σ_t = sqrt(1 − ᾱ_t).
 - Per step, the noise levels applied are σ_t for translation, 0.3 σ_t for rotation and π σ_t for torsions.
@@ -232,7 +234,7 @@ Before any search, the receptor is baked into half-precision grid maps on the GP
 
 | Kernel | Map | Definition |
 |---|---|---|
-| `computeVinaAffinityMaps` | One affinity map per ligand XS type actually present | Full Vina pairwise potential summed over protein atoms within 8 Å, clamped to ±100. This is what the search scores against. |
+| `computeVinaAffinityMaps` | One affinity map per ligand XS type actually present | Full Vina pairwise potential summed over protein atoms within 8 Å, clamped to [−100, 10 000]. The GPU processes up to eight types at a time, preserving summation order for every map. |
 | `computeReceptorGrids` | Steric | `wGauss1·exp(−(d/0.5)²) + wGauss2·exp(−((d−3)/2)²) + wRepulsion·d²` for d < 0, with d = distance − (R_protein + R_probe), R_probe = 1.5 Å |
 | `computeReceptorGrids` | Hydrophobic | Hydrophobic protein atoms only; 1.0 below d = 0.5, 0 above d = 1.5, linear between, weighted by `wHydrophobic` |
 | `computeReceptorGrids` | H-bond | Donor/acceptor protein atoms only; 1.0 below d = −0.7, 0 above d = 0, linear between, weighted by `wHBond` |
@@ -348,13 +350,15 @@ With rigid-receptor Vina scoring and explicit reranking enabled, Metal scores th
 
 **Explicit rerank** — `rerank-clusters` (0–100, default 12; 0 = off), `rerank-variants` (1–32, default 4), `rerank-steps` (0–200, default 20).
 
-**MMFF94 ligand strain** — `strain` (default on; not applied with `scoring=vina`), `strain-threshold` (0–100 kcal/mol, default 6), `strain-weight` (0–10, default 0.5). See [Scoring.md](Scoring.md).
+**MMFF94 ligand strain** — `strain` (on by default, skipped for Vina and DrusML1), `strain-threshold` (0–100 kcal/mol, default 6), `strain-weight` (0–10, default 0.5). See [Scoring.md](Scoring.md).
 
 **Fragment search** — `fragment-beam` (1–1024, default 32), `fragment-anchors` (1–8192, default 256), `fragment-prune` (0–100 kcal/mol, default 10), `fragment-torsions` (1–360, default 36), `fragment-scaffold` (SMARTS or `auto`).
 
 **Replica exchange** — `remc-replicas` (2–64, default 8), `remc-tmin` (default 0.6 kcal/mol), `remc-tmax` (default 4.0 kcal/mol), `remc-swap` (1–1000, default 5), `remc-steps` (1–100 000, default 200).
 
 **Diffusion** — `diffusion-steps` (1–1000, default 50), `diffusion-schedule` (`linear`/`cosine`/`quadratic`, default cosine), `diffusion-guidance` (0–10, default 1.0), `diffusion-refine` (0–1000, default 30).
+
+**Pocket relaxation** — Choose Metal, OpenMM or Off in **Post-docking Refinement** or use `dock set pocket-refine=metal|openmm|off`. Metal is the default for single-ligand docking. Druse relaxes the receptor around each of the top three poses and shows the relaxed receptor for the leading pose. The ligand coordinates and ranking stay fixed during this step. See [Scoring.md](Scoring.md#pocket-minimization).
 
 **GFN2-xTB refinement** — `gfn2`, `gfn2-top`, `gfn2-solvation`, `gfn2-level`, `gfn2-steps`, `gfn2-blend`, `gfn2-update`, `gfn2-restraint`, `gfn2-max-rmsd`. See [Scoring.md](Scoring.md).
 

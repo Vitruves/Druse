@@ -13,6 +13,13 @@ struct LeadOptComparisonView: View {
     private let referenceColor = Color.secondary
     private let analogColor = DS.Color.accent
 
+    @State private var liveADMET: ADMETPredictor.ADMETResult? = nil
+    @State private var isLoadingADMET = false
+
+    private var effectiveADMET: ADMETPredictor.ADMETResult? {
+        liveADMET ?? analog.admet
+    }
+
     var body: some View {
         DSSheetScaffold(
             title: "Lead Optimization Comparison",
@@ -29,9 +36,25 @@ struct LeadOptComparisonView: View {
                 .padding(.bottom, DS.Space.xl)
             }
         } footer: {
-            Button("Done") { viewModel.leadOpt.showComparison = false }
-                .buttonStyle(DSPrimaryButtonStyle(fullWidth: false))
-                .keyboardShortcut(.defaultAction)
+            if let idx = viewModel.leadOpt.analogs.firstIndex(where: { $0.id == analog.id }), analog.canRedock {
+                Button {
+                    viewModel.leadOpt.showComparison = false
+                    viewModel.openAnalogInDockSetup(at: idx, poseIndex: viewModel.leadOpt.activeAnalogPoseIndex)
+                } label: {
+                    Label(analog.status == .docked ? "Redock Best Pose in Dock…" : "Send to Dock Setup…",
+                          systemImage: "arrow.down.right.and.arrow.up.left")
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            DSDoneButton(shortcut: .defaultAction) { viewModel.leadOpt.showComparison = false }
+        }
+        .task(id: analog.id) {
+            if analog.admet == nil, viewModel.admetPredictor.isAvailable,
+               let idx = viewModel.leadOpt.analogs.firstIndex(where: { $0.id == analog.id }) {
+                isLoadingADMET = true
+                liveADMET = await viewModel.analogADMET(at: idx)
+                isLoadingADMET = false
+            }
         }
     }
 
@@ -42,20 +65,30 @@ struct LeadOptComparisonView: View {
         let refScore = reference.referenceScore
         let anaScore = analog.bestScore
         VStack(alignment: .leading, spacing: DS.Space.m) {
-            DSSectionHeader(method.isAffinityScore ? "Docking Affinity" : "Docking Energy") {
-                if let refScore, let anaScore {
-                    deltaTag(anaScore, reference: refScore)
+            DSSectionHeader(method == .drusML1 ? "Predicted interaction" : "Docking Energy") {
+                HStack(spacing: DS.Space.s) {
+                    if let rmsd = analog.coreRMSD {
+                        let tone: DSTone = rmsd <= 1.0 ? .success : rmsd <= 2.0 ? .neutral : .warning
+                        DSTag(String(format: "Core RMSD %.2f Å", rmsd), tone: tone, monospaced: true)
+                            .help(analog.matchedCoreAtoms.map { "Matched \($0) MCS core atoms against reference pose" } ?? "MCS core RMSD against reference pose")
+                    }
+                    if let refScore, let anaScore {
+                        deltaTag(anaScore, reference: refScore)
+                    }
                 }
             }
             HStack(spacing: DS.Space.m) {
-                compoundColumn(role: "Reference", name: reference.referenceName, score: refScore, tone: .neutral, dot: referenceColor)
+                compoundColumn(role: reference.referenceIsTopPose ? "Best pose #1" : "Reference", name: reference.referenceName, score: refScore, tone: .neutral, dot: referenceColor)
                 Image(systemName: "arrow.right")
                     .font(DS.Font.sectionTitle)
                     .foregroundStyle(.tertiary)
                 compoundColumn(role: "Analog", name: analog.name, score: anaScore, tone: analogTone(anaScore, ref: refScore), dot: analogColor)
             }
-            if anaScore == nil {
-                PanelHint(text: "This analog has not been docked yet. Use Dock All Analogs to score it.", icon: "info.circle")
+            if anaScore != nil {
+                PanelHint(text: "\(method.shortLabel) · Best analog pose from a reduced search. Δ is the analog score minus the reference score.",
+                          icon: "info.circle")
+            } else {
+                PanelHint(text: "This analog has not been docked yet. Choose it in the Ligand Database to redock it.", icon: "info.circle")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -231,6 +264,9 @@ struct LeadOptComparisonView: View {
             ("RotBonds", "\(ref.rotatableBonds)", "\(ana.rotatableBonds)",
              Float(ana.rotatableBonds - ref.rotatableBonds),
              String(format: "%+d", ana.rotatableBonds - ref.rotatableBonds)),
+            ("Fsp³", String(format: "%.2f", ref.fractionCSP3), String(format: "%.2f", ana.fractionCSP3),
+             ana.fractionCSP3 - ref.fractionCSP3,
+             String(format: "%+.2f", ana.fractionCSP3 - ref.fractionCSP3)),
         ]
 
         Grid(alignment: .trailing, horizontalSpacing: DS.Space.l, verticalSpacing: DS.Space.s) {
@@ -277,8 +313,23 @@ struct LeadOptComparisonView: View {
     @ViewBuilder
     private var admetComparison: some View {
         VStack(alignment: .leading, spacing: DS.Space.m) {
-            DSSectionHeader("ADMET Profile")
-            if let admet = analog.admet {
+            DSSectionHeader("ADMET & Med-Chem Profile")
+            if let mc = analog.medChem {
+                Grid(alignment: .leading, horizontalSpacing: DS.Space.l, verticalSpacing: DS.Space.s) {
+                    admetRow("QED (Bickerton)", String(format: "%.2f", mc.qed), mc.qed >= 0.5)
+                    admetRow("SA Score (1–10)", String(format: "%.1f", mc.saScore), mc.saScore <= 4.5)
+                    admetRow("PAINS alerts", mc.painsCount == 0 ? "None" : "\(mc.painsCount)", mc.painsCount == 0)
+                    admetRow("Brenk alerts", mc.brenkCount == 0 ? "None" : "\(mc.brenkCount)", mc.brenkCount == 0)
+                    if let stateLabel = analog.dockedStateLabel {
+                        admetRow("Docked state", stateLabel, true)
+                    }
+                }
+                if mc.hasStructuralAlerts {
+                    PanelHint(text: "Alerts: \((mc.painsNames + mc.brenkNames).prefix(4).joined(separator: ", "))",
+                              icon: "exclamationmark.triangle", color: DS.Color.warning)
+                }
+            }
+            if let admet = effectiveADMET {
                 Grid(alignment: .leading, horizontalSpacing: DS.Space.l, verticalSpacing: DS.Space.s) {
                     admetRow("Lipinski", admet.lipinski ? "Pass" : "Fail", admet.lipinski)
                     admetRow("Veber", admet.veber ? "Pass" : "Fail", admet.veber)
@@ -299,9 +350,16 @@ struct LeadOptComparisonView: View {
                     }
                     admetRow("Drug-likeness", String(format: "%.0f%%", admet.drugLikeness * 100), admet.drugLikeness > 0.5)
                 }
+            } else if isLoadingADMET {
+                HStack(spacing: DS.Space.s) {
+                    ProgressView().controlSize(.small)
+                    Text("Predicting ADMET profile…")
+                        .font(DS.Font.secondary)
+                        .foregroundStyle(.secondary)
+                }
             } else {
                 PanelHint(
-                    text: "ADMET data not available. Enable the hERG or CYP filters during generation, or dock first.",
+                    text: "ADMET models are not loaded in this session.",
                     icon: "info.circle"
                 )
             }

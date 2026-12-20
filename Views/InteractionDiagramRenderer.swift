@@ -41,13 +41,75 @@ struct DiagramMolecule: Sendable {
     let positions: [CGPoint]
     let bonds: [DiagramBond]
     let atomicNums: [Int]
-    let formalCharges: [Int]
-    /// Implicit hydrogens drawn next to heteroatom labels ("OH", "NH₂").
-    let hydrogens: [Int]
+    let neighbors: [[Int]]
+    let labels: [AtomLabel?]
     /// Every 5/6-membered ring: places the inner line of ring double bonds.
     let rings: [[Int]]
     /// Aromatic rings, drawn with an inscribed circle.
     let aromaticRings: [[Int]]
+
+    /// Measured once, shared by drawing, hit-testing and distance placement.
+    struct AtomLabel: Sendable {
+        let text: String
+        let textCenter: CGPoint
+        let charge: String
+        let chargeCenter: CGPoint
+        let bounds: CGRect
+
+        init(at p: CGPoint, atomicNum: Int, hydrogens: Int, formalCharge: Int, onLeft: Bool) {
+            let symbol = elementSymbol(atomicNum)
+            let h = hydrogens > 0 ? "H" + (hydrogens > 1 ? subscriptDigits(hydrogens) : "") : ""
+            text = onLeft ? h + symbol : symbol + h
+            let size = DiagramFont.atom.measure(text)
+            let direction: CGFloat = onLeft ? -1 : 1
+            let dx = (size.width - DiagramFont.atom.measure(symbol).width) / 2
+            textCenter = CGPoint(x: p.x + direction * dx, y: p.y)
+            var box = rect(around: textCenter, size: size)
+            if formalCharge != 0 {
+                let magnitude = formalCharge.magnitude > 1 ? String(formalCharge.magnitude) : ""
+                charge = magnitude + (formalCharge > 0 ? "+" : "−")
+                let chargeSize = DiagramFont.charge.measure(charge)
+                let edge = onLeft ? box.minX : box.maxX
+                chargeCenter = CGPoint(x: edge + direction * (1 + chargeSize.width / 2), y: p.y - size.height * 0.32)
+                box = box.union(rect(around: chargeCenter, size: chargeSize))
+            } else {
+                charge = ""
+                chargeCenter = p
+            }
+            bounds = box.insetBy(dx: -3, dy: -1)
+        }
+    }
+
+    init(positions: [CGPoint], bonds: [DiagramBond], atomicNums: [Int], formalCharges: [Int],
+         hydrogens: [Int], rings: [[Int]], aromaticRings: [[Int]]) {
+        self.positions = positions
+        self.bonds = bonds
+        self.atomicNums = atomicNums
+        self.rings = rings
+        self.aromaticRings = aromaticRings
+        var adjacent = [[Int]](repeating: [], count: positions.count)
+        for bond in bonds where positions.indices.contains(bond.a) && positions.indices.contains(bond.b) {
+            adjacent[bond.a].append(bond.b)
+            adjacent[bond.b].append(bond.a)
+        }
+        neighbors = adjacent
+        labels = positions.indices.map { i in
+            guard atomicNums[i] != 6 || formalCharges[i] != 0 else { return nil }
+            let p = positions[i]
+            let dx = adjacent[i].reduce(CGFloat.zero) { $0 + positions[$1].x - p.x }
+            return AtomLabel(at: p, atomicNum: atomicNums[i], hydrogens: hydrogens[i],
+                             formalCharge: formalCharges[i], onLeft: dx > CGFloat(adjacent[i].count))
+        }
+    }
+
+    func bounds(at i: Int, highlighted: Bool) -> CGRect {
+        if let label = labels[i] {
+            return highlighted ? label.bounds.insetBy(dx: -2, dy: -2) : label.bounds
+        }
+        let size: CGFloat = highlighted ? 16 : 10
+        return rect(around: positions[i], size: CGSize(width: size, height: size))
+    }
+
 }
 
 struct DiagramScene: Sendable {
@@ -61,9 +123,9 @@ struct DiagramScene: Sendable {
     let bounds: CGRect
 
     enum ResidueKind: Sendable {
-        /// Residue label with its side chain drawn toward the ligand.
+        /// Residue label with the contacting side chain and backbone groups drawn from it.
         case sideChain
-        /// Residue label only (backbone or hydrophobic contacts, non-standard residues).
+        /// Residue label only (hydrophobic contacts, non-standard residues, waters).
         case label
         /// Metal ion, drawn as a sphere with its element symbol.
         case metal(symbol: String)
@@ -76,12 +138,24 @@ struct DiagramScene: Sendable {
         let labelSize: CGSize
         let kind: ResidueKind
         let residueClass: DiagramResidueClass
+        /// The atoms drawn from the label: side chain and/or contacting backbone groups.
         let sideChain: DiagramMolecule?
+        /// Side chain atoms bonded to Cα, which the label stands for and covers.
+        let backboneLinks: [BackboneLink]
+        let chainBreaks: [ChainBreak]
         /// Side chain atom index → type of the contact it makes (highlight ring).
         let contactAtoms: [Int: MolecularInteraction.InteractionType]
-        let backboneTags: [BackboneTag]
         /// Every interaction of this residue, including those not drawn as lines.
         let interactions: [MolecularInteraction]
+
+        var closestDistance: Float { interactions.map(\.distance).min() ?? .infinity }
+
+        func matches(_ query: String) -> Bool {
+            let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.isEmpty || key.displayLabel(withChain: true).localizedCaseInsensitiveContains(text)
+                || "\(key.name) \(key.seq) \(key.chain)".localizedCaseInsensitiveContains(text)
+                || interactions.contains { $0.type.label.localizedCaseInsensitiveContains(text) }
+        }
 
         var bubbleRect: CGRect {
             CGRect(x: center.x - labelSize.width / 2, y: center.y - labelSize.height / 2,
@@ -90,15 +164,24 @@ struct DiagramScene: Sendable {
 
         func contains(_ p: CGPoint) -> Bool {
             if bubbleRect.insetBy(dx: -4, dy: -4).contains(p) { return true }
-            return sideChain?.positions.contains { hypot($0.x - p.x, $0.y - p.y) < 12 } ?? false
+            guard let sc = sideChain else { return false }
+            return sc.positions.indices.contains {
+                sc.bounds(at: $0, highlighted: contactAtoms[$0] != nil).insetBy(dx: -5, dy: -5).contains(p)
+            }
         }
     }
 
-    /// Backbone atom (amide N, carbonyl O) attached to a residue label.
-    struct BackboneTag: Sendable {
-        let edge: CGPoint
-        let position: CGPoint
-        let atomicNum: Int
+    /// The bond from Cα to a side chain atom, drawn from `origin` under the label.
+    struct BackboneLink: Sendable {
+        let atom: Int
+        let origin: CGPoint
+    }
+
+    /// A bond leaving the residue (peptide bond, disulfide): a stub from a side
+    /// chain atom to `end`, cut there by a wavy line.
+    struct ChainBreak: Sendable {
+        let atom: Int
+        let end: CGPoint
     }
 
     struct Line: Sendable {
@@ -115,24 +198,30 @@ struct DiagramScene: Sendable {
         let toCentroid: Bool
     }
 
-    /// LigPlot-style "eyelash": an arc with teeth facing the contact partner.
+    /// LigPlot-style "eyelash": a circular arc with spokes radiating away from
+    /// its centre, toward the contact partner. Eyelashes of several residues
+    /// around the same ligand ring share its circle and spoke positions.
     struct HydrophobicMark: Sendable {
-        let baseline: CGPoint
-        let normal: CGPoint
-        let span: CGFloat
+        let center: CGPoint
+        let radius: CGFloat
+        /// Direction of the middle spoke from the centre, in radians.
+        let angle: CGFloat
+        /// Angle from the middle spoke to the outermost one.
+        let halfSpan: CGFloat
+        /// Spokes on each side of the middle one.
+        let sideSpokes: Int
         let residue: Int
         /// Where the dashed connector from this mark's tip ends (nil: no connector).
         let connectorEnd: CGPoint?
 
-        static let toothLength: CGFloat = 6
-        var bulge: CGFloat { max(4, span * 0.12) }
-        var tip: CGPoint {
-            let d = bulge + Self.toothLength
-            return CGPoint(x: baseline.x + normal.x * d, y: baseline.y + normal.y * d)
+        static let spokeLength: CGFloat = 4.6
+        func point(at angle: CGFloat, radius: CGFloat) -> CGPoint {
+            CGPoint(x: center.x + cos(angle) * radius, y: center.y + sin(angle) * radius)
         }
+        var tip: CGPoint { point(at: angle, radius: radius + Self.spokeLength) }
         var boundingRect: CGRect {
-            let r = span / 2 + Self.toothLength
-            return CGRect(x: baseline.x - r, y: baseline.y - r, width: r * 2, height: r * 2)
+            let ends = [-1, 0, 1].map { point(at: angle + halfSpan * $0, radius: radius + Self.spokeLength) }
+            return ends.reduce(CGRect.null) { $0.union(CGRect(origin: $1, size: .zero)) }.insetBy(dx: -3, dy: -3)
         }
     }
 
@@ -167,7 +256,10 @@ private let kDiagramHydroAllowed: [String: Set<String>] = [
     "ARG": ["CB", "CG"],
     "LYS": ["CB", "CG", "CD"],
 ]
-private let kBackboneAtoms: Set<String> = ["N", "CA", "C", "O", "OXT"]
+/// Visible length of a directional contact: a few dashes on each side of its distance.
+private let kContactGap: CGFloat = 36
+/// Distance from a hydrophobic contact group to the label facing it: room for both eyelashes.
+private let kHydrophobicGap: CGFloat = 36
 private let kMetalAtomicNums: Set<Int> = [3, 11, 12, 19, 20, 25, 26, 27, 28, 29, 30]
 
 /// Drawing precedence when one atom pair carries several types.
@@ -191,14 +283,18 @@ func alignDepiction(
     bonds: [Bond]
 ) -> RDKitBridge.Coords2D? {
     let n = atoms.count
-    guard coords.positions.count == n, coords.bonds.count == bonds.count else { return nil }
+    guard n > 0, coords.positions.count == n, coords.atomicNums.count == n,
+          coords.isAromatic.count == n, coords.bonds.count == bonds.count else { return nil }
     let ligandElement = atoms.map { $0.element.rawValue }
     var depictionAdj = Array(repeating: Set<Int>(), count: n)
-    for (a, b, _) in coords.bonds where a < n && b < n {
+    for (a, b, _) in coords.bonds {
+        guard atoms.indices.contains(a), atoms.indices.contains(b), a != b else { return nil }
         depictionAdj[a].insert(b); depictionAdj[b].insert(a)
     }
     var ligandAdj = Array(repeating: Set<Int>(), count: n)
-    for bond in bonds where bond.atomIndex1 < n && bond.atomIndex2 < n {
+    for bond in bonds {
+        guard atoms.indices.contains(bond.atomIndex1), atoms.indices.contains(bond.atomIndex2),
+              bond.atomIndex1 != bond.atomIndex2 else { return nil }
         ligandAdj[bond.atomIndex1].insert(bond.atomIndex2); ligandAdj[bond.atomIndex2].insert(bond.atomIndex1)
     }
 
@@ -258,6 +354,17 @@ func alignDepiction(
     )
 }
 
+/// 2D depiction of a ligand indexed like its heavy atoms, or nil when RDKit cannot lay it
+/// out. A recorded SMILES may describe an earlier chemical form: the atom graph is tried next.
+func ligandDepiction(smiles: String?, atoms: [Atom], bonds: [Bond]) -> RDKitBridge.Coords2D? {
+    func aligned(_ smiles: String?) -> RDKitBridge.Coords2D? {
+        guard let smiles, !smiles.isEmpty,
+              let depiction = RDKitBridge.compute2DCoords(smiles: smiles) else { return nil }
+        return alignDepiction(depiction, toHeavyAtoms: atoms, bonds: bonds)
+    }
+    return aligned(smiles) ?? aligned(RDKitBridge.atomsBondsToSMILES(atoms: atoms, bonds: bonds))
+}
+
 /// Implicit hydrogens on N, O and S from the default valence, bond orders and
 /// formal charge (other elements are drawn without hydrogens).
 private func implicitHydrogens(atomicNum: Int, bondOrderSum: Int, charge: Int) -> Int {
@@ -269,32 +376,57 @@ private func implicitHydrogens(atomicNum: Int, bondOrderSum: Int, charge: Int) -
     }
 }
 
-/// Hydrogens and formal charge of side chain heteroatoms by protonation state.
-/// Plain "HIS" carries no tautomer information, so neither ring N gets an H.
-private func sideChainProtonation(residue: String, atom: String) -> (hydrogens: Int, charge: Int) {
-    switch (residue, atom) {
-    case ("SER", "OG"), ("THR", "OG1"), ("TYR", "OH"), ("CYS", "SG"),
-         ("ASH", "OD2"), ("GLH", "OE2"), ("ARG", "NE"), ("TRP", "NE1"),
-         ("HID", "ND1"), ("HSD", "ND1"), ("HIE", "NE2"), ("HSE", "NE2"),
-         ("HIP", "ND1"), ("HSP", "ND1"):
-        return (1, 0)
-    case ("ASP", "OD2"), ("GLU", "OE2"):
-        return (0, -1)
-    case ("LYS", "NZ"):
-        return (3, 1)
-    case ("ARG", "NH1"), ("HIP", "NE2"), ("HSP", "NE2"):
-        return (atom == "NH1" ? 2 : 1, 1)
-    case ("LYN", "NZ"), ("ARG", "NH2"), ("ASN", "ND2"), ("GLN", "NE2"):
-        return (2, 0)
-    default:
-        return (0, 0)
+/// Formal charges that fit the depiction's bond orders. RDKit draws nitro groups, N-oxides
+/// and azides charge-separated whatever charges the ligand was read with: an N or O with
+/// more bonds than its recorded charge allows is the cation, and each charge so added is
+/// balanced on a terminal neighbour that would otherwise be drawn with a hydrogen.
+private func chargesFittingDepiction(recorded: [Int], atomicNums: [Int], bonds: [(Int, Int, Int)],
+                                     bondOrderSum: [Int]) -> [Int] {
+    var charges = recorded
+    var neighbors = Array(repeating: [Int](), count: recorded.count)
+    for (a, b, _) in bonds { neighbors[a].append(b); neighbors[b].append(a) }
+    /// Valence the atom has left for hydrogens; negative when it has too many bonds.
+    func spare(_ i: Int) -> Int? {
+        switch atomicNums[i] {
+        case 7: 3 + charges[i] - bondOrderSum[i]
+        case 8: 2 + charges[i] - bondOrderSum[i]
+        default: nil
+        }
     }
+    for i in recorded.indices {
+        guard let missing = spare(i), missing < 0 else { continue }
+        charges[i] -= missing
+        var unbalanced = -missing
+        for nb in neighbors[i].sorted(by: { bondOrderSum[$0] < bondOrderSum[$1] }) where unbalanced > 0 {
+            guard neighbors[nb].count == 1, let free = spare(nb), free > 0 else { continue }
+            charges[nb] -= 1
+            unbalanced -= 1
+        }
+    }
+    return charges
 }
 
-private func centroid(_ points: [CGPoint]) -> CGPoint {
-    guard !points.isEmpty else { return .zero }
-    let n = CGFloat(points.count)
-    return CGPoint(x: points.map(\.x).reduce(0, +) / n, y: points.map(\.y).reduce(0, +) / n)
+/// Heavy atom a hydrogen is bonded to by its PDB name: "H", the atom's locator (its name
+/// without the element letter) and an index where the atom carries several — HH on OH,
+/// HE2 on NE2, HZ1 on NZ, HB3 on CB; H, HN and H1–H3 on the backbone N.
+private func hydrogenParent(_ hydrogen: String, among heavyAtoms: some Collection<String>) -> String? {
+    var name = Substring(hydrogen.trimmingCharacters(in: .whitespaces))
+    // Old-style names lead with the index: 1HB is HB1.
+    if let index = name.first, index.isNumber { name = name.dropFirst() + String(index) }
+    guard name.first == "H" else { return nil }
+    let locator = name.dropFirst()
+    if locator.isEmpty || locator == "N" || (locator.count == 1 && locator.allSatisfy(\.isNumber)) {
+        return heavyAtoms.contains("N") ? "N" : nil
+    }
+    func atom(at locator: Substring) -> String? { heavyAtoms.first { $0.count > 1 && $0.dropFirst() == locator } }
+    return atom(at: locator) ?? (locator.last?.isNumber == true ? atom(at: locator.dropLast()) : nil)
+}
+
+/// Text and pill size of a contact's distance.
+private func distancePill(_ distance: Float) -> (text: String, size: CGSize) {
+    let text = String(format: "%.1f Å", distance)
+    let size = DiagramFont.distance.measure(text)
+    return (text, CGSize(width: ceil(size.width) + 8, height: ceil(size.height) + 3))
 }
 
 private func centroid3(_ points: [SIMD3<Float>]) -> SIMD3<Float>? {
@@ -306,22 +438,23 @@ private func rect(around p: CGPoint, size: CGSize) -> CGRect {
     CGRect(x: p.x - size.width / 2, y: p.y - size.height / 2, width: size.width, height: size.height)
 }
 
-/// Compute a complete diagram scene. Pure function, safe off the main thread.
-/// - Parameter aligned: the depiction's atom order matches `ligandAtoms` (see
-///   `alignDepiction`); only then are formal charges and 3D positions trusted.
+/// Only an aligned depiction can use the atom indices of the detected contacts.
+/// `proteinAtoms` are the heavy atoms the contacts index into; `proteinHydrogens`
+/// are the receptor's hydrogens, which set the protonation state residues are drawn in.
 func buildDiagramScene(
     coords: RDKitBridge.Coords2D,
-    aligned: Bool,
     interactions: [MolecularInteraction],
     ligandAtoms: [Atom],
-    proteinAtoms: [Atom]
+    proteinAtoms: [Atom],
+    proteinHydrogens: [Atom] = []
 ) -> DiagramScene? {
     let n = coords.positions.count
     guard n > 0, coords.atomicNums.count == n, coords.isAromatic.count == n else { return nil }
-    let useLigand3D = aligned && ligandAtoms.count >= n
+    guard ligandAtoms.count == n,
+          coords.positions.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return nil }
 
     // --- Ligand: normalize RDKit coordinates to the shared bond length ---
-    let validBonds = coords.bonds.filter { $0.0 < n && $0.1 < n }
+    let validBonds = coords.bonds.filter { ligandAtoms.indices.contains($0.0) && ligandAtoms.indices.contains($0.1) }
     let bondLengths = validBonds
         .map { hypot(coords.positions[$0.0].x - coords.positions[$0.1].x,
                      coords.positions[$0.0].y - coords.positions[$0.1].y) }
@@ -337,45 +470,46 @@ func buildDiagramScene(
     }
     let ligandCenter = centroid(positions)
 
-    let aromaticRings = detectAromaticRings(bonds: validBonds, atomCount: n, isAromatic: coords.isAromatic)
     let allRings = detectAromaticRings(bonds: validBonds, atomCount: n,
                                        isAromatic: Array(repeating: true, count: n))
+    let aromaticRings = allRings.filter { ring in ring.allSatisfy { coords.isAromatic[$0] } }
     var bondOrderSum = Array(repeating: 0, count: n)
     for (a, b, order) in validBonds { bondOrderSum[a] += order; bondOrderSum[b] += order }
-    let charges = (0..<n).map { useLigand3D ? ligandAtoms[$0].formalCharge : 0 }
+    let charges = chargesFittingDepiction(recorded: ligandAtoms.map(\.formalCharge), atomicNums: coords.atomicNums,
+                                          bonds: validBonds, bondOrderSum: bondOrderSum)
+    let ligandHydrogens = (0..<n).map {
+        implicitHydrogens(atomicNum: coords.atomicNums[$0], bondOrderSum: bondOrderSum[$0], charge: charges[$0])
+    }
     let ligand = DiagramMolecule(
         positions: positions,
         bonds: validBonds.map { DiagramBond(a: $0.0, b: $0.1, order: $0.2,
                                             isAromatic: coords.isAromatic[$0.0] && coords.isAromatic[$0.1]) },
         atomicNums: coords.atomicNums,
         formalCharges: charges,
-        hydrogens: (0..<n).map { implicitHydrogens(atomicNum: coords.atomicNums[$0],
-                                                   bondOrderSum: bondOrderSum[$0], charge: charges[$0]) },
+        hydrogens: ligandHydrogens,
         rings: allRings,
         aromaticRings: aromaticRings)
 
     let ring2D = aromaticRings.map { centroid($0.map { positions[$0] }) }
     let ring3D: [SIMD3<Float>?] = aromaticRings.map { ring in
-        useLigand3D ? centroid3(ring.map { ligandAtoms[$0].position }) : nil
+        centroid3(ring.map { ligandAtoms[$0].position })
     }
 
     /// Ligand end of a contact: the atom itself, or a ring centroid when the
     /// detector reported one (matched in 3D; π types fall back to the atom's ring).
     func ligandContact(_ ixn: MolecularInteraction) -> (point: CGPoint, centroid: Bool)? {
         let idx = ixn.ligandAtomIndex
-        guard idx < n else { return nil }
-        if useLigand3D {
-            if simd_distance(ligandAtoms[idx].position, ixn.ligandPosition) < 0.3 {
-                return (positions[idx], false)
-            }
-            var best: (index: Int, distance: Float)?
-            for (r, c) in ring3D.enumerated() {
-                guard let c else { continue }
-                let d = simd_distance(c, ixn.ligandPosition)
-                if d < (best?.distance ?? 0.6) { best = (r, d) }
-            }
-            if let best { return (ring2D[best.index], true) }
+        guard ligandAtoms.indices.contains(idx) else { return nil }
+        if simd_distance(ligandAtoms[idx].position, ixn.ligandPosition) < 0.3 {
+            return (positions[idx], false)
         }
+        var best: (index: Int, distance: Float)?
+        for (r, c) in ring3D.enumerated() {
+            guard let c else { continue }
+            let d = simd_distance(c, ixn.ligandPosition)
+            if d < (best?.distance ?? 0.6) { best = (r, d) }
+        }
+        if let best { return (ring2D[best.index], true) }
         if kPiTypes.contains(ixn.type), let r = aromaticRings.firstIndex(where: { $0.contains(idx) }) {
             return (ring2D[r], true)
         }
@@ -386,7 +520,8 @@ func buildDiagramScene(
     var groups: [ResidueKey: [MolecularInteraction]] = [:]
     var residueOrder: [ResidueKey] = []
     for ixn in interactions {
-        guard ixn.proteinAtomIndex < proteinAtoms.count, ixn.ligandAtomIndex < n else { continue }
+        guard proteinAtoms.indices.contains(ixn.proteinAtomIndex), ligandAtoms.indices.contains(ixn.ligandAtomIndex),
+              ixn.distance.isFinite, ixn.distance >= 0 else { continue }
         let atom = proteinAtoms[ixn.proteinAtomIndex]
         if ixn.type == .hydrophobic {
             let resName = canonicalResidueName(atom.residueName)
@@ -429,98 +564,265 @@ func buildDiagramScene(
         return template.aromaticRings.firstIndex { ring in ring.contains { template.atoms[$0].name == name } }
     }
 
-    // --- Residue placement inputs ---
+    // --- Receptor chemistry ---
+    var residueHydrogens: [ResidueKey: [Atom]] = [:]
+    for atom in proteinHydrogens {
+        let key = ResidueKey(name: atom.residueName, seq: atom.residueSeq, chain: atom.chainID)
+        if groups[key] != nil { residueHydrogens[key, default: []].append(atom) }
+    }
+
+    /// Bonds from a residue atom to atoms outside its residue: the peptide bonds, a
+    /// disulfide, a covalently bound ligand. A backbone N or C leaves its residue through
+    /// the peptide bond only, however close a strained structure brings the carbonyl O.
+    func externalBonds(of name: String, at position: SIMD3<Float>, element: Element, key: ResidueKey) -> Int {
+        func bonded(_ other: Atom) -> Bool {
+            simd_distance(other.position, position) < (element == .S && other.element == .S ? 2.5 : 1.9)
+        }
+        let peptidePartner = ["N": "C", "C": "N"][name]
+        return proteinAtoms.lazy.filter { other in
+            (other.residueName != key.name || other.residueSeq != key.seq || other.chainID != key.chain)
+                && bonded(other)
+                && (peptidePartner == nil || other.name.trimmingCharacters(in: .whitespaces) == peptidePartner)
+        }.count + ligandAtoms.lazy.filter(bonded).count
+    }
+
+    /// Hydrogens the structure carries on each template atom, or nil when the residue has
+    /// none. A hydrogen belongs to the atom its name points at when that atom is within
+    /// bonding distance (a strained structure can bring another one closer), else to the
+    /// closest atom within that distance.
+    func explicitHydrogens(on template: SideChainTemplate, key: ResidueKey) -> [Int]? {
+        guard let hydrogens = residueHydrogens[key], let named = residueAtomPositions[key] else { return nil }
+        var counts = Array(repeating: 0, count: template.atoms.count)
+        for h in hydrogens {
+            func bonded(_ name: String?) -> String? {
+                name.flatMap { named[$0] }.map { simd_distance($0, h.position) < 1.3 } == true ? name : nil
+            }
+            let closest = named.min { simd_distance($0.value, h.position) < simd_distance($1.value, h.position) }?.key
+            guard let heavy = bonded(hydrogenParent(h.name, among: named.keys)) ?? bonded(closest),
+                  let atom = template.atoms.firstIndex(where: { $0.name == heavy }) else { continue }
+            counts[atom] += 1
+        }
+        return counts
+    }
+
+    // --- What is drawn of each residue, and where it wants to be ---
+    let ligandAdj = ligand.neighbors
+    var ringIndexForAtom: [Int: Int] = [:]
+    for (r, ring) in aromaticRings.enumerated() { for a in ring { ringIndexForAtom[a] = r } }
+
     struct Pending {
         let key: ResidueKey
         let ixns: [MolecularInteraction]
         let kind: DiagramScene.ResidueKind
-        let template: SideChainTemplate?
+        let chemistry: SideChainChemistry?
         let input: DiagramPlacementInput
         let label: String
-        let labelSize: CGSize
+        /// Directional contacts with the end each has on the residue.
+        let contacts: [(ixn: MolecularInteraction, end: DiagramResidueEnd)]
+        /// Ligand atoms (centre, radius) a hydrophobic-only residue is drawn against.
+        let hydrophobicGroup: (center: CGPoint, radius: CGFloat)?
     }
     var pending: [Pending] = []
     for key in residueOrder {
         guard let ixns = groups[key] else { continue }
         let directional = ixns.filter { $0.type != .hydrophobic }
-        let template = sideChainTemplates[canonicalResidueName(key.name)]
+        let named = residueAtomPositions[key] ?? [:]
         let label = key.displayLabel(withChain: showsChains)
-
-        let metalAtom = template == nil
+        let sideChainTemplate = sideChainTemplates[canonicalResidueName(key.name)]
+        let metalAtom = sideChainTemplate == nil
             ? ixns.lazy.map { proteinAtoms[$0.proteinAtomIndex] }.first { kMetalAtomicNums.contains($0.element.rawValue) }
             : nil
-        let sideChainContacts = directional.filter { ixn in
-            template?.atoms.contains { $0.name == atomName(ixn) } ?? false
+
+        // The side chain is drawn when one of its atoms or rings makes a directional
+        // contact; the backbone amide and carbonyl of an amino acid likewise.
+        func contacts(_ name: String, _ element: Element) -> Bool {
+            directional.contains { atomName($0) == name && proteinAtoms[$0.proteinAtomIndex].element == element }
         }
+        var parts: [SideChainTemplate] = []
+        if let sideChainTemplate, directional.contains(where: { ixn in
+            sideChainTemplate.atoms.contains { $0.name == atomName(ixn) }
+                || proteinRing(ixn, key: key, template: sideChainTemplate) != nil
+        }) {
+            parts.append(sideChainTemplate)
+        }
+        if named["CA"] != nil {
+            if contacts("N", .N), parts.first?.atoms.contains(where: { $0.name == "N" }) != true {
+                parts.append(.backboneAmide)
+            }
+            if contacts("O", .O) { parts.append(.backboneCarbonyl) }
+        }
+        var template = parts.dropFirst().reduce(parts.first) { $0?.merging($1) }
+
+        let ends: [(ixn: MolecularInteraction, end: DiagramResidueEnd)] = directional.map { ixn in
+            guard let template else { return (ixn, .label) }
+            if let r = proteinRing(ixn, key: key, template: template) { return (ixn, .ring(template.aromaticRings[r])) }
+            let name = atomName(ixn)
+            return (ixn, template.atoms.firstIndex { $0.name == name }.map(DiagramResidueEnd.atom) ?? .label)
+        }
+
+        // Every bond out of the residue is drawn cut, and counts in the valence.
+        var chemistry: SideChainChemistry?
+        if let drawn = template {
+            let external = drawn.atoms.map { atom in
+                named[atom.name].map { externalBonds(of: atom.name, at: $0, element: atom.element, key: key) } ?? 0
+            }
+            for (atom, count) in external.enumerated() {
+                for _ in 0..<count { template = template?.addingChainBreak(at: atom) }
+            }
+            // Where the structure leaves the form open, the contact settles it: a
+            // contacting carboxylate O is the O⁻, a contacting guanidinium N the
+            // charged one, and an imidazole N facing a ligand atom without hydrogen
+            // is the N–H.
+            let isImidazole = canonicalResidueName(key.name) == "HIS"
+            var doubleBondHint: [Int: Bool] = [:]
+            for (ixn, end) in ends {
+                guard case .atom(let atom) = end else { continue }
+                switch drawn.atoms[atom].element {
+                case .O: doubleBondHint[atom] = false
+                case .N: doubleBondHint[atom] = !isImidazole || ligandHydrogens[ixn.ligandAtomIndex] > 0
+                default: break
+                }
+            }
+            chemistry = drawn.chemistry(residueName: key.name,
+                                        explicitHydrogens: explicitHydrogens(on: drawn, key: key),
+                                        externalBonds: external, doubleBondHint: doubleBondHint)
+        }
+
         let kind: DiagramScene.ResidueKind
+        let labelSize: CGSize
         if let metalAtom {
             kind = .metal(symbol: metalAtom.element.symbol)
-        } else if let template, !template.atoms.isEmpty, !sideChainContacts.isEmpty {
-            kind = .sideChain
-        } else {
-            kind = .label
-        }
-
-        // Orient the side chain so its most important contact atom faces the ligand.
-        var referenceAtom: Int?
-        if case .sideChain = kind, let template,
-           let best = sideChainContacts.min(by: { priority($0.type) < priority($1.type) }) {
-            if let r = proteinRing(best, key: key, template: template) {
-                let cb = template.atoms[0].offset
-                referenceAtom = template.aromaticRings[r].max { a, b in
-                    hypot(template.atoms[a].offset.x - cb.x, template.atoms[a].offset.y - cb.y)
-                        < hypot(template.atoms[b].offset.x - cb.x, template.atoms[b].offset.y - cb.y)
-                }
-            } else {
-                referenceAtom = template.atoms.firstIndex { $0.name == atomName(best) }
-            }
-        }
-
-        // Anchor: inverse-distance weighted ligand contact point.
-        let anchorSource = directional.isEmpty ? ixns : directional
-        var sx: CGFloat = 0, sy: CGFloat = 0, sw: CGFloat = 0
-        for ixn in anchorSource {
-            guard let c = ligandContact(ixn) else { continue }
-            let w = 1 / (1 + CGFloat(ixn.distance))
-            sx += c.point.x * w; sy += c.point.y * w; sw += w
-        }
-        let anchor = sw > 0 ? CGPoint(x: sx / sw, y: sy / sw) : ligandCenter
-
-        let labelSize: CGSize
-        let labelRadius: CGFloat
-        let reach: CGFloat
-        switch kind {
-        case .metal:
             labelSize = CGSize(width: 30, height: 30)
-            labelRadius = 16
-            reach = 15 + 56
-        case .sideChain:
+        } else {
+            kind = template == nil ? .label : .sideChain
             let text = DiagramFont.residue.measure(label)
             labelSize = CGSize(width: ceil(text.width) + 16, height: ceil(text.height) + 6)
-            labelRadius = labelSize.width / 2 + 2
-            let cb = template?.atoms[0].offset ?? .zero
-            let extent = (template?.atoms ?? []).enumerated()
-                .filter { referenceAtom == nil || $0.offset == referenceAtom }
-                .map { hypot($0.element.offset.x - cb.x, $0.element.offset.y - cb.y) }
-                .max() ?? 0
-            reach = kCBAnchorDistance + extent + 60
-        case .label:
-            let text = DiagramFont.residue.measure(label)
-            labelSize = CGSize(width: ceil(text.width) + 16, height: ceil(text.height) + 6)
-            labelRadius = labelSize.width / 2 + 2
-            reach = labelSize.width / 2 + (directional.isEmpty ? 54 : 66)
         }
-        let isSideChain: Bool = { if case .sideChain = kind { return true }; return false }()
+
+        if directional.isEmpty {
+            // Hydrophobic-only residue: it sits beside the ligand atoms it touches most
+            // closely — of its contacts grouped by ligand connectivity, the group holding
+            // the closest one, widened to the whole ring when it lies in one aromatic ring.
+            guard let closest = ixns.min(by: { $0.distance < $1.distance }) else { continue }
+            let touched = Set(ixns.map(\.ligandAtomIndex))
+            var component: [Int] = []
+            var queue = [closest.ligandAtomIndex]
+            var visited: Set<Int> = [closest.ligandAtomIndex]
+            while let atom = queue.popLast() {
+                component.append(atom)
+                for nb in ligandAdj[atom] where touched.contains(nb) && visited.insert(nb).inserted { queue.append(nb) }
+            }
+            let ringIndices = Set(component.compactMap { ringIndexForAtom[$0] })
+            let members = (ringIndices.count == 1 ? aromaticRings[ringIndices.first!] : component).map { positions[$0] }
+            let center = centroid(members)
+            let radius = members.map { hypot($0.x - center.x, $0.y - center.y) }.max() ?? 0
+
+            // It leans toward the atoms it touches, closest contacts weighing most.
+            var lean = CGPoint.zero
+            for ixn in ixns where visited.contains(ixn.ligandAtomIndex) {
+                lean = lean + (positions[ixn.ligandAtomIndex] - center) * (1 / (1 + CGFloat(ixn.distance)))
+            }
+            let outward = hypot(lean.x, lean.y) > 1
+                ? unit(lean)
+                : ligandOutwardDirection(at: center, ligand: positions, center: ligandCenter,
+                                         radius: radius + kDiagramBondLength * 1.4)
+            pending.append(Pending(
+                key: key, ixns: ixns, kind: kind, chemistry: nil,
+                input: DiagramPlacementInput(
+                    anchor: center, outward: outward, gap: radius + kHydrophobicGap, labelRoom: .zero,
+                    distanceLabel: .zero, labelSize: labelSize, fragment: nil,
+                    connectors: [.init(ligandPoint: center, ligandInset: radius + 4, end: .label, isEyelashes: true)]),
+                label: label, contacts: [], hydrophobicGroup: (center, radius)))
+            continue
+        }
+
+        // The residue is oriented by its strongest contacts on the drawn atoms: they
+        // reach the ligand along the free valence of the atom (or the open side of the ring).
+        let drawn = ends.filter { if case .label = $0.end { false } else { true } }
+        let orienting = drawn.isEmpty ? ends : drawn
+        let bestType = orienting.map(\.ixn.type).min { priority($0) < priority($1) }
+        let primary = orienting.filter { $0.ixn.type == bestType }
+        let ligandEnds = primary.compactMap { ligandContact($0.ixn) }
+        let anchor = ligandEnds.isEmpty ? ligandCenter : centroid(ligandEnds.map(\.point))
+        let onOneAtom = Set(primary.map(\.ixn.ligandAtomIndex)).count == 1 && !ligandEnds.contains { $0.centroid }
+        let outward = ligandOutwardDirection(at: anchor, ligand: positions, center: ligandCenter,
+                                             radius: kDiagramBondLength * (onOneAtom ? 1.2 : 2.4))
+
+        var fragment: DiagramPlacementInput.Fragment?
+        var atomBoxes: [CGRect] = []
+        if let template, let chemistry {
+            var approach = CGPoint.zero
+            for contact in primary {
+                switch contact.end {
+                case .atom(let atom): approach = approach + template.approachDirection(atom: atom)
+                case .ring(let members): approach = approach + template.approachDirection(ring: members)
+                case .label: break
+                }
+            }
+            atomBoxes = template.atoms.indices.map { i in
+                let z = template.atoms[i].element.rawValue
+                guard z != 6 else { return CGRect(x: -6, y: -6, width: 12, height: 12) }
+                return DiagramMolecule.AtomLabel(at: .zero, atomicNum: z, hydrogens: chemistry.hydrogens[i],
+                                                 formalCharge: chemistry.charges[i], onLeft: false)
+                    .bounds.insetBy(dx: -2, dy: -2)
+            }
+            fragment = .init(template: template, focus: primary.map(\.end),
+                             approach: approach == .zero ? CGPoint(x: 1, y: 0) : unit(approach),
+                             atomRadii: atomBoxes.map { max($0.width, $0.height) / 2 })
+        }
+
+        // Room along the orienting contacts for the distance and for the atom labels at
+        // both ends. A label box is given around its atom; it may lie on either side of it.
+        func extent(_ boxes: [CGRect]) -> CGSize {
+            CGSize(width: boxes.map { max(-$0.minX, $0.maxX) }.max() ?? 0,
+                   height: boxes.map { max(-$0.minY, $0.maxY) }.max() ?? 0)
+        }
+        let distanceLabel = distancePill(primary.first?.ixn.distance ?? 0).size
+        let ligandRoom = extent(primary.compactMap { contact in
+            let atom = contact.ixn.ligandAtomIndex
+            guard ligandContact(contact.ixn)?.centroid == false else { return nil }
+            return ligand.bounds(at: atom, highlighted: true).offsetBy(dx: -positions[atom].x, dy: -positions[atom].y)
+        })
+        let residueRoom = extent(primary.compactMap { contact in
+            if case .atom(let atom) = contact.end { atomBoxes[atom] } else { nil }
+        })
+        // Contacts that leave one residue atom for neighbouring ligand atoms run too close
+        // together for their distances to sit side by side: the lines get room for all of them.
+        let fanned = primary.compactMap { contact in ligandContact(contact.ixn).map { (end: contact.end, point: $0.point) } }
+        let fan = CGFloat(fanned.map { contact in
+            fanned.filter { other in
+                other.end == contact.end
+                    && hypot(other.point.x - contact.point.x, other.point.y - contact.point.y) < 2 * distanceLabel.width
+            }.count
+        }.max() ?? 1)
+        let labelRoom = CGSize(width: distanceLabel.width * fan + ligandRoom.width + residueRoom.width,
+                               height: distanceLabel.height * fan + ligandRoom.height + residueRoom.height)
+
         pending.append(Pending(
-            key: key, ixns: ixns, kind: kind, template: template,
-            input: DiagramPlacementInput(anchor: anchor,
-                                         template: isSideChain ? template : nil,
-                                         referenceAtom: referenceAtom,
-                                         labelRadius: labelRadius, reach: reach),
-            label: label, labelSize: labelSize))
+            key: key, ixns: ixns, kind: kind, chemistry: chemistry,
+            input: DiagramPlacementInput(
+                anchor: anchor, outward: outward, gap: kContactGap, labelRoom: labelRoom,
+                distanceLabel: distanceLabel, labelSize: labelSize, fragment: fragment,
+                connectors: ends.compactMap { contact in
+                    ligandContact(contact.ixn).map {
+                        .init(ligandPoint: $0.point, ligandInset: 12, end: contact.end, isEyelashes: false)
+                    }
+                }),
+            label: label, contacts: ends, hydrophobicGroup: nil))
     }
 
-    let centers = placeResidues(pending.map(\.input), ligand: positions, ligandCenter: ligandCenter)
+    // Ligand outline the residues keep clear of: atoms (as wide as their labels) and bonds.
+    var ligandDiscs = positions.indices.map { i -> DiagramDisc in
+        let box = ligand.bounds(at: i, highlighted: false)
+        return DiagramDisc(center: CGPoint(x: box.midX, y: box.midY), radius: max(box.width, box.height) / 2)
+    }
+    for bond in ligand.bonds {
+        for t: CGFloat in [0.25, 0.5, 0.75] {
+            ligandDiscs.append(DiagramDisc(center: segmentPoint(from: positions[bond.a], to: positions[bond.b], control: nil, t: t),
+                                           radius: 5))
+        }
+    }
+    let placements = placeResidues(pending.map(\.input), ligand: ligandDiscs)
 
     // --- Residues, lines, halos ---
     struct RawLine {
@@ -535,84 +837,35 @@ func buildDiagramScene(
     var halos: [Int: MolecularInteraction.InteractionType] = [:]
 
     for (i, p) in pending.enumerated() {
-        let center = centers[i]
-        let bubble = rect(around: center, size: p.labelSize)
-        func edgePoint(toward target: CGPoint) -> (point: CGPoint, dir: CGPoint) {
-            var dir = unit(CGPoint(x: target.x - center.x, y: target.y - center.y))
-            if dir == .zero { dir = CGPoint(x: 0, y: -1) }
-            let d: CGFloat
-            if case .metal = p.kind { d = 15 } else { d = rayBoxExitDistance(origin: center, direction: dir, box: bubble) }
-            return (CGPoint(x: center.x + dir.x * d, y: center.y + dir.y * d), dir)
-        }
-
+        let placement = placements[i]
         var sideChain: DiagramMolecule?
-        var scPositions: [CGPoint] = []
-        if case .sideChain = p.kind, let template = p.template {
-            scPositions = transformSideChain(template: template, bubbleCenter: center,
-                                             towardLigand: p.input.anchor,
-                                             referenceAtom: p.input.referenceAtom)
-            let protonation = template.atoms.map { sideChainProtonation(residue: p.key.name, atom: $0.name) }
+        if let template = p.input.fragment?.template, let chemistry = p.chemistry {
             sideChain = DiagramMolecule(
-                positions: scPositions,
-                bonds: template.bonds.map { DiagramBond(a: $0.from, b: $0.to, order: $0.order, isAromatic: $0.isAromatic) },
+                positions: placement.atoms,
+                bonds: chemistry.bonds.map { DiagramBond(a: $0.from, b: $0.to, order: $0.order, isAromatic: $0.isAromatic) },
                 atomicNums: template.atoms.map { $0.element.rawValue },
-                formalCharges: protonation.map(\.charge),
-                hydrogens: protonation.map(\.hydrogens),
+                formalCharges: chemistry.charges,
+                hydrogens: chemistry.hydrogens,
                 rings: template.aromaticRings,
                 aromaticRings: template.aromaticRings)
         }
 
-        let directional = p.ixns.filter { $0.type != .hydrophobic }
-
-        // Backbone N/O tags: one per atom, facing the mean of its ligand contacts.
-        var backboneContacts: [String: [CGPoint]] = [:]
-        var backboneElement: [String: Int] = [:]
-        for ixn in directional {
-            if case .metal = p.kind { break }
-            let name = atomName(ixn)
-            if sideChain != nil, p.template?.atoms.contains(where: { $0.name == name }) == true { continue }
-            let element = proteinAtoms[ixn.proteinAtomIndex].element.rawValue
-            guard kBackboneAtoms.contains(name), element == 7 || element == 8,
-                  let c = ligandContact(ixn) else { continue }
-            backboneContacts[name, default: []].append(c.point)
-            backboneElement[name] = element
-        }
-        var tagPosition: [String: CGPoint] = [:]
-        var tags: [DiagramScene.BackboneTag] = []
-        for name in backboneContacts.keys.sorted() {
-            let e = edgePoint(toward: centroid(backboneContacts[name] ?? []))
-            let pos = CGPoint(x: e.point.x + e.dir.x * 14, y: e.point.y + e.dir.y * 14)
-            tagPosition[name] = pos
-            tags.append(.init(edge: e.point, position: pos, atomicNum: backboneElement[name] ?? 8))
-        }
-
         var contactAtoms: [Int: MolecularInteraction.InteractionType] = [:]
-        for ixn in directional {
+        for (ixn, end) in p.contacts {
             guard let lig = ligandContact(ixn) else { continue }
-            let name = atomName(ixn)
-            var to: CGPoint
-            var toCentroid = false
-            var toInset: CGFloat = 0
-            if case .metal = p.kind {
-                to = center; toInset = 17
-            } else if let template = p.template, sideChain != nil,
-                      let r = proteinRing(ixn, key: p.key, template: template) {
-                to = centroid(template.aromaticRings[r].map { scPositions[$0] })
-                toCentroid = true
-            } else if let template = p.template, sideChain != nil,
-                      let t = template.atoms.firstIndex(where: { $0.name == name }) {
-                to = scPositions[t]
-                toInset = template.atoms[t].element == .C ? 5 : 9
-                if contactAtoms[t].map({ priority(ixn.type) < priority($0) }) ?? true {
-                    contactAtoms[t] = ixn.type
-                }
-            } else if let tag = tagPosition[name] {
-                to = tag; toInset = 8
-            } else {
-                to = edgePoint(toward: lig.point).point; toInset = 2
+            let to = placement.point(of: end, labelSize: p.input.labelSize, toward: lig.point)
+            let toInset: CGFloat
+            switch end {
+            case .atom(let atom):
+                toInset = sideChain?.atomicNums[atom] == 6 ? 5 : 9
+                if contactAtoms[atom].map({ priority(ixn.type) < priority($0) }) ?? true { contactAtoms[atom] = ixn.type }
+            case .ring: toInset = 0
+            case .label: toInset = 2
             }
             let fromInset: CGFloat = lig.centroid ? 0 : (coords.atomicNums[ixn.ligandAtomIndex] == 6 ? 4 : 9)
             let s = shortenSegment(from: lig.point, to: to, fromInset: fromInset, toInset: toInset)
+            var toCentroid = false
+            if case .ring = end { toCentroid = true }
             rawLines.append(RawLine(from: s.0, to: s.1, type: ixn.type, distance: ixn.distance,
                                     residue: i, fromCentroid: lig.centroid, toCentroid: toCentroid))
             if !lig.centroid {
@@ -623,11 +876,14 @@ func buildDiagramScene(
             }
         }
 
+        let template = p.input.fragment?.template
         residues.append(DiagramScene.Residue(
-            key: p.key, label: p.label, center: center, labelSize: p.labelSize, kind: p.kind,
+            key: p.key, label: p.label, center: placement.center, labelSize: p.input.labelSize, kind: p.kind,
             residueClass: DiagramResidueClass(residueName: p.key.name),
-            sideChain: sideChain, contactAtoms: contactAtoms, backboneTags: tags,
-            interactions: p.ixns))
+            sideChain: sideChain,
+            backboneLinks: zip(template?.backboneLinks ?? [], placement.linkOrigins).map { .init(atom: $0, origin: $1) },
+            chainBreaks: zip(template?.chainBreaks ?? [], placement.chainBreaks).map { .init(atom: $0.atom, end: $1) },
+            contactAtoms: contactAtoms, interactions: p.ixns))
     }
 
     // One line per atom pair: when several types join the same two points
@@ -650,107 +906,75 @@ func buildDiagramScene(
 
     // --- Hydrophobic eyelashes ---
     //
-    // A residue's hydrophobic contacts are grouped by ligand connectivity, so a
-    // whole ring or alkyl segment becomes one eyelash facing the residue. A
-    // label-only residue gets a matching eyelash on its label (LigPlot style);
-    // a thin dashed connector links the two.
-    var ligandAdj: [[Int]] = Array(repeating: [], count: n)
-    for (a, b, _) in validBonds { ligandAdj[a].append(b); ligandAdj[b].append(a) }
-    var ringIndexForAtom: [Int: Int] = [:]
-    for (r, ring) in aromaticRings.enumerated() { for a in ring { ringIndexForAtom[a] = r } }
-
+    // A hydrophobic-only residue and the ligand atoms it touches face each other
+    // with an eyelash each (LigPlot style), tied by a thin dashed connector. The
+    // ligand eyelash lies on a circle around the contact group, its spokes on a
+    // fixed grid of that circle, so residues around one ring draw one clean arc.
     var marks: [DiagramScene.HydrophobicMark] = []
     for (i, residue) in residues.enumerated() {
-        let contacts = Set(residue.interactions.filter { $0.type == .hydrophobic }.map(\.ligandAtomIndex))
-        guard !contacts.isEmpty else { continue }
+        guard let group = pending[i].hydrophobicGroup else { continue }
+        var toLigand = unit(group.center - residue.center)
+        if toLigand == .zero { toLigand = CGPoint(x: 0, y: 1) }
 
-        var residueMarkTip: CGPoint?
-        if case .label = residue.kind, residue.interactions.allSatisfy({ $0.type == .hydrophobic }) {
-            let anchor = pending[i].input.anchor
-            var dir = unit(CGPoint(x: anchor.x - residue.center.x, y: anchor.y - residue.center.y))
-            if dir == .zero { dir = CGPoint(x: 0, y: -1) }
-            let d = rayBoxExitDistance(origin: residue.center, direction: dir, box: residue.bubbleRect) + 3
-            let mark = DiagramScene.HydrophobicMark(
-                baseline: CGPoint(x: residue.center.x + dir.x * d, y: residue.center.y + dir.y * d),
-                normal: dir, span: min(residue.labelSize.width * 0.7, 36), residue: i, connectorEnd: nil)
-            marks.append(mark)
-            residueMarkTip = mark.tip
-        }
+        let onLabel = DiagramScene.HydrophobicMark(
+            center: residue.center + toLigand * (capsuleExitDistance(size: residue.labelSize, direction: toLigand) + 4 - 20),
+            radius: 20, angle: atan2(toLigand.y, toLigand.x), halfSpan: 0.62, sideSpokes: 2,
+            residue: i, connectorEnd: nil)
 
-        var visited = Set<Int>()
-        for start in contacts.sorted() where !visited.contains(start) {
-            var component: [Int] = []
-            var queue = [start]
-            visited.insert(start)
-            while let atom = queue.popLast() {
-                component.append(atom)
-                for nb in ligandAdj[atom] where contacts.contains(nb) && !visited.contains(nb) {
-                    visited.insert(nb)
-                    queue.append(nb)
-                }
+        // As wide as fits between the ligand's other atoms, three spokes a side at most.
+        let radius = max(group.radius + 10, 13)
+        let step = 2 * CGFloat.pi / (2 * .pi * radius / 7.5).rounded()
+        let angle = (atan2(-toLigand.y, -toLigand.x) / step).rounded() * step
+        func isClear(_ spoke: Int) -> Bool {
+            let direction = CGPoint(x: cos(angle + step * CGFloat(spoke)), y: sin(angle + step * CGFloat(spoke)))
+            return [radius, radius + DiagramScene.HydrophobicMark.spokeLength].allSatisfy { r in
+                let p = group.center + direction * r
+                return !ligandDiscs.contains { hypot($0.center.x - p.x, $0.center.y - p.y) < $0.radius + 4 }
             }
-
-            let ringIndices = Set(component.compactMap { ringIndexForAtom[$0] })
-            let members = (ringIndices.count == 1 ? aromaticRings[ringIndices.first!] : component).map { positions[$0] }
-            let anchor = centroid(members)
-            let radius = members.map { hypot($0.x - anchor.x, $0.y - anchor.y) }.max() ?? 0
-
-            let normal = unit(CGPoint(x: residue.center.x - anchor.x, y: residue.center.y - anchor.y))
-            var baseDist = radius + 13
-            func clear(_ d: CGFloat) -> Bool {
-                let b = CGPoint(x: anchor.x + normal.x * d, y: anchor.y + normal.y * d)
-                return !positions.contains { hypot($0.x - b.x, $0.y - b.y) < 12 }
-            }
-            while !clear(baseDist) && baseDist < radius + 40 { baseDist += 4 }
-            let baseline = CGPoint(x: anchor.x + normal.x * baseDist, y: anchor.y + normal.y * baseDist)
-            let tipGuess = CGPoint(x: baseline.x + normal.x * 12, y: baseline.y + normal.y * 12)
-            let end = residueMarkTip ?? {
-                let dir = unit(CGPoint(x: tipGuess.x - residue.center.x, y: tipGuess.y - residue.center.y))
-                if case .metal = residue.kind {
-                    return CGPoint(x: residue.center.x + dir.x * 16, y: residue.center.y + dir.y * 16)
-                }
-                let d = rayBoxExitDistance(origin: residue.center, direction: dir, box: residue.bubbleRect) + 2
-                return CGPoint(x: residue.center.x + dir.x * d, y: residue.center.y + dir.y * d)
-            }()
-            marks.append(DiagramScene.HydrophobicMark(
-                baseline: baseline, normal: normal, span: max(18, radius * 1.4),
-                residue: i, connectorEnd: end))
         }
+        let sideSpokes = max(1, (1...min(3, max(1, Int(1.05 / step)))).prefix { isClear($0) && isClear(-$0) }.count)
+        let onLigand = DiagramScene.HydrophobicMark(
+            center: group.center, radius: radius, angle: angle,
+            halfSpan: step * CGFloat(sideSpokes), sideSpokes: sideSpokes, residue: i,
+            connectorEnd: onLabel.tip)
+        marks += [onLigand, onLabel]
     }
 
     // --- Distance labels, placed clear of atoms, labels and marks ---
     var obstacles: [CGRect] = []
-    for (idx, p) in positions.enumerated() {
-        let s: CGFloat = coords.atomicNums[idx] == 6 ? 10 : 18
-        obstacles.append(rect(around: p, size: CGSize(width: s, height: s)))
+    for idx in positions.indices {
+        obstacles.append(ligand.bounds(at: idx, highlighted: halos[idx] != nil))
     }
     for residue in residues {
         obstacles.append(residue.bubbleRect)
         if let sc = residue.sideChain {
-            for (idx, p) in sc.positions.enumerated() {
-                let s: CGFloat = sc.atomicNums[idx] == 6 ? 10 : 18
-                obstacles.append(rect(around: p, size: CGSize(width: s, height: s)))
+            for idx in sc.positions.indices {
+                obstacles.append(sc.bounds(at: idx, highlighted: residue.contactAtoms[idx] != nil))
             }
         }
-        for tag in residue.backboneTags { obstacles.append(rect(around: tag.position, size: CGSize(width: 16, height: 16))) }
+        for chainBreak in residue.chainBreaks { obstacles.append(rect(around: chainBreak.end, size: CGSize(width: 10, height: 10))) }
     }
     obstacles += marks.map(\.boundingRect)
 
-    let controls = dedupedLines.map { connectorBend(from: $0.from, to: $0.to, ligand: positions) }
-    let labelTexts = dedupedLines.map { String(format: "%.1f Å", $0.distance) }
-    let labelSizes = labelTexts.map {
-        let s = DiagramFont.distance.measure($0)
-        return CGSize(width: ceil(s.width) + 6, height: ceil(s.height) + 2)
+    // A line bends around the ligand and the other residues, never into them.
+    let residueDiscs = placements.indices.map { i in
+        capsuleDiscs(center: placements[i].center, size: pending[i].input.labelSize)
+            + zip(placements[i].atoms, pending[i].input.fragment?.atomRadii ?? []).map { DiagramDisc(center: $0, radius: $1) }
     }
+    let controls = dedupedLines.map { line in
+        connectorBend(from: line.from, to: line.to,
+                      obstacles: ligandDiscs + residueDiscs.indices.filter { $0 != line.residue }.flatMap { residueDiscs[$0] })
+    }
+    let pills = dedupedLines.map { distancePill($0.distance) }
     let labelCenters = placeConnectorLabels(
         paths: dedupedLines.indices.map { (dedupedLines[$0].from, dedupedLines[$0].to, controls[$0]) },
-        sizes: labelSizes, obstacles: obstacles)
+        sizes: pills.map(\.size), obstacles: obstacles)
 
     let lines = dedupedLines.indices.map { k in
         let l = dedupedLines[k]
         return DiagramScene.Line(
             from: l.from, to: l.to, control: controls[k], type: l.type,
-            label: labelTexts[k], labelCenter: labelCenters[k], labelSize: labelSizes[k],
+            label: pills[k].text, labelCenter: labelCenters[k], labelSize: pills[k].size,
             residue: l.residue, fromCentroid: l.fromCentroid, toCentroid: l.toCentroid)
     }
 
@@ -778,11 +1002,11 @@ struct DiagramFont: Sendable {
     let size: CGFloat
     let weight: Weight
 
-    static let atom = DiagramFont(size: 13, weight: .semibold)
-    static let charge = DiagramFont(size: 10, weight: .bold)
-    static let residue = DiagramFont(size: 12, weight: .semibold)
-    static let distance = DiagramFont(size: 10, weight: .medium)
-    static let legend = DiagramFont(size: 11, weight: .regular)
+    static let atom = DiagramFont(size: 12, weight: .medium)
+    static let charge = DiagramFont(size: 9, weight: .semibold)
+    static let residue = DiagramFont(size: 12.5, weight: .medium)
+    static let distance = DiagramFont(size: 10.5, weight: .medium)
+    static let legend = DiagramFont(size: 11.5, weight: .regular)
 
     var nsFont: NSFont {
         let w: NSFont.Weight = switch weight {
@@ -842,6 +1066,64 @@ final class CanvasDiagramSurface: DiagramSurface {
     }
     func text(_ string: String, font: DiagramFont, color: Color, at point: CGPoint, anchor: UnitPoint) {
         context.draw(Text(string).font(font.font).foregroundStyle(color), at: point, anchor: anchor)
+    }
+}
+
+/// Native CoreGraphics + CoreText vector surface for crisp Retina rendering at any zoom
+/// (eliminates SwiftUI `Canvas` bitmap-scaling blur on initial open and zoom).
+@MainActor
+final class CGDiagramSurface: DiagramSurface {
+    private let ctx: CGContext
+
+    init(_ ctx: CGContext) {
+        self.ctx = ctx
+        ctx.setShouldAntialias(true)
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldSmoothFonts(true)
+        ctx.setAllowsFontSmoothing(true)
+        ctx.setShouldSubpixelPositionFonts(true)
+        ctx.interpolationQuality = .high
+    }
+
+    func concatenate(_ transform: CGAffineTransform) {
+        ctx.concatenate(transform)
+    }
+
+    func fill(_ path: Path, _ color: Color) {
+        ctx.saveGState()
+        ctx.addPath(path.cgPath)
+        ctx.setFillColor(NSColor(color).cgColor)
+        ctx.fillPath()
+        ctx.restoreGState()
+    }
+
+    func stroke(_ path: Path, _ color: Color, _ style: StrokeStyle) {
+        ctx.saveGState()
+        ctx.addPath(path.cgPath)
+        ctx.setStrokeColor(NSColor(color).cgColor)
+        ctx.setLineWidth(style.lineWidth)
+        ctx.setLineCap(style.lineCap)
+        ctx.setLineJoin(style.lineJoin)
+        ctx.setMiterLimit(style.miterLimit)
+        if !style.dash.isEmpty {
+            ctx.setLineDash(phase: style.dashPhase, lengths: style.dash)
+        }
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    func text(_ string: String, font: DiagramFont, color: Color, at point: CGPoint, anchor: UnitPoint) {
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font.nsFont,
+            .foregroundColor: NSColor(color),
+        ]
+        let attributed = NSAttributedString(string: string, attributes: attrs)
+        let size = attributed.size()
+        let origin = CGPoint(x: point.x - anchor.x * size.width, y: point.y - anchor.y * size.height)
+        attributed.draw(at: origin)
+        NSGraphicsContext.restoreGraphicsState()
     }
 }
 
@@ -943,7 +1225,8 @@ enum DiagramResidueClass: Sendable, CaseIterable {
         switch canonicalResidueName(residueName) {
         case "ASP", "GLU":                                     self = .acidic
         case "ARG", "LYS", "HIS":                              self = .basic
-        case "SER", "THR", "ASN", "GLN", "TYR", "CYS", "TRP":  self = .polar
+        case "SER", "THR", "ASN", "GLN", "TYR", "CYS":         self = .polar
+        case let name where Residue.isWaterName(name):         self = .polar
         default:                                               self = .hydrophobic
         }
     }
@@ -991,8 +1274,13 @@ struct DiagramPalette: Sendable {
         53: DS.dynamic(light: 0x7A4FD6, dark: 0xB392F0),   // I
     ]
 
+    @MainActor private static var cachedLight: DiagramPalette?
+    @MainActor private static var cachedDark: DiagramPalette?
+
     @MainActor
     static func resolved(dark: Bool) -> DiagramPalette {
+        if dark, let cached = cachedDark { return cached }
+        if !dark, let cached = cachedLight { return cached }
         let appearance = NSAppearance(named: dark ? .darkAqua : .aqua) ?? NSAppearance.currentDrawing()
         func r(_ color: Color) -> Color {
             var out = NSColor(color)
@@ -1001,7 +1289,7 @@ struct DiagramPalette: Sendable {
             }
             return Color(nsColor: out)
         }
-        return DiagramPalette(
+        let palette = DiagramPalette(
             paper: r(DS.Color.diagramPaper),
             ink: r(DS.Color.diagramInk),
             interactions: Dictionary(uniqueKeysWithValues:
@@ -1009,6 +1297,8 @@ struct DiagramPalette: Sendable {
             residues: Dictionary(uniqueKeysWithValues:
                 DiagramResidueClass.allCases.map { ($0, r($0.themeColor)) }),
             elements: elementTokens.mapValues(r))
+        if dark { cachedDark = palette } else { cachedLight = palette }
+        return palette
     }
 }
 
@@ -1021,9 +1311,13 @@ struct DiagramPalette: Sendable {
 // toward the ring center, centered for terminal atoms).
 
 private enum Skeletal {
-    static let bondWidth: CGFloat = 1.8
-    static let doubleOffset: CGFloat = 4
-    static let heteroInset: CGFloat = 8
+    static let ligandBondWidth: CGFloat = 1.6
+    static let sideChainBondWidth: CGFloat = 1.15
+    /// Residue skeletons are drawn in grey so that the ligand, in full ink, stands out;
+    /// their heteroatoms keep their element colours.
+    static let sideChainInk: Double = 0.45
+    static let doubleOffset: CGFloat = 3.2
+    static let heteroInset: CGFloat = 7.5
 }
 
 private func elementSymbol(_ atomicNum: Int) -> String {
@@ -1040,31 +1334,34 @@ private func line(_ a: CGPoint, _ b: CGPoint) -> Path {
 }
 
 private func drawSkeletal(_ mol: DiagramMolecule, on surface: some DiagramSurface,
-                          palette: DiagramPalette, opacity: Double = 1) {
+                          palette: DiagramPalette, opacity: Double,
+                          contacts: [Int: MolecularInteraction.InteractionType], isLigand: Bool) {
     let pos = mol.positions
     let count = pos.count
-    var adj: [[Int]] = Array(repeating: [], count: count)
-    for b in mol.bonds where b.a < count && b.b < count { adj[b.a].append(b.b); adj[b.b].append(b.a) }
-    let bondColor = palette.ink.opacity(0.88 * opacity)
-    let style = StrokeStyle(lineWidth: Skeletal.bondWidth, lineCap: .round)
-    func isHetero(_ i: Int) -> Bool { mol.atomicNums[i] != 6 }
+    let adj = mol.neighbors
+    let bondOpacity = isLigand ? opacity : opacity * Skeletal.sideChainInk
+    let bondWidth = isLigand ? Skeletal.ligandBondWidth : Skeletal.sideChainBondWidth
+    let bondColor = palette.ink.opacity(bondOpacity)
+    let style = StrokeStyle(lineWidth: bondWidth, lineCap: .round, lineJoin: .round)
+    let innerStyle = StrokeStyle(lineWidth: bondWidth * 0.88, lineCap: .round, lineJoin: .round)
+    func isLabeled(_ i: Int) -> Bool { mol.labels[i] != nil }
 
-    // --- Bonds ---
+    // --- Bonds (including explicit Kekulé double bonds for aromatic rings) ---
     for bond in mol.bonds where bond.a < count && bond.b < count {
         var p1 = pos[bond.a], p2 = pos[bond.b]
         let u = unit(CGPoint(x: p2.x - p1.x, y: p2.y - p1.y))
         guard u != .zero else { continue }
-        if isHetero(bond.a) { p1 = CGPoint(x: p1.x + u.x * Skeletal.heteroInset, y: p1.y + u.y * Skeletal.heteroInset) }
-        if isHetero(bond.b) { p2 = CGPoint(x: p2.x - u.x * Skeletal.heteroInset, y: p2.y - u.y * Skeletal.heteroInset) }
+        if isLabeled(bond.a) { p1 = CGPoint(x: p1.x + u.x * Skeletal.heteroInset, y: p1.y + u.y * Skeletal.heteroInset) }
+        if isLabeled(bond.b) { p2 = CGPoint(x: p2.x - u.x * Skeletal.heteroInset, y: p2.y - u.y * Skeletal.heteroInset) }
         var nrm = CGPoint(x: -u.y, y: u.x)
         let off = Skeletal.doubleOffset
 
-        if bond.order == 2 && !bond.isAromatic {
+        if bond.order == 2 {
             let ring = mol.rings.first { $0.contains(bond.a) && $0.contains(bond.b) }
             let terminal = adj[bond.a].count == 1 || adj[bond.b].count == 1
             if ring == nil && terminal {
                 // Centered pair (C=O, C=CH2).
-                for s: CGFloat in [-0.5, 0.5] {
+                for s: CGFloat in [-0.46, 0.46] {
                     surface.stroke(line(CGPoint(x: p1.x + nrm.x * off * s, y: p1.y + nrm.y * off * s),
                                         CGPoint(x: p2.x + nrm.x * off * s, y: p2.y + nrm.y * off * s)),
                                    bondColor, style)
@@ -1087,12 +1384,12 @@ private func drawSkeletal(_ mol: DiagramMolecule, on surface: some DiagramSurfac
             if side < 0 { nrm = CGPoint(x: -nrm.x, y: -nrm.y) }
             surface.stroke(line(p1, p2), bondColor, style)
             let len = hypot(p2.x - p1.x, p2.y - p1.y)
-            let shrink = min(len * 0.15, 6)
+            let shrink = min(len * 0.16, 5.2)
             surface.stroke(line(CGPoint(x: p1.x + u.x * shrink + nrm.x * off, y: p1.y + u.y * shrink + nrm.y * off),
                                 CGPoint(x: p2.x - u.x * shrink + nrm.x * off, y: p2.y - u.y * shrink + nrm.y * off)),
-                           bondColor, style)
+                           bondColor, innerStyle)
         } else if bond.order == 3 {
-            for s: CGFloat in [-1, 0, 1] {
+            for s: CGFloat in [-0.9, 0, 0.9] {
                 surface.stroke(line(CGPoint(x: p1.x + nrm.x * off * s, y: p1.y + nrm.y * off * s),
                                     CGPoint(x: p2.x + nrm.x * off * s, y: p2.y + nrm.y * off * s)),
                                bondColor, style)
@@ -1102,44 +1399,37 @@ private func drawSkeletal(_ mol: DiagramMolecule, on surface: some DiagramSurfac
         }
     }
 
-    // --- Aromatic ring circles ---
+    // Fallback aromatic ring circle only if a ring has no kekulized double bonds at all.
     for ring in mol.aromaticRings where ring.allSatisfy({ $0 < count }) {
+        let ringSet = Set(ring)
+        let hasKekuleDouble = mol.bonds.contains { $0.order == 2 && ringSet.contains($0.a) && ringSet.contains($0.b) }
+        guard !hasKekuleDouble else { continue }
         let c = centroid(ring.map { pos[$0] })
-        let r = ring.map { hypot(pos[$0].x - c.x, pos[$0].y - c.y) }.reduce(0, +) / CGFloat(ring.count) * 0.58
+        let r = ring.map { hypot(pos[$0].x - c.x, pos[$0].y - c.y) }.reduce(0, +) / CGFloat(ring.count) * 0.56
         surface.stroke(Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)),
-                       bondColor.opacity(0.75), StrokeStyle(lineWidth: Skeletal.bondWidth * 0.8))
+                       bondColor.opacity(0.75), StrokeStyle(lineWidth: bondWidth * 0.8))
     }
 
-    // --- Heteroatom labels ---
-    for i in 0..<count where isHetero(i) {
-        let p = pos[i]
-        let color = palette.element(mol.atomicNums[i]).opacity(opacity)
-        let symbol = elementSymbol(mol.atomicNums[i])
-        let symbolSize = DiagramFont.atom.measure(symbol)
-        let h = i < mol.hydrogens.count ? mol.hydrogens[i] : 0
-        let hText = h > 0 ? "H" + (h > 1 ? subscriptDigits(h) : "") : ""
-        let hSize = hText.isEmpty ? .zero : DiagramFont.atom.measure(hText)
-        // Hydrogens go on the side away from the bonds.
-        let meanDx = adj[i].isEmpty ? 0 : adj[i].map { pos[$0].x - p.x }.reduce(0, +) / CGFloat(adj[i].count)
-        let hOnLeft = meanDx > 1
-        let left = p.x - symbolSize.width / 2 - (hOnLeft ? hSize.width : 0)
-        let right = p.x + symbolSize.width / 2 + (hOnLeft ? 0 : hSize.width)
-        let height = symbolSize.height
-        surface.fill(Path(roundedRect: CGRect(x: left - 2, y: p.y - height / 2, width: right - left + 4, height: height),
-                          cornerRadius: height / 2),
-                     palette.paper)
-        surface.text(symbol, font: .atom, color: color, at: p, anchor: .center)
-        if !hText.isEmpty {
-            surface.text(hText, font: .atom, color: color,
-                         at: CGPoint(x: hOnLeft ? p.x - symbolSize.width / 2 : p.x + symbolSize.width / 2, y: p.y),
-                         anchor: hOnLeft ? .trailing : .leading)
+    // Contacts enclose the complete atom label. Draw the background over the
+    // underlying lines so they cannot cross a hydrogen count or formal charge.
+    for i in pos.indices {
+        let label = mol.labels[i]
+        let contact = contacts[i]
+        guard label != nil || contact != nil else { continue }
+        let box = mol.bounds(at: i, highlighted: contact != nil)
+        let path = Path(roundedRect: box, cornerRadius: box.height / 2)
+        if label != nil { surface.fill(path, palette.paper) }
+        if let contact {
+            let color = palette.interaction(contact).opacity(opacity)
+            if isLigand { surface.fill(path, color.opacity(0.10)) }
+            surface.stroke(path, color.opacity(isLigand ? 0.80 : 0.92), StrokeStyle(lineWidth: 1.15))
         }
-        let charge = i < mol.formalCharges.count ? mol.formalCharges[i] : 0
-        if charge != 0 {
-            let magnitude = abs(charge) > 1 ? "\(abs(charge))" : ""
-            let label = magnitude + (charge > 0 ? "+" : "−")
-            surface.text(label, font: .charge, color: palette.element(charge > 0 ? 7 : 8).opacity(opacity),
-                         at: CGPoint(x: right + 1, y: p.y - height * 0.32), anchor: .leading)
+        guard let label else { continue }
+        surface.text(label.text, font: .atom, color: palette.element(mol.atomicNums[i]).opacity(opacity),
+                     at: label.textCenter, anchor: .center)
+        if !label.charge.isEmpty {
+            surface.text(label.charge, font: .charge, color: palette.element(label.charge.hasSuffix("+") ? 7 : 8).opacity(opacity),
+                         at: label.chargeCenter, anchor: .center)
         }
     }
 }
@@ -1147,8 +1437,8 @@ private func drawSkeletal(_ mol: DiagramMolecule, on surface: some DiagramSurfac
 // MARK: - Scene drawing
 
 /// Transform that fits `bounds` into a canvas of `size`, centered.
-func diagramFitTransform(bounds: CGRect, in size: CGSize, margin: CGFloat = 24,
-                         maxScale: CGFloat = 1.4) -> CGAffineTransform {
+func diagramFitTransform(bounds: CGRect, in size: CGSize, margin: CGFloat = 28,
+                         maxScale: CGFloat = 2.0) -> CGAffineTransform {
     let w = max(bounds.width, 1), h = max(bounds.height, 1)
     let s = max(min((size.width - margin * 2) / w, (size.height - margin * 2) / h, maxScale), 0.05)
     return CGAffineTransform(translationX: size.width / 2, y: size.height / 2)
@@ -1156,17 +1446,54 @@ func diagramFitTransform(bounds: CGRect, in size: CGSize, margin: CGFloat = 24,
         .translatedBy(x: -bounds.midX, y: -bounds.midY)
 }
 
+/// Optional per-ligand-atom energy contribution & BUPA overlay for the 2D diagram (Post-Analysis 2A/2B).
+struct DiagramEnergyOverlay: Sendable {
+    let atomEnergies: [Int: Float]
+    let bupaAtoms: Set<Int>
+    let selectedAtomIndex: Int?
+}
+
 /// Draw the scene in diagram coordinates (the caller sets the transform).
 /// `emphasis` dims everything that does not belong to that residue index.
 func drawScene(_ scene: DiagramScene, on surface: some DiagramSurface,
-               palette: DiagramPalette, emphasis: Int? = nil) {
+               palette: DiagramPalette, emphasis: Int? = nil,
+               energyOverlay: DiagramEnergyOverlay? = nil) {
     func alpha(_ residue: Int) -> Double { emphasis == nil || emphasis == residue ? 1 : 0.2 }
     let hydroColor = palette.interaction(.hydrophobic)
+
+    // Optional 2A/2B per-atom energy contribution halos & BUPA markers behind the ligand skeleton.
+    if let overlay = energyOverlay {
+        for (i, p) in scene.ligand.positions.enumerated() {
+            if let e = overlay.atomEnergies[i], abs(e) >= 0.12 {
+                let mag = min(1.0, Double(abs(e)) / 1.5)
+                let radius: CGFloat = 11.0 + CGFloat(mag) * 7.0
+                let haloColor: Color = e < 0 ? Color(red: 0.10, green: 0.78, blue: 0.44) : Color(red: 0.92, green: 0.26, blue: 0.26)
+                let circle = Path(ellipseIn: CGRect(x: p.x - radius, y: p.y - radius, width: radius * 2, height: radius * 2))
+                surface.fill(circle, haloColor.opacity(0.14 + 0.24 * mag))
+            }
+            if overlay.bupaAtoms.contains(i) {
+                let r: CGFloat = 13.0
+                let ring = Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
+                surface.stroke(ring, Color(red: 0.95, green: 0.56, blue: 0.10),
+                               StrokeStyle(lineWidth: 1.6, dash: [3, 2]))
+                let pillPos = CGPoint(x: p.x, y: p.y - r - 6)
+                let pillRect = rect(around: pillPos, size: CGSize(width: 28, height: 11))
+                let pill = Path(roundedRect: pillRect, cornerRadius: 3)
+                surface.fill(pill, Color(red: 0.95, green: 0.56, blue: 0.10).opacity(0.92))
+                surface.text("BUPA", font: .charge, color: .white, at: pillPos, anchor: .center)
+            }
+            if overlay.selectedAtomIndex == i {
+                let r: CGFloat = 14.0
+                let ring = Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
+                surface.stroke(ring, Color(red: 0.10, green: 0.72, blue: 0.96), StrokeStyle(lineWidth: 2.2))
+            }
+        }
+    }
 
     // Connectors behind everything else.
     for mark in scene.hydrophobicMarks {
         guard let end = mark.connectorEnd else { continue }
-        surface.stroke(line(mark.tip, end), hydroColor.opacity(0.8 * alpha(mark.residue)),
+        surface.stroke(line(mark.tip, end), hydroColor.opacity(alpha(mark.residue)),
                        MolecularInteraction.InteractionType.hydrophobic.diagramStroke)
     }
     for l in scene.lines {
@@ -1176,17 +1503,8 @@ func drawScene(_ scene: DiagramScene, on surface: some DiagramSurface,
         surface.stroke(path, palette.interaction(l.type).opacity(alpha(l.residue)), l.type.diagramStroke)
     }
 
-    // Ligand: halos, then skeleton.
-    let ligandAlpha = emphasis == nil ? 1.0 : 0.55
-    for (idx, type) in scene.ligandHalos where idx < scene.ligand.positions.count {
-        let p = scene.ligand.positions[idx]
-        let r: CGFloat = scene.ligand.atomicNums[idx] == 6 ? 10 : 13
-        let color = palette.interaction(type)
-        let disc = Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
-        surface.fill(disc, color.opacity(0.16 * ligandAlpha))
-        surface.stroke(disc, color.opacity(0.55 * ligandAlpha), StrokeStyle(lineWidth: 1.2))
-    }
-    drawSkeletal(scene.ligand, on: surface, palette: palette, opacity: ligandAlpha)
+    drawSkeletal(scene.ligand, on: surface, palette: palette, opacity: emphasis == nil ? 1 : 0.55,
+                 contacts: scene.ligandHalos, isLigand: true)
 
     for mark in scene.hydrophobicMarks {
         drawEyelash(mark, on: surface, color: hydroColor.opacity(alpha(mark.residue)))
@@ -1200,80 +1518,74 @@ func drawScene(_ scene: DiagramScene, on surface: some DiagramSurface,
     for l in scene.lines {
         let color = palette.interaction(l.type).opacity(alpha(l.residue))
         for (point, isCentroid) in [(l.from, l.fromCentroid), (l.to, l.toCentroid)] where isCentroid {
-            surface.fill(Path(ellipseIn: CGRect(x: point.x - 3, y: point.y - 3, width: 6, height: 6)), color)
+            surface.fill(Path(ellipseIn: CGRect(x: point.x - 2.4, y: point.y - 2.4, width: 4.8, height: 4.8)), color)
         }
     }
     for l in scene.lines {
         let a = alpha(l.residue)
-        surface.fill(Path(roundedRect: rect(around: l.labelCenter, size: l.labelSize), cornerRadius: 3),
-                     palette.paper.opacity(0.92 * a))
-        surface.text(l.label, font: .distance, color: palette.interaction(l.type).opacity(a),
-                     at: l.labelCenter, anchor: .center)
+        let pill = Path(roundedRect: rect(around: l.labelCenter, size: l.labelSize), cornerRadius: 3.5, style: .continuous)
+        surface.fill(pill, palette.paper.opacity(0.96 * a))
+        surface.stroke(pill, palette.interaction(l.type).opacity(0.85 * a), StrokeStyle(lineWidth: 0.9))
+        surface.text(l.label, font: .distance, color: palette.ink.opacity(a), at: l.labelCenter, anchor: .center)
     }
 }
 
 private func drawEyelash(_ mark: DiagramScene.HydrophobicMark, on surface: some DiagramSurface, color: Color) {
-    let tx = -mark.normal.y, ty = mark.normal.x
-    let half = mark.span / 2
-    let left = CGPoint(x: mark.baseline.x - tx * half, y: mark.baseline.y - ty * half)
-    let right = CGPoint(x: mark.baseline.x + tx * half, y: mark.baseline.y + ty * half)
-    let control = CGPoint(x: mark.baseline.x + mark.normal.x * mark.bulge * 2,
-                          y: mark.baseline.y + mark.normal.y * mark.bulge * 2)
+    let step = mark.halfSpan / CGFloat(mark.sideSpokes)
     var arc = Path()
-    arc.move(to: left)
-    arc.addQuadCurve(to: right, control: control)
-    surface.stroke(arc, color, StrokeStyle(lineWidth: 1.8, lineCap: .round))
-    let teeth = max(3, min(7, Int(mark.span / 6)))
-    for k in 0..<teeth {
-        let base = segmentPoint(from: left, to: right, control: control, t: CGFloat(k) / CGFloat(teeth - 1))
-        let tip = CGPoint(x: base.x + mark.normal.x * DiagramScene.HydrophobicMark.toothLength,
-                          y: base.y + mark.normal.y * DiagramScene.HydrophobicMark.toothLength)
-        surface.stroke(line(base, tip), color, StrokeStyle(lineWidth: 1.4, lineCap: .round))
+    arc.addArc(center: mark.center, radius: mark.radius,
+               startAngle: .radians(mark.angle - mark.halfSpan - step * 0.4),
+               endAngle: .radians(mark.angle + mark.halfSpan + step * 0.4), clockwise: false)
+    surface.stroke(arc, color, StrokeStyle(lineWidth: 1.25, lineCap: .round))
+    for k in -mark.sideSpokes...mark.sideSpokes {
+        let angle = mark.angle + step * CGFloat(k)
+        surface.stroke(line(mark.point(at: angle, radius: mark.radius),
+                            mark.point(at: angle, radius: mark.radius + DiagramScene.HydrophobicMark.spokeLength)),
+                       color, StrokeStyle(lineWidth: 1.0, lineCap: .round))
     }
 }
 
 private func drawResidue(_ residue: DiagramScene.Residue, on surface: some DiagramSurface,
                          palette: DiagramPalette, opacity: Double) {
     let ink = palette.ink.opacity(opacity)
-    let stub = StrokeStyle(lineWidth: Skeletal.bondWidth, lineCap: .round)
+    let sideChainInk = palette.ink.opacity(opacity * Skeletal.sideChainInk)
+    let stub = StrokeStyle(lineWidth: Skeletal.sideChainBondWidth, lineCap: .round, lineJoin: .round)
 
-    if let sc = residue.sideChain, let cb = sc.positions.first {
-        surface.stroke(line(residue.center, cb), ink.opacity(0.88), stub)
-        drawSkeletal(sc, on: surface, palette: palette, opacity: opacity)
-        for (idx, type) in residue.contactAtoms where idx < sc.positions.count {
-            let p = sc.positions[idx]
-            let r: CGFloat = sc.atomicNums[idx] == 6 ? 7 : 11
-            surface.stroke(Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2)),
-                           palette.interaction(type).opacity(opacity), StrokeStyle(lineWidth: 1.5))
+    if let sc = residue.sideChain {
+        // The label stands for Cα: bonds to it run under the label, drawn last.
+        for link in residue.backboneLinks {
+            surface.stroke(line(link.origin, sc.positions[link.atom]), sideChainInk, stub)
         }
-    }
-
-    for tag in residue.backboneTags {
-        let s = shortenSegment(from: tag.edge, to: tag.position, fromInset: 0, toInset: 7)
-        surface.stroke(line(s.0, s.1), ink.opacity(0.88), stub)
-        let symbol = elementSymbol(tag.atomicNum)
-        let size = DiagramFont.atom.measure(symbol)
-        surface.fill(Path(roundedRect: rect(around: tag.position, size: CGSize(width: size.width + 4, height: size.height)),
-                          cornerRadius: size.height / 2), palette.paper)
-        surface.text(symbol, font: .atom, color: palette.element(tag.atomicNum).opacity(opacity),
-                     at: tag.position, anchor: .center)
+        // A bond that leaves the residue is cut by a wavy line.
+        for chainBreak in residue.chainBreaks {
+            let from = sc.positions[chainBreak.atom], end = chainBreak.end
+            let dir = unit(end - from), perp = CGPoint(x: -dir.y, y: dir.x)
+            surface.stroke(line(from, end), sideChainInk, stub)
+            var wave = Path()
+            wave.move(to: end - perp * 4.4)
+            wave.addQuadCurve(to: end, control: end - perp * 2.2 + dir * 2.4)
+            wave.addQuadCurve(to: end + perp * 4.4, control: end + perp * 2.2 - dir * 2.4)
+            surface.stroke(wave, sideChainInk, StrokeStyle(lineWidth: 1.0, lineCap: .round))
+        }
+        drawSkeletal(sc, on: surface, palette: palette, opacity: opacity,
+                     contacts: residue.contactAtoms, isLigand: false)
     }
 
     switch residue.kind {
     case .metal(let symbol):
         let color = palette.interaction(.metalCoord)
-        let disc = Path(ellipseIn: CGRect(x: residue.center.x - 15, y: residue.center.y - 15, width: 30, height: 30))
+        let disc = Path(ellipseIn: CGRect(x: residue.center.x - 14, y: residue.center.y - 14, width: 28, height: 28))
         surface.fill(disc, palette.paper)
-        surface.fill(disc, color.opacity(0.25 * opacity))
-        surface.stroke(disc, color.opacity(opacity), StrokeStyle(lineWidth: 1.6))
+        surface.fill(disc, color.opacity(0.22 * opacity))
+        surface.stroke(disc, color.opacity(opacity), StrokeStyle(lineWidth: 1.35))
         surface.text(symbol, font: .residue, color: ink, at: residue.center, anchor: .center)
     case .sideChain, .label:
         let color = palette.residue(residue.residueClass)
         let rect = residue.bubbleRect
         let bubble = Path(roundedRect: rect, cornerRadius: rect.height / 2, style: .continuous)
         surface.fill(bubble, palette.paper)
-        surface.fill(bubble, color.opacity(0.13 * opacity))
-        surface.stroke(bubble, color.opacity(opacity), StrokeStyle(lineWidth: 1.3))
+        surface.fill(bubble, color.opacity(0.11 * opacity))
+        surface.stroke(bubble, color.opacity(0.9 * opacity), StrokeStyle(lineWidth: 1.15))
         surface.text(residue.label, font: .residue, color: ink, at: residue.center, anchor: .center)
     }
 }
@@ -1298,8 +1610,8 @@ struct DiagramFigureLayout: Sendable {
     let legend: [(item: DiagramLegendItem, origin: CGPoint)]
 
     private static let margin: CGFloat = 28
-    private static let sampleWidth: CGFloat = 26
-    private static let rowHeight: CGFloat = 20
+    private static let sampleWidth: CGFloat = 40
+    private static let rowHeight: CGFloat = 22
 
     init(scene: DiagramScene) {
         let m = Self.margin
@@ -1332,8 +1644,8 @@ struct DiagramFigureLayout: Sendable {
         switch item {
         case .interaction(.hydrophobic):
             drawEyelash(DiagramScene.HydrophobicMark(
-                baseline: CGPoint(x: x + sampleWidth / 2, y: y + 4), normal: CGPoint(x: 0, y: -1),
-                span: 20, residue: 0, connectorEnd: nil),
+                center: CGPoint(x: x + sampleWidth / 2, y: y + 24), radius: 20, angle: -.pi / 2,
+                halfSpan: 0.62, sideSpokes: 2, residue: 0, connectorEnd: nil),
                 on: surface, color: palette.interaction(.hydrophobic))
         case .interaction(let type):
             surface.stroke(line(CGPoint(x: x, y: y), CGPoint(x: x + sampleWidth, y: y)),
@@ -1341,8 +1653,8 @@ struct DiagramFigureLayout: Sendable {
         case .residueClass(let cls):
             let r = CGRect(x: x + 3, y: y - 6, width: sampleWidth - 6, height: 12)
             let bubble = Path(roundedRect: r, cornerRadius: 6, style: .continuous)
-            surface.fill(bubble, palette.residue(cls).opacity(0.13))
-            surface.stroke(bubble, palette.residue(cls), StrokeStyle(lineWidth: 1.3))
+            surface.fill(bubble, palette.residue(cls).opacity(0.11))
+            surface.stroke(bubble, palette.residue(cls).opacity(0.9), StrokeStyle(lineWidth: 1.15))
         }
     }
 

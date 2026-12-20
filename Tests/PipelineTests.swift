@@ -145,6 +145,122 @@ final class PipelineTests: DockingTestCase {
 
     // MARK: - GA Docking: Core Validation
 
+    @MainActor
+    func testIndependentRestartsPreserveSeededPopulationAndCountPartialBatch() async throws {
+        let (engine, _, ligand, pocket) = try inlineTestSystem(ligandSmiles: "CC(=O)Oc1ccccc1C(=O)O")
+        var config = DockingConfig()
+        config.randomSeed = 17
+        config.populationSize = 257 // partial threadgroup, three populations fit in a batch
+        config.generationsPerRun = 7
+        config.localSearchSteps = 5
+        config.localSearchFrequency = 2
+        config.explicitRerankTopClusters = 0
+        config.numRuns = 1
+
+        func firstPopulation() throws -> [Float] {
+            let buffer = try XCTUnwrap(engine.bestPopulationBuffer)
+            let poses = buffer.contents().assumingMemoryBound(to: DockPose.self)
+            return (0..<config.populationSize).map { poses[$0].energy }
+        }
+
+        _ = await engine.runDocking(ligand: ligand, pocket: pocket, config: config, scoringMethod: .vina)
+        let reference = try firstPopulation()
+        XCTAssertEqual(engine.lastEvaluatedPoseCount, config.populationSize)
+
+        config.numRuns = 3
+        _ = await engine.runDocking(ligand: ligand, pocket: pocket, config: config, scoringMethod: .vina)
+        XCTAssertEqual(try firstPopulation(), reference)
+        XCTAssertEqual(engine.lastEvaluatedPoseCount, config.populationSize * config.numRuns)
+
+        config.numRuns = 4
+        let results = await engine.runDocking(ligand: ligand, pocket: pocket, config: config, scoringMethod: .vina)
+        XCTAssertFalse(results.isEmpty)
+        XCTAssertEqual(engine.currentGeneration, config.numGenerations - 1)
+        XCTAssertEqual(engine.lastEvaluatedPoseCount, config.populationSize * config.numRuns)
+        XCTAssertNotEqual(try firstPopulation(), reference)
+    }
+
+    @MainActor
+    func testReceptorReuseChecksTheWholeInputAndMapKind() throws {
+        let (engine, protein, ligand, pocket) = try inlineTestSystem(ligandSmiles: "CC")
+        let snapshot = ReceptorInput(protein)
+        func grid(_ types: [Int32] = [0, 1], box: BindingPocket? = nil,
+                  margin: Float = 2, spacing: Float = 1, skip: Bool = false) throws -> MTLBuffer {
+            engine.computeGridMaps(protein: protein, pocket: box ?? pocket, spacing: spacing,
+                                   ligandExtent: SIMD3(repeating: margin), requiredVinaTypes: types,
+                                   skipVinaAffinityBuild: skip)
+            return try XCTUnwrap(engine.gridSnapshot()?.vinaAffinityGridBuffer)
+        }
+        func forceField(_ box: BindingPocket) -> OpenMMPocketRefiner.PreparedReceptor {
+            OpenMMPocketRefiner.shared.inputs(protein: protein, ligand: ligand, pocket: box,
+                                             poses: [DockingResult]()).receptor
+        }
+        let original = try grid()
+        let packed = try XCTUnwrap(engine.proteinAtomBuffer)
+        let ff = forceField(pocket)
+        XCTAssertTrue(snapshot.matches(protein))
+        XCTAssertTrue(try grid([1, 0, 1]) === original)
+        XCTAssertTrue(forceField(pocket).atoms.isTriviallyIdentical(to: ff.atoms))
+        let otherType = try grid([0, 8])
+        XCTAssertFalse(otherType === original)
+        let wider = try grid([0, 8], margin: 3)
+        XCTAssertFalse(wider === otherType)
+        let finer = try grid([0, 8], margin: 3, spacing: 0.8)
+        XCTAssertFalse(finer === wider)
+        var displaced = pocket
+        displaced.center.x += 40
+        let shifted = try grid([0, 8], box: displaced, margin: 3, spacing: 0.8)
+        XCTAssertFalse(shifted === finer)
+        XCTAssertTrue(engine.proteinAtomBuffer === packed)
+        let elsewhere = forceField(displaced)
+        XCTAssertTrue(elsewhere.atoms.allSatisfy { !$0.isPocket })
+        XCTAssertTrue(ff.atoms.contains { $0.isPocket })
+        let inactive = try grid(skip: true)
+        XCTAssertFalse(inactive === shifted)
+        let restored = try grid()
+        XCTAssertFalse(restored === inactive)
+        XCTAssertEqual(Data(bytes: original.contents(), count: original.length),
+                       Data(bytes: restored.contents(), count: restored.length))
+
+        let middle = try XCTUnwrap(protein.atoms.indices.dropFirst().dropLast().first { protein.atoms[$0].element != .H })
+        protein.atoms[middle].charge += 0.25
+        XCTAssertFalse(snapshot.matches(protein))
+        let charged = try grid()
+        XCTAssertFalse(charged === restored)
+        XCTAssertFalse(engine.proteinAtomBuffer === packed)
+        let beforeMove = forceField(pocket)
+        protein.atoms[middle].position.x += 1
+        XCTAssertFalse(try grid() === charged)
+        let afterMove = forceField(pocket)
+        XCTAssertFalse(afterMove.atoms.isTriviallyIdentical(to: beforeMove.atoms))
+        XCTAssertNotEqual(beforeMove.atoms.map(\.x), afterMove.atoms.map(\.x))
+        let beforeBond = ReceptorInput(protein)
+        let last = try grid()
+        XCTAssertFalse(protein.bonds.isEmpty)
+        protein.bonds[0].isRotatable.toggle()
+        XCTAssertFalse(beforeBond.matches(protein))
+        XCTAssertFalse(try grid() === last)
+    }
+
+    @MainActor
+    func testAffinityMapsMatchSingleTypeAcrossBatchBoundaries() throws {
+        let (engine, protein, _, pocket) = try inlineTestSystem(ligandSmiles: "CC")
+        func mapValues(_ types: [Int32]) throws -> [Float16] {
+            engine.computeGridMaps(protein: protein, pocket: pocket, spacing: 1, requiredVinaTypes: types)
+            let buffer = try XCTUnwrap(engine.gridSnapshot()?.vinaAffinityGridBuffer)
+            return Array(UnsafeBufferPointer(start: buffer.contents().assumingMemoryBound(to: Float16.self),
+                                             count: buffer.length / MemoryLayout<Float16>.stride))
+        }
+
+        let types = Array(Int32(0)...18)
+        let maps = try mapValues(types)
+        for index in [0, 7, 8, 15, 16, 18] {
+            let single = try mapValues([types[index]])
+            let start = index * single.count
+            XCTAssertEqual(Array(maps[start..<(start + single.count)]), single)
+        }
+    }
+
     /// Full GA pipeline with aspirin — validates results are non-empty, finite, sorted,
     /// and have valid atom positions.
     @MainActor
@@ -435,6 +551,62 @@ final class PipelineTests: DockingTestCase {
     }
 
     // MARK: - Graceful Stop
+
+    @MainActor
+    func testStopBeforePreparationHoldsEngineUntilTaskExits() async throws {
+        let (_, protein, ligand, pocket) = try inlineTestSystem(ligandSmiles: "C1CCCCC1")
+        let vm = AppViewModel()
+        vm.molecules.protein = protein
+        vm.molecules.ligand = ligand
+        vm.docking.selectedPocket = pocket
+        let entry = LigandEntry(name: ligand.name, smiles: "C1CCCCC1", atoms: ligand.atoms,
+                                bonds: ligand.bonds, isPrepared: true)
+
+        // Stop on the same actor turn, before either preparation can start.
+        let single = try XCTUnwrap(vm.runDocking())
+        vm.stopDocking()
+        XCTAssertTrue(vm.docking.isStoppingDocking)
+        XCTAssertNil(vm.runDocking())
+        XCTAssertNil(vm.dockEntries([entry]))
+        let producedResults = await single.value
+        XCTAssertFalse(producedResults)
+        XCTAssertFalse(vm.docking.isDocking)
+        XCTAssertNil(vm.docking.singleDockingTask)
+        XCTAssertTrue(vm.docking.dockingResults.isEmpty)
+        XCTAssertNil(vm.docking.dockingEngine)
+
+        let batch = try XCTUnwrap(vm.dockEntries([entry]))
+        vm.cancelBatchDocking()
+        XCTAssertTrue(vm.docking.isStoppingDocking)
+        XCTAssertNil(vm.runDocking())
+        XCTAssertNil(vm.dockEntries([entry]))
+        await batch.value
+        XCTAssertFalse(vm.docking.isStoppingDocking)
+        XCTAssertFalse(vm.docking.isBatchDocking)
+        XCTAssertNil(vm.docking.batchDockingTask)
+        XCTAssertTrue(vm.docking.batchResults.isEmpty)
+        XCTAssertEqual(vm.docking.batchProgress.current, 0)
+        XCTAssertNil(vm.docking.dockingEngine)
+        XCTAssertNil(vm.docking.preparedProteinCache)
+    }
+
+    @MainActor
+    func testReplacingInputDiscardsPendingRun() async throws {
+        let (_, protein, ligand, pocket) = try inlineTestSystem(ligandSmiles: "CCO")
+        let vm = AppViewModel()
+        vm.molecules.protein = protein
+        vm.molecules.ligand = ligand
+        vm.docking.selectedPocket = pocket
+        let single = try XCTUnwrap(vm.runDocking())
+        vm.clearLigand()
+        let completed = await single.value
+        XCTAssertFalse(completed)
+        XCTAssertFalse(vm.docking.isDocking)
+        XCTAssertNil(vm.molecules.ligand)
+        XCTAssertNil(vm.docking.originalDockingLigand)
+        XCTAssertNil(vm.docking.dockingEngine)
+        XCTAssertTrue(vm.docking.dockingResults.isEmpty)
+    }
 
     @MainActor
     func testStopDocking() async throws {

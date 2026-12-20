@@ -25,6 +25,17 @@ final class PreparationMinimizer: @unchecked Sendable {
     let queue: MTLCommandQueue
 
     private let vdwRestraintPipeline: MTLComputePipelineState
+    private let scratchLock = NSLock()
+    private var atomScratchBuf: MTLBuffer?
+    private var refScratchBuf: MTLBuffer?
+    private var energyScratchBuf: MTLBuffer?
+    private var gradScratchBuf: MTLBuffer?
+    private var exclOffsetScratchBuf: MTLBuffer?
+    private var exclPartnerScratchBuf: MTLBuffer?
+    private var exclScaleScratchBuf: MTLBuffer?
+
+    /// Must match PREP_TILE_SIZE in PreparationMinimizeCompute.metal.
+    private static let tileSize = 128
 
     // MARK: - Types
 
@@ -48,38 +59,64 @@ final class PreparationMinimizer: @unchecked Sendable {
         let converged: Bool
     }
 
-    // MARK: - Init
+    // MARK: - Cached GPU State
 
-    init?(device: MTLDevice) {
+    private struct GPUContext {
+        let queue: MTLCommandQueue
+        let vdwRestraintPipeline: MTLComputePipelineState
+    }
+
+    private static let gpuCacheLock = NSLock()
+    private nonisolated(unsafe) static var gpuContextCache: [UInt64: GPUContext] = [:]
+
+    private static func cachedGPUContext(for device: MTLDevice) -> GPUContext? {
+        let key = device.registryID
+        gpuCacheLock.lock()
+        defer { gpuCacheLock.unlock() }
+        if let cached = gpuContextCache[key] { return cached }
         guard let queue = device.makeCommandQueue(),
               let library = device.makeDefaultLibrary(),
               let vdwFunction = library.makeFunction(name: "prep_vdw_restraint"),
               let vdwPipeline = try? device.makeComputePipelineState(function: vdwFunction)
         else { return nil }
+        let ctx = GPUContext(queue: queue, vdwRestraintPipeline: vdwPipeline)
+        gpuContextCache[key] = ctx
+        return ctx
+    }
 
+    // MARK: - Init
+
+    init?(device: MTLDevice) {
+        guard let ctx = Self.cachedGPUContext(for: device) else { return nil }
         self.device = device
-        self.queue = queue
-        self.vdwRestraintPipeline = vdwPipeline
+        self.queue = ctx.queue
+        self.vdwRestraintPipeline = ctx.vdwRestraintPipeline
     }
 
     // MARK: - Buffer Helpers
 
-    private func makeBuffer<T>(_ data: [T]) -> MTLBuffer? {
-        data.withUnsafeBufferPointer { ptr in
-            device.makeBuffer(bytes: ptr.baseAddress!,
-                              length: ptr.count * MemoryLayout<T>.stride,
-                              options: .storageModeShared)
+    private func ensureScratch(_ slot: inout MTLBuffer?, minBytes: Int) -> MTLBuffer? {
+        let needed = max(minBytes, 64)
+        if let existing = slot, existing.length >= needed {
+            return existing
         }
+        let allocBytes = max(needed, (slot?.length ?? 0) * 2)
+        guard let buf = device.makeBuffer(length: allocBytes, options: .storageModeShared) else {
+            return nil
+        }
+        slot = buf
+        return buf
     }
 
-    private func makeBuffer<T>(count: Int, type: T.Type = T.self) -> MTLBuffer? {
-        device.makeBuffer(length: count * MemoryLayout<T>.stride, options: .storageModeShared)
-    }
-
-    private func threadgroupConfig(pipeline: MTLComputePipelineState, count: Int) -> (MTLSize, MTLSize) {
-        let threadWidth = min(pipeline.maxTotalThreadsPerThreadgroup, 256)
-        return (MTLSize(width: count, height: 1, depth: 1),
-                MTLSize(width: threadWidth, height: 1, depth: 1))
+    private func ensureAndCopy<T>(_ slot: inout MTLBuffer?, data: [T]) -> MTLBuffer? {
+        let bytes = max(data.count, 1) * MemoryLayout<T>.stride
+        guard let buf = ensureScratch(&slot, minBytes: bytes) else { return nil }
+        if !data.isEmpty {
+            _ = data.withUnsafeBytes { raw in
+                memcpy(buf.contents(), raw.baseAddress!, data.count * MemoryLayout<T>.stride)
+            }
+        }
+        return buf
     }
 
     // MARK: - Minimize
@@ -108,14 +145,17 @@ final class PreparationMinimizer: @unchecked Sendable {
             x[i * 3 + 2] = input.atoms[i].position.z
         }
 
-        // Build bond data (harmonic, evaluated on the CPU)
-        let loopBonds = input.bonds.compactMap { bond -> LoopRefineBond? in
-            let i1 = bond.atomIndex1
-            let i2 = bond.atomIndex2
-            guard i1 < atomCount, i2 < atomCount else { return nil }
+        // Build SoA bond arrays once for 4-wide NEON harmonic evaluation every L-BFGS step
+        var bondA1: [Int32] = [], bondA2: [Int32] = []
+        var bondLen: [Float] = [], bondK: [Float] = []
+        bondA1.reserveCapacity(input.bonds.count); bondA2.reserveCapacity(input.bonds.count)
+        bondLen.reserveCapacity(input.bonds.count); bondK.reserveCapacity(input.bonds.count)
+        for bond in input.bonds {
+            let i1 = bond.atomIndex1, i2 = bond.atomIndex2
+            guard i1 < atomCount, i2 < atomCount else { continue }
             let dist = simd_distance(input.atoms[i1].position, input.atoms[i2].position)
-            return LoopRefineBond(atom1: UInt32(i1), atom2: UInt32(i2),
-                                  length: max(dist, 0.5), k: 300.0)  // kcal/mol/A^2
+            bondA1.append(Int32(i1)); bondA2.append(Int32(i2))
+            bondLen.append(max(dist, 0.5)); bondK.append(300.0)
         }
 
         // Reference atoms carry the restraint anchors plus the per-atom LJ parameters
@@ -136,7 +176,7 @@ final class PreparationMinimizer: @unchecked Sendable {
             )
         }
 
-        var params = PrepMinParams(
+        let params = PrepMinParams(
             atomCount: UInt32(atomCount),
             restraintK_backbone: restraintK_backbone,
             restraintK_existing: restraintK_existing,
@@ -149,24 +189,22 @@ final class PreparationMinimizer: @unchecked Sendable {
 
         let exclusions = Self.buildExclusions(atomCount: atomCount, bonds: input.bonds)
 
-        // Buffers are allocated once and reused by every energy/gradient evaluation;
-        // only the current positions are rewritten in `atomBuf` per call.
-        // Metal buffers cannot be empty, so the partner/scale arrays get a dummy entry.
-        guard let atomBuf = makeBuffer(refAtoms),
-              let refBuf = makeBuffer(refAtoms),
-              let paramBuf = device.makeBuffer(bytes: &params,
-                                               length: MemoryLayout<PrepMinParams>.stride,
-                                               options: .storageModeShared),
-              let energyBuf = makeBuffer(count: atomCount, type: Float.self),
-              let gradBuf = makeBuffer(count: atomCount, type: SIMD3<Float>.self),
-              let exclOffsetBuf = makeBuffer(exclusions.offsets),
-              let exclPartnerBuf = makeBuffer(exclusions.partners.isEmpty ? [UInt32(0)] : exclusions.partners),
-              let exclScaleBuf = makeBuffer(exclusions.scales.isEmpty ? [Float(0)] : exclusions.scales)
+        // Reuse persistent grow-only scratch buffers; parameters are passed inline via setBytes.
+        scratchLock.lock()
+        defer { scratchLock.unlock() }
+
+        guard let atomBuf = ensureAndCopy(&atomScratchBuf, data: refAtoms),
+              let refBuf = ensureAndCopy(&refScratchBuf, data: refAtoms),
+              let energyBuf = ensureScratch(&energyScratchBuf, minBytes: atomCount * MemoryLayout<Float>.stride),
+              let gradBuf = ensureScratch(&gradScratchBuf, minBytes: atomCount * MemoryLayout<SIMD3<Float>>.stride),
+              let exclOffsetBuf = ensureAndCopy(&exclOffsetScratchBuf, data: exclusions.offsets),
+              let exclPartnerBuf = ensureAndCopy(&exclPartnerScratchBuf, data: exclusions.partners.isEmpty ? [UInt32(0)] : exclusions.partners),
+              let exclScaleBuf = ensureAndCopy(&exclScaleScratchBuf, data: exclusions.scales.isEmpty ? [Float(0)] : exclusions.scales)
         else {
             return MinimizationOutput(positions: input.atoms.map(\.position), finalEnergy: 0,
                                       iterations: 0, converged: false)
         }
-        let buffers = EvaluationBuffers(atoms: atomBuf, reference: refBuf, params: paramBuf,
+        let buffers = EvaluationBuffers(atoms: atomBuf, reference: refBuf,
                                         energies: energyBuf, gradients: gradBuf,
                                         exclusionOffsets: exclOffsetBuf,
                                         exclusionPartners: exclPartnerBuf,
@@ -189,7 +227,11 @@ final class PreparationMinimizer: @unchecked Sendable {
                     positions: positions,
                     gradient: &gradient,
                     atomCount: atomCount,
-                    bonds: loopBonds,
+                    bondA1: bondA1,
+                    bondA2: bondA2,
+                    bondLen: bondLen,
+                    bondK: bondK,
+                    params: params,
                     buffers: buffers
                 )
             }
@@ -262,7 +304,6 @@ final class PreparationMinimizer: @unchecked Sendable {
     private struct EvaluationBuffers {
         let atoms: MTLBuffer
         let reference: MTLBuffer
-        let params: MTLBuffer
         let energies: MTLBuffer
         let gradients: MTLBuffer
         let exclusionOffsets: MTLBuffer
@@ -274,7 +315,11 @@ final class PreparationMinimizer: @unchecked Sendable {
         positions: [Float],
         gradient: inout [Float],
         atomCount: Int,
-        bonds: [LoopRefineBond],
+        bondA1: [Int32],
+        bondA2: [Int32],
+        bondLen: [Float],
+        bondK: [Float],
+        params: PrepMinParams,
         buffers: EvaluationBuffers
     ) -> Float {
         // Update current positions in place (sigma/epsilon/region stay as initialized)
@@ -289,22 +334,29 @@ final class PreparationMinimizer: @unchecked Sendable {
             return Float.greatestFiniteMagnitude
         }
 
-        // VDW + Restraint kernel
+        // VDW + Restraint kernel (128-atom tiled threadgroups)
+        var localParams = params
         encoder.setComputePipelineState(vdwRestraintPipeline)
         encoder.setBuffer(buffers.atoms, offset: 0, index: 0)
         encoder.setBuffer(buffers.reference, offset: 0, index: 1)
-        encoder.setBuffer(buffers.params, offset: 0, index: 2)
+        encoder.setBytes(&localParams, length: MemoryLayout<PrepMinParams>.stride, index: 2)
         encoder.setBuffer(buffers.energies, offset: 0, index: 3)
         encoder.setBuffer(buffers.gradients, offset: 0, index: 4)
         encoder.setBuffer(buffers.exclusionOffsets, offset: 0, index: 5)
         encoder.setBuffer(buffers.exclusionPartners, offset: 0, index: 6)
         encoder.setBuffer(buffers.exclusionScales, offset: 0, index: 7)
-        let (grid, tg) = threadgroupConfig(pipeline: vdwRestraintPipeline, count: atomCount)
-        encoder.dispatchThreads(grid, threadsPerThreadgroup: tg)
+        let numGroups = (atomCount + Self.tileSize - 1) / Self.tileSize
+        encoder.dispatchThreadgroups(
+            MTLSize(width: numGroups, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: Self.tileSize, height: 1, depth: 1)
+        )
         encoder.endEncoding()
 
         cmdBuf.commit()
         cmdBuf.waitUntilCompleted()
+        guard cmdBuf.status == .completed else {
+            return Float.greatestFiniteMagnitude
+        }
 
         // Read back results
         var totalEnergy: Float = 0
@@ -321,26 +373,11 @@ final class PreparationMinimizer: @unchecked Sendable {
             gradient[i*3 + 2] = g.z
         }
 
-        // Add bond energy (CPU, simple harmonic)
-        for bond in bonds {
-            let i1 = Int(bond.atom1)
-            let i2 = Int(bond.atom2)
-            let p1 = SIMD3<Float>(positions[i1*3], positions[i1*3+1], positions[i1*3+2])
-            let p2 = SIMD3<Float>(positions[i2*3], positions[i2*3+1], positions[i2*3+2])
-            let diff = p1 - p2
-            let r = simd_length(diff)
-            guard r > 1e-6 else { continue }
-            let dr = r - bond.length
-            let k = bond.k
-            totalEnergy += 0.5 * k * dr * dr
-            let dEdr = k * dr / r
-            let gContrib = dEdr * diff
-            gradient[i1*3]     += gContrib.x
-            gradient[i1*3 + 1] += gContrib.y
-            gradient[i1*3 + 2] += gContrib.z
-            gradient[i2*3]     -= gContrib.x
-            gradient[i2*3 + 1] -= gContrib.y
-            gradient[i2*3 + 2] -= gContrib.z
+        // Add bond energy & gradient (4-wide ARM64 NEON)
+        if !bondA1.isEmpty {
+            totalEnergy += druse_neon_harmonic_bonds(
+                positions, bondA1, bondA2, bondLen, bondK, bondA1.count, &gradient
+            )
         }
 
         return totalEnergy

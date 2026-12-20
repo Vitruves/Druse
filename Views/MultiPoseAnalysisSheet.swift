@@ -48,9 +48,7 @@ struct MultiPoseAnalysisSheet: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         } footer: {
-            Button("Done") { dismiss() }
-                .buttonStyle(DSPrimaryButtonStyle(fullWidth: false))
-                .keyboardShortcut(.defaultAction)
+            DSDoneButton(shortcut: .defaultAction) { dismiss() }
         }
         .frame(minWidth: 560, idealWidth: 680, minHeight: 480, idealHeight: 580)
     }
@@ -357,7 +355,7 @@ private struct InteractionFingerprintView: View {
     }
 
     private var noContactsMessage: String {
-        if viewModel.docking.scoringMethod.accountedInteractionTypes.isEmpty {
+        if viewModel.docking.resultScoringMethod.accountedInteractionTypes.isEmpty {
             return "Current scoring method has no per-interaction terms — interaction fingerprints are unavailable. Switch to Vina or Drusina to inspect contacts."
         }
         return "No protein–ligand contacts detected for the selected poses."

@@ -13,17 +13,34 @@
 #include <cstring>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 using namespace RDKit;
 
+extern "C" {
+typedef struct {
+    int32_t atomCount;
+    float *coords;
+    int32_t *atomicNums;
+    bool *isAromatic;
+    int32_t bondCount;
+    DruseBond *bonds;
+} DruseCchem2DCoords;
+
+bool druse_cchem_compute_2d_coords_raw(const char *smiles, DruseCchem2DCoords *out);
+void druse_cchem_2d_coords_free(DruseCchem2DCoords *res);
+char* druse_cchem_mol_to_svg_raw(const char *smiles, int32_t width, int32_t height);
+}
+
+static std::mutex g_rdkit_2d_mutex;
+
 // ============================================================================
-// 2D Coordinate Generation (RDDepict)
+// 2D Coordinate Generation (cchem ARM NEON primary, RDDepict fallback)
 // ============================================================================
 
-Druse2DResult* druse_compute_2d_coords(const char *smiles) {
-    if (!smiles || !smiles[0]) return nullptr;
-
+static Druse2DResult* compute_2d_coords_rdkit(const char *smiles) {
+    std::lock_guard<std::mutex> lock(g_rdkit_2d_mutex);
     Druse2DResult *res = nullptr;
     try {
         std::unique_ptr<RWMol> mol(SmilesToMol(smiles));
@@ -85,6 +102,35 @@ Druse2DResult* druse_compute_2d_coords(const char *smiles) {
     }
 }
 
+Druse2DResult* druse_compute_2d_coords(const char *smiles) {
+    if (!smiles || !smiles[0]) return nullptr;
+
+    // Fast path: cchem pure-C11 / ARM NEON 2D layout + exact blossom Kekulization
+    DruseCchem2DCoords raw{};
+    if (druse_cchem_compute_2d_coords_raw(smiles, &raw) && raw.atomCount > 0) {
+        auto *res = new Druse2DResult();
+        res->atomCount = raw.atomCount;
+        res->bondCount = raw.bondCount;
+        res->coords = new float[(size_t)raw.atomCount * 2];
+        res->atomicNums = new int32_t[(size_t)raw.atomCount];
+        res->isAromatic = new bool[(size_t)raw.atomCount];
+        res->bonds = (raw.bondCount > 0) ? new DruseBond[(size_t)raw.bondCount] : nullptr;
+
+        std::memcpy(res->coords, raw.coords, (size_t)raw.atomCount * 2 * sizeof(float));
+        std::memcpy(res->atomicNums, raw.atomicNums, (size_t)raw.atomCount * sizeof(int32_t));
+        std::memcpy(res->isAromatic, raw.isAromatic, (size_t)raw.atomCount * sizeof(bool));
+        if (raw.bondCount > 0) {
+            std::memcpy(res->bonds, raw.bonds, (size_t)raw.bondCount * sizeof(DruseBond));
+        }
+        druse_cchem_2d_coords_free(&raw);
+        return res;
+    }
+    druse_cchem_2d_coords_free(&raw);
+
+    // Fallback: RDKit CoordGen for exotic / organometallic / non-standard SMILES
+    return compute_2d_coords_rdkit(smiles);
+}
+
 void druse_free_2d_result(Druse2DResult *result) {
     if (!result) return;
     delete[] result->coords;
@@ -95,15 +141,20 @@ void druse_free_2d_result(Druse2DResult *result) {
 }
 
 // ============================================================================
-// SVG Depiction (MolDraw2DSVG)
+// SVG Depiction (cchem pure-C primary, RDKit MolDraw2DSVG fallback)
 // ============================================================================
-// Produces publication-quality 2D depictions with:
-// - Wedge/dash stereo bonds
-// - Proper aromatic ring notation
-// - Element coloring (CPK scheme)
-// - Clean CoordGen layout
 
-char* druse_mol_to_svg(const char *smiles, int32_t width, int32_t height) {
+char* druse_mol_to_svg_cchem(const char *smiles, int32_t width, int32_t height) {
+    char *raw = druse_cchem_mol_to_svg_raw(smiles, width, height);
+    if (!raw) return nullptr;
+    size_t len = std::strlen(raw);
+    char *result = new char[len + 1];
+    std::memcpy(result, raw, len + 1);
+    std::free(raw);
+    return result;
+}
+
+char* druse_mol_to_svg_rdkit(const char *smiles, int32_t width, int32_t height) {
     if (!smiles || !smiles[0]) return nullptr;
     if (width <= 0 || height <= 0 || width > 4096 || height > 4096) return nullptr;
 
@@ -116,6 +167,8 @@ char* druse_mol_to_svg(const char *smiles, int32_t width, int32_t height) {
         unsigned char ch = static_cast<unsigned char>(smiles[i]);
         if (ch < 0x20 || ch >= 0x7F) return nullptr;
     }
+
+    std::lock_guard<std::mutex> lock(g_rdkit_2d_mutex);
 
     std::unique_ptr<RWMol> mol;
     try {
@@ -172,4 +225,11 @@ char* druse_mol_to_svg(const char *smiles, int32_t width, int32_t height) {
     }
 }
 
-// druse_free_string already defined in druse_core.cpp
+char* druse_mol_to_svg(const char *smiles, int32_t width, int32_t height) {
+    if (char *fast = druse_mol_to_svg_cchem(smiles, width, height)) {
+        return fast;
+    }
+    return druse_mol_to_svg_rdkit(smiles, width, height);
+}
+
+// druse_free_string already defined in druse_core_io.cpp

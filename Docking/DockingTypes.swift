@@ -5,6 +5,25 @@ import Foundation
 @preconcurrency import MetalKit
 import simd
 
+/// Keep the value arrays alive for the lifetime of a cached calculation.
+/// Copy-on-write makes an edit to any atom or bond invalidate the snapshot,
+/// including in-place changes on a Molecule whose UUID has not changed.
+struct ReceptorInput: Sendable {
+    let atoms: [Atom]
+    let bonds: [Bond]
+
+    @MainActor
+    init(_ molecule: Molecule) {
+        atoms = molecule.atoms
+        bonds = molecule.bonds
+    }
+
+    @MainActor
+    func matches(_ molecule: Molecule) -> Bool {
+        atoms.isTriviallyIdentical(to: molecule.atoms) && bonds.isTriviallyIdentical(to: molecule.bonds)
+    }
+}
+
 // MARK: - Docking Configuration
 
 enum TorsionSearchPreset: String, CaseIterable, Sendable, Codable {
@@ -27,7 +46,43 @@ enum TorsionSearchPreset: String, CaseIterable, Sendable, Codable {
     }
 }
 
+enum PocketRefinement: String, Sendable, CaseIterable {
+    case metal, openmm, off
+
+    var title: String {
+        switch self {
+        case .metal: "Metal"
+        case .openmm: "OpenMM"
+        case .off: "Off"
+        }
+    }
+}
+
+/// Initial pose placement strategy before GA/REMC search.
+enum PlacementMethod: String, CaseIterable, Sendable, Codable {
+    case hybrid = "Hybrid"
+    case triangle = "Triangle"
+    case random = "Random"
+
+    var help: String {
+        switch self {
+        case .hybrid: "Combines alpha-sphere Triangle Matcher / pharmacophore seeds with random exploration"
+        case .triangle: "Prioritizes alpha-sphere Triangle Matcher and constraint-aligned geometric seeds"
+        case .random: "Uniform stochastic initialization inside the search box"
+        }
+    }
+}
+
+/// Energy preserves classic Vina ordering. Site combines the energy with
+/// local contacts and agreement among poses for a known binding site.
+enum VinaRanking: String, Sendable, Codable {
+    case energy, site
+}
+
 struct DockingConfig: Sendable {
+    var vinaRanking: VinaRanking = .energy
+    var pocketRefinement: PocketRefinement = .metal
+
     // Population and search
     var populationSize: Int = 300
     var numRuns: Int = 3             // independent Monte Carlo trajectory batches
@@ -90,22 +145,26 @@ struct DockingConfig: Sendable {
 
     // Post-docking refinement
     var gfn2Refinement: GFN2RefinementConfig = GFN2RefinementConfig()
-    var useAFv4Rescore: Bool = false  // DruseAF v4 PGN neural rescoring of top poses
+    var complexRefinementEnabled: Bool = false
+    var complexRefinement: ComplexRefinementConfig = ComplexRefinementConfig()
 
     // Search method
     var searchMethod: SearchMethod = .genetic
 
+    // Initial placement method (MOE-style Triangle Matcher + pharmacophore seeding)
+    var placementMethod: PlacementMethod = .hybrid
+
     // Fragment-Based Docking config
     var fragment: FragmentDockingConfig = FragmentDockingConfig()
-
-    // Diffusion-Guided Docking config
-    var diffusion: DiffusionDockingConfig = DiffusionDockingConfig()
 
     // Parallel Tempering config
     var replicaExchange: ParallelTemperingConfig = ParallelTemperingConfig()
 
     // Ensemble multi-start docking: dock all qualifying forms × conformers
     var ensemble: EnsembleDockingConfig = EnsembleDockingConfig()
+
+    // Structural / displaceable water handling (Jalon 3B)
+    var waterDockingMode: WaterDockingMode = .fixed
 
     // Auto mode: adapt parameters to protein/ligand/pocket complexity
     var autoMode: Bool = false
@@ -137,6 +196,25 @@ struct DockingConfig: Sendable {
         case .manual:
             break
         }
+    }
+
+    /// Fragment growth requires an explicit choice.
+    static func automaticSearchMethod(torsions: Int) -> SearchMethod {
+        torsions > 6 ? .parallelTempering : .genetic
+    }
+
+    /// Share the tuned search parameters without overwriting the selected
+    /// scoring model, pose order, or post-processing options.
+    mutating func applySearchBudget(_ tuned: DockingConfig) {
+        populationSize = tuned.populationSize
+        generationsPerRun = tuned.generationsPerRun
+        numRuns = tuned.numRuns
+        gridSpacing = tuned.gridSpacing
+        localSearchFrequency = tuned.localSearchFrequency
+        localSearchSteps = tuned.localSearchSteps
+        explorationPhaseRatio = tuned.explorationPhaseRatio
+        explorationTranslationStep = tuned.explorationTranslationStep
+        explorationMutationRate = tuned.explorationMutationRate
     }
 
     /// Compute adaptive docking parameters based on system complexity.
@@ -196,15 +274,7 @@ struct DockingConfig: Sendable {
             config.localSearchSteps = 20
         }
 
-        // --- Search method: auto-select based on flexibility ---
-        if ligandRotatableBonds > 10 {
-            config.searchMethod = .fragmentBased
-        } else if ligandRotatableBonds > 6 {
-            config.searchMethod = .parallelTempering
-        } else {
-            config.searchMethod = .genetic
-        }
-
+        config.searchMethod = automaticSearchMethod(torsions: ligandRotatableBonds)
         return config
     }
 }
@@ -252,27 +322,6 @@ struct FragmentDockingConfig: Sendable {
     }
 }
 
-// MARK: - Diffusion-Guided Docking Config
-
-struct DiffusionDockingConfig: Sendable {
-    /// Number of reverse diffusion denoising steps.
-    var numDenoisingSteps: Int = 50
-    /// Number of poses generated in parallel via the diffusion process.
-    var numParallelPoses: Int = 128
-    /// Noise variance schedule type.
-    var noiseSchedule: NoiseSchedule = .cosine
-    /// Scale factor for DruseAF attention gradient guidance.
-    var guidanceScale: Float = 1.0
-    /// Vina gradient local search steps after diffusion completes.
-    var refinementSteps: Int = 30
-
-    enum NoiseSchedule: String, CaseIterable, Sendable {
-        case linear   = "Linear"
-        case cosine   = "Cosine"
-        case quadratic = "Quadratic"
-    }
-}
-
 // MARK: - Parallel Tempering Config
 
 struct ParallelTemperingConfig: Sendable {
@@ -311,7 +360,7 @@ struct VRAMEstimate: Sendable {
 struct DockingResult: Identifiable, Sendable {
     var id: Int
     var pose: DockPoseSwift
-    var energy: Float           // total score (kcal/mol for Vina/Drusina/PIGNet2; -pKd*conf for DruseAF)
+    var energy: Float           // kcal/mol
     var stericEnergy: Float     // gauss1 + gauss2 + repulsion
     var hydrophobicEnergy: Float
     var hbondEnergy: Float
@@ -321,6 +370,9 @@ struct DockingResult: Identifiable, Sendable {
     var clusterRank: Int = 0
     var transformedAtomPositions: [SIMD3<Float>] = []
     var refinementEnergy: Float? = nil
+    /// Lower is better, zero at the head of this ligand's population.
+    /// This is a relative ranking cost, unsuitable for comparing affinities.
+    var siteRankDelta: Float? = nil
 
     // Drusina extended scoring correction (populated when scoring method is .drusina)
     var drusinaCorrection: Float = 0
@@ -342,21 +394,15 @@ struct DockingResult: Identifiable, Sendable {
     var formLabel: String? = nil            // chemical form label (e.g. "Taut2", "prot_Amine+Taut1")
     var formPopulation: Float? = nil        // Boltzmann population fraction of this form
 
+    // Complex force-field + GBSA refinement / rescoring outputs (Jalon 2)
+    var gbwsaEnergy: Float? = nil           // calibrated GBVI/WSA-like binding score (kcal/mol)
+    var refinedPocketPositions: [SIMD3<Float>]? = nil
+
+    // Multi-receptor ensemble metadata (Jalon 3C)
+    var receptorModelID: String? = nil
+
     // PoseBusters-style validity report (populated post-dock)
     var validity: PoseValidity? = nil
-
-    /// The display score depending on the active scoring method.
-    func displayScore(method: ScoringMethod) -> Float {
-        switch method {
-        case .vina:          return energy
-        case .drusina:       return energy  // energy already includes Drusina corrections
-        case .druseAffinity: return stericEnergy  // pKd stored in stericEnergy by DruseAF shader
-        case .pignet2:       return energy  // physics-decomposed kcal/mol
-        }
-    }
-
-    /// Confidence score from DruseAF (0–1), stored in hydrophobicEnergy field.
-    var afConfidence: Float { hydrophobicEnergy }
 
     /// The part of `energy` not shown as an intermolecular term or torsion: ligand
     /// intramolecular energy (relative to the reference conformer), out-of-box and
@@ -400,7 +446,7 @@ struct DockPoseSwift: Sendable {
     var chiAngles: [Float] = []
 }
 
-struct PreparedDockingLigand {
+struct PreparedDockingLigand: Sendable {
     var heavyAtoms: [Atom]
     var heavyBonds: [Bond]
     var centroid: SIMD3<Float>
@@ -408,9 +454,9 @@ struct PreparedDockingLigand {
 }
 
 struct DockingGridSnapshot {
-    let stericGridBuffer: MTLBuffer
-    let hydrophobicGridBuffer: MTLBuffer
-    let hbondGridBuffer: MTLBuffer
+    let stericGridBuffer: MTLBuffer?
+    let hydrophobicGridBuffer: MTLBuffer?
+    let hbondGridBuffer: MTLBuffer?
     let gridParamsBuffer: MTLBuffer
     let gridParams: GridParams
     // Unified Vina affinity maps for full GA scoring (optional, populated when available)
@@ -495,14 +541,12 @@ extension ScoringMethod {
     /// Interaction types that this scoring function actually accounts for.
     /// Used to gate the live interaction display so users don't see lines
     /// (e.g. π-stacking under Vina) that don't influence the score.
-    /// DruseAFv4 is a learned/opaque scorer with no per-interaction terms,
-    /// so the empty set hides interaction lines entirely for that method.
     var accountedInteractionTypes: Set<MolecularInteraction.InteractionType> {
         switch self {
         case .vina:          return [.hbond, .hydrophobic]
         case .drusina:       return Set(MolecularInteraction.InteractionType.allCases)
         case .pignet2:       return [.hbond, .hydrophobic, .metalCoord]
-        case .druseAffinity: return []
+        case .drusML1:       return [.hbond, .hydrophobic, .saltBridge, .metalCoord]
         }
     }
 }

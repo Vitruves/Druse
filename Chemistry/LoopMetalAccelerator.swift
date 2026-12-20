@@ -24,54 +24,127 @@ final class LoopMetalAccelerator: @unchecked Sendable {
     let device: MTLDevice
     let queue: MTLCommandQueue
 
-    private let bondPipeline: MTLComputePipelineState
-    private let anglePipeline: MTLComputePipelineState
-    private let torsionPipeline: MTLComputePipelineState
-    private let stericPipeline: MTLComputePipelineState
+    private let bondCSRPipeline: MTLComputePipelineState
+    private let angleCSRPipeline: MTLComputePipelineState
+    private let torsionCSRPipeline: MTLComputePipelineState
+    private let stericCSRPipeline: MTLComputePipelineState
+    private let sdStepPipeline: MTLComputePipelineState
 
-    init?(device: MTLDevice) {
+    /// Persistent grow-only scratch buffers synchronized by `scratchLock`.
+    private let scratchLock = NSLock()
+    private var atomBuf: MTLBuffer?
+    private var loopIdxBuf: MTLBuffer?
+    private var bondBuf: MTLBuffer?
+    private var bondCSROffBuf: MTLBuffer?
+    private var bondCSRIdxBuf: MTLBuffer?
+    private var angleBuf: MTLBuffer?
+    private var angleCSROffBuf: MTLBuffer?
+    private var angleCSRIdxBuf: MTLBuffer?
+    private var torsionBuf: MTLBuffer?
+    private var torsionCSROffBuf: MTLBuffer?
+    private var torsionCSRIdxBuf: MTLBuffer?
+    private var energyBuf: MTLBuffer?
+    private var gradBuf: MTLBuffer?
+    private var exclOffBuf: MTLBuffer?
+    private var exclPartnerBuf: MTLBuffer?
+
+    /// Must match LoopCSRParams in LoopRefineCompute.metal (16 bytes).
+    private struct LoopCSRParamsGPU {
+        var atomCount: UInt32
+        var loopAtomCount: UInt32
+        var stericCutoff: Float
+        var computeGrad: UInt32
+    }
+
+    /// Must match LoopSDStepParams in LoopRefineCompute.metal (16 bytes).
+    private struct LoopSDStepParamsGPU {
+        var loopAtomCount: UInt32
+        var stepSize: Float
+        var maxDisp: Float
+        var _pad0: UInt32
+    }
+
+    private struct GPUContext {
+        let queue: MTLCommandQueue
+        let bondCSRPipeline: MTLComputePipelineState
+        let angleCSRPipeline: MTLComputePipelineState
+        let torsionCSRPipeline: MTLComputePipelineState
+        let stericCSRPipeline: MTLComputePipelineState
+        let sdStepPipeline: MTLComputePipelineState
+    }
+
+    private static let gpuCacheLock = NSLock()
+    private nonisolated(unsafe) static var gpuContextCache: [UInt64: GPUContext] = [:]
+
+    private static func cachedGPUContext(for device: MTLDevice) -> GPUContext? {
+        let key = device.registryID
+        gpuCacheLock.lock()
+        defer { gpuCacheLock.unlock() }
+        if let cached = gpuContextCache[key] { return cached }
         guard let queue = device.makeCommandQueue(),
               let library = device.makeDefaultLibrary(),
-              let bondFn = library.makeFunction(name: "loop_bond_energy"),
-              let angleFn = library.makeFunction(name: "loop_angle_energy"),
-              let torsionFn = library.makeFunction(name: "loop_torsion_energy"),
-              let stericFn = library.makeFunction(name: "loop_steric_restraint")
+              let bondFn = library.makeFunction(name: "loop_bond_energy_csr"),
+              let angleFn = library.makeFunction(name: "loop_angle_energy_csr"),
+              let torsionFn = library.makeFunction(name: "loop_torsion_energy_csr"),
+              let stericFn = library.makeFunction(name: "loop_steric_csr"),
+              let sdFn = library.makeFunction(name: "loop_sd_step"),
+              let bondPso = try? device.makeComputePipelineState(function: bondFn),
+              let anglePso = try? device.makeComputePipelineState(function: angleFn),
+              let torsionPso = try? device.makeComputePipelineState(function: torsionFn),
+              let stericPso = try? device.makeComputePipelineState(function: stericFn),
+              let sdPso = try? device.makeComputePipelineState(function: sdFn)
         else { return nil }
+        let ctx = GPUContext(
+            queue: queue,
+            bondCSRPipeline: bondPso,
+            angleCSRPipeline: anglePso,
+            torsionCSRPipeline: torsionPso,
+            stericCSRPipeline: stericPso,
+            sdStepPipeline: sdPso
+        )
+        gpuContextCache[key] = ctx
+        return ctx
+    }
 
+    init?(device: MTLDevice) {
+        guard let ctx = Self.cachedGPUContext(for: device) else { return nil }
         self.device = device
-        self.queue = queue
+        self.queue = ctx.queue
+        self.bondCSRPipeline = ctx.bondCSRPipeline
+        self.angleCSRPipeline = ctx.angleCSRPipeline
+        self.torsionCSRPipeline = ctx.torsionCSRPipeline
+        self.stericCSRPipeline = ctx.stericCSRPipeline
+        self.sdStepPipeline = ctx.sdStepPipeline
+    }
 
-        do {
-            bondPipeline = try device.makeComputePipelineState(function: bondFn)
-            anglePipeline = try device.makeComputePipelineState(function: angleFn)
-            torsionPipeline = try device.makeComputePipelineState(function: torsionFn)
-            stericPipeline = try device.makeComputePipelineState(function: stericFn)
-        } catch {
+    // MARK: - Persistent Scratch Buffer Helpers
+
+    private func ensureScratch(_ slot: inout MTLBuffer?, minBytes: Int) -> MTLBuffer? {
+        let needed = max(minBytes, 64)
+        if let existing = slot, existing.length >= needed {
+            return existing
+        }
+        let allocBytes = max(needed, (slot?.length ?? 0) * 2)
+        guard let buf = device.makeBuffer(length: allocBytes, options: .storageModeShared) else {
             return nil
         }
+        slot = buf
+        return buf
     }
 
-    // MARK: - Buffer Helpers
-
-    /// Shared buffer holding `data`. Empty arrays get a one-element placeholder
-    /// (Metal rejects zero-length buffers; kernels never read it since the count is 0).
-    private func makeBuffer<T>(_ data: [T]) -> MTLBuffer? {
-        data.withUnsafeBufferPointer { ptr in
-            guard let base = ptr.baseAddress, ptr.count > 0 else {
-                return device.makeBuffer(length: MemoryLayout<T>.stride, options: .storageModeShared)
+    private func ensureAndCopy<T>(_ slot: inout MTLBuffer?, data: [T]) -> MTLBuffer? {
+        let bytes = max(data.count, 1) * MemoryLayout<T>.stride
+        guard let buf = ensureScratch(&slot, minBytes: bytes) else { return nil }
+        if !data.isEmpty {
+            _ = data.withUnsafeBytes { raw in
+                memcpy(buf.contents(), raw.baseAddress!, data.count * MemoryLayout<T>.stride)
             }
-            return device.makeBuffer(bytes: base,
-                                     length: ptr.count * MemoryLayout<T>.stride,
-                                     options: .storageModeShared)
         }
-    }
-
-    private func makeBuffer<T>(count: Int, type: T.Type = T.self) -> MTLBuffer? {
-        device.makeBuffer(length: count * MemoryLayout<T>.stride, options: .storageModeShared)
+        return buf
     }
 
     private func threadgroupConfig(pipeline: MTLComputePipelineState, count: Int) -> (MTLSize, MTLSize) {
-        let threadWidth = min(pipeline.maxTotalThreadsPerThreadgroup, 256)
+        let threadWidth = min(pipeline.maxTotalThreadsPerThreadgroup, max(1, min(count, 256)))
         return (MTLSize(width: count, height: 1, depth: 1),
                 MTLSize(width: threadWidth, height: 1, depth: 1))
     }
@@ -94,136 +167,257 @@ final class LoopMetalAccelerator: @unchecked Sendable {
         let iterations: Int
     }
 
-    /// Run GPU-accelerated loop refinement.
-    /// Steepest descent with a fixed step factor and per-atom displacement clamped to
-    /// 0.5 Å (no line search); GPU energy+gradient evaluation.
+    /// Run GPU-accelerated loop refinement using CSR per-atom incident lists and
+    /// batched GPU steepest-descent steps (32 steps per MTLCommandBuffer).
     func refine(input: LoopRefineInput, maxIterations: Int = 500, tolerance: Float = 0.1) -> LoopRefineOutput {
         let natom = input.atoms.count
-
         let initialPositions = input.atoms.map(\.position)
         guard natom > 0 else {
             return LoopRefineOutput(positions: initialPositions, finalEnergy: 0, iterations: 0)
         }
 
-        // Build GPU data structures
+        // Collect loop atom indices and global→local mapping
+        var loopIndices: [UInt32] = []
+        var globalToLocal = [Int](repeating: -1, count: natom)
+        for i in 0..<natom where i < input.isLoopAtom.count && input.isLoopAtom[i] {
+            globalToLocal[i] = loopIndices.count
+            loopIndices.append(UInt32(i))
+        }
+        let loopCount = loopIndices.count
+        guard loopCount > 0 else {
+            return LoopRefineOutput(positions: initialPositions, finalEnergy: 0, iterations: 0)
+        }
+
+        // Build GPU data structures + CSR incident lists for loop atoms
         let gpuAtoms = buildGPUAtoms(input: input)
         let gpuBonds = buildGPUBonds(input: input)
         let gpuAngles = buildGPUAngles(input: input)
         let gpuTorsions = buildGPUTorsions(input: input)
 
-        // Persistent buffers. The atom buffer is updated in place each step;
-        // the reference copy keeps the starting positions for restraints.
-        guard let atomBuf = makeBuffer(gpuAtoms),
-              let refBuf = makeBuffer(gpuAtoms),
-              let bondBuf = makeBuffer(gpuBonds),
-              let angleBuf = makeBuffer(gpuAngles),
-              let torsionBuf = makeBuffer(gpuTorsions),
-              let energyBuf = makeBuffer(count: natom, type: Float.self),
-              let gradBuf = makeBuffer(count: natom, type: SIMD3<Float>.self)
+        let bondCSR = buildCSR(loopCount: loopCount, termCount: gpuBonds.count) { idx, emit in
+            let b = gpuBonds[idx]
+            let l1 = globalToLocal[Int(b.atom1)]
+            let l2 = globalToLocal[Int(b.atom2)]
+            if l1 >= 0 { emit(l1) }
+            if l2 >= 0 && l2 != l1 { emit(l2) }
+        }
+        let angleCSR = buildCSR(loopCount: loopCount, termCount: gpuAngles.count) { idx, emit in
+            let a = gpuAngles[idx]
+            let l1 = globalToLocal[Int(a.atom1)]
+            let l2 = globalToLocal[Int(a.atom2)]
+            let l3 = globalToLocal[Int(a.atom3)]
+            if l1 >= 0 { emit(l1) }
+            if l2 >= 0 && l2 != l1 { emit(l2) }
+            if l3 >= 0 && l3 != l1 && l3 != l2 { emit(l3) }
+        }
+        let torsionCSR = buildCSR(loopCount: loopCount, termCount: gpuTorsions.count) { idx, emit in
+            let t = gpuTorsions[idx]
+            let l1 = globalToLocal[Int(t.atom1)]
+            let l2 = globalToLocal[Int(t.atom2)]
+            let l3 = globalToLocal[Int(t.atom3)]
+            let l4 = globalToLocal[Int(t.atom4)]
+            if l1 >= 0 { emit(l1) }
+            if l2 >= 0 && l2 != l1 { emit(l2) }
+            if l3 >= 0 && l3 != l1 && l3 != l2 { emit(l3) }
+            if l4 >= 0 && l4 != l1 && l4 != l2 && l4 != l3 { emit(l4) }
+        }
+
+        // Build 1-2 and 1-3 bonded exclusions per loop atom (sorted ascending global atom index)
+        var adj = [[Int]](repeating: [], count: natom)
+        for bond in input.bonds {
+            let a1 = bond.atomIndex1, a2 = bond.atomIndex2
+            guard a1 >= 0, a1 < natom, a2 >= 0, a2 < natom, a1 != a2 else { continue }
+            adj[a1].append(a2)
+            adj[a2].append(a1)
+        }
+        var exclOffsets = [UInt32](repeating: 0, count: loopCount + 1)
+        var exclPartners: [UInt32] = []
+        for li in 0..<loopCount {
+            let tid = Int(loopIndices[li])
+            var excluded = Set<Int>()
+            for j in adj[tid] {
+                excluded.insert(j)
+                for k in adj[j] where k != tid {
+                    excluded.insert(k)
+                }
+            }
+            for partner in excluded.sorted() {
+                exclPartners.append(UInt32(partner))
+            }
+            exclOffsets[li + 1] = UInt32(exclPartners.count)
+        }
+
+        scratchLock.lock()
+        defer { scratchLock.unlock() }
+
+        guard let aBuf = ensureAndCopy(&atomBuf, data: gpuAtoms),
+              let liBuf = ensureAndCopy(&loopIdxBuf, data: loopIndices),
+              let bBuf = ensureAndCopy(&bondBuf, data: gpuBonds),
+              let bOffBuf = ensureAndCopy(&bondCSROffBuf, data: bondCSR.offsets),
+              let bIdxBuf = ensureAndCopy(&bondCSRIdxBuf, data: bondCSR.indices),
+              let angBuf = ensureAndCopy(&angleBuf, data: gpuAngles),
+              let angOffBuf = ensureAndCopy(&angleCSROffBuf, data: angleCSR.offsets),
+              let angIdxBuf = ensureAndCopy(&angleCSRIdxBuf, data: angleCSR.indices),
+              let torBuf = ensureAndCopy(&torsionBuf, data: gpuTorsions),
+              let torOffBuf = ensureAndCopy(&torsionCSROffBuf, data: torsionCSR.offsets),
+              let torIdxBuf = ensureAndCopy(&torsionCSRIdxBuf, data: torsionCSR.indices),
+              let eBuf = ensureScratch(&energyBuf, minBytes: loopCount * MemoryLayout<Float>.stride),
+              let gBuf = ensureScratch(&gradBuf, minBytes: loopCount * MemoryLayout<SIMD3<Float>>.stride),
+              let exOffBuf = ensureAndCopy(&exclOffBuf, data: exclOffsets),
+              let exPartBuf = ensureAndCopy(&exclPartnerBuf, data: exclPartners.isEmpty ? [UInt32(0)] : exclPartners)
         else {
             return LoopRefineOutput(positions: initialPositions, finalEnergy: .infinity, iterations: 0)
         }
-        let atomPtr = atomBuf.contents().bindMemory(to: LoopRefineAtom.self, capacity: natom)
 
-        var params = LoopRefineParams(
+        var csrParams = LoopCSRParamsGPU(
             atomCount: UInt32(natom),
-            bondCount: UInt32(gpuBonds.count),
-            angleCount: UInt32(gpuAngles.count),
-            torsionCount: UInt32(gpuTorsions.count),
-            restraintK: 500.0,    // kcal/mol/A^2 for non-loop atoms
-            stericCutoff: 8.0,    // Angstrom
-            computeGrad: 1,
+            loopAtomCount: UInt32(loopCount),
+            stericCutoff: 8.0,
+            computeGrad: 1
+        )
+        // Stability for steepest descent on harmonic bonds (k up to 360 kcal/mol/Å²,
+        // 2-endpoint eigenvalue ~720) requires stepSize < 2 / 720 ≈ 0.0027.
+        var sdParams = LoopSDStepParamsGPU(
+            loopAtomCount: UInt32(loopCount),
+            stepSize: 0.0008,
+            maxDisp: 0.05,
             _pad0: 0
         )
 
         var bestEnergy: Float = .infinity
-        var iteration = 0
-        let stepSize: Float = 0.02  // Angstrom, conservative for loop building
+        var completedIterations = 0
+        let batchSize = 32
 
-        for iter in 0..<maxIterations {
-            iteration = iter + 1
+        while completedIterations < maxIterations {
+            let stepsInBatch = min(batchSize, maxIterations - completedIterations)
 
-            // Zero energy and gradient buffers
-            memset(energyBuf.contents(), 0, energyBuf.length)
-            memset(gradBuf.contents(), 0, gradBuf.length)
-
-            // All terms in one command buffer: a serial compute encoder runs the
-            // dispatches in order (bond kernel assigns, the others accumulate).
             guard let cmdBuf = queue.makeCommandBuffer(),
                   let encoder = cmdBuf.makeComputeCommandEncoder() else { break }
-            encode(encoder, pipeline: bondPipeline, atomBuf: atomBuf, termBuf: bondBuf,
-                   params: &params, energyBuf: energyBuf, gradBuf: gradBuf, natom: natom)
-            if !gpuAngles.isEmpty {
-                encode(encoder, pipeline: anglePipeline, atomBuf: atomBuf, termBuf: angleBuf,
-                       params: &params, energyBuf: energyBuf, gradBuf: gradBuf, natom: natom)
+
+            // Encode `stepsInBatch` full force-eval + steepest-descent steps in one command buffer
+            for _ in 0..<stepsInBatch {
+                encodeCSR(encoder, pipeline: bondCSRPipeline, atomBuf: aBuf, termBuf: bBuf,
+                          loopIdxBuf: liBuf, csrOffBuf: bOffBuf, csrIdxBuf: bIdxBuf,
+                          params: &csrParams, energyBuf: eBuf, gradBuf: gBuf, loopCount: loopCount)
+
+                if !gpuAngles.isEmpty {
+                    encodeCSR(encoder, pipeline: angleCSRPipeline, atomBuf: aBuf, termBuf: angBuf,
+                              loopIdxBuf: liBuf, csrOffBuf: angOffBuf, csrIdxBuf: angIdxBuf,
+                              params: &csrParams, energyBuf: eBuf, gradBuf: gBuf, loopCount: loopCount)
+                }
+                if !gpuTorsions.isEmpty {
+                    encodeCSR(encoder, pipeline: torsionCSRPipeline, atomBuf: aBuf, termBuf: torBuf,
+                              loopIdxBuf: liBuf, csrOffBuf: torOffBuf, csrIdxBuf: torIdxBuf,
+                              params: &csrParams, energyBuf: eBuf, gradBuf: gBuf, loopCount: loopCount)
+                }
+
+                encoder.setComputePipelineState(stericCSRPipeline)
+                encoder.setBuffer(aBuf, offset: 0, index: 0)
+                encoder.setBuffer(liBuf, offset: 0, index: 1)
+                encoder.setBytes(&csrParams, length: MemoryLayout<LoopCSRParamsGPU>.stride, index: 2)
+                encoder.setBuffer(eBuf, offset: 0, index: 3)
+                encoder.setBuffer(gBuf, offset: 0, index: 4)
+                encoder.setBuffer(exOffBuf, offset: 0, index: 5)
+                encoder.setBuffer(exPartBuf, offset: 0, index: 6)
+                let (sGrid, sTg) = threadgroupConfig(pipeline: stericCSRPipeline, count: loopCount)
+                encoder.dispatchThreads(sGrid, threadsPerThreadgroup: sTg)
+
+                encoder.setComputePipelineState(sdStepPipeline)
+                encoder.setBuffer(aBuf, offset: 0, index: 0)
+                encoder.setBuffer(liBuf, offset: 0, index: 1)
+                encoder.setBuffer(gBuf, offset: 0, index: 2)
+                encoder.setBytes(&sdParams, length: MemoryLayout<LoopSDStepParamsGPU>.stride, index: 3)
+                let (uGrid, uTg) = threadgroupConfig(pipeline: sdStepPipeline, count: loopCount)
+                encoder.dispatchThreads(uGrid, threadsPerThreadgroup: uTg)
             }
-            if !gpuTorsions.isEmpty {
-                encode(encoder, pipeline: torsionPipeline, atomBuf: atomBuf, termBuf: torsionBuf,
-                       params: &params, energyBuf: energyBuf, gradBuf: gradBuf, natom: natom)
-            }
-            encode(encoder, pipeline: stericPipeline, atomBuf: atomBuf, termBuf: refBuf,
-                   params: &params, energyBuf: energyBuf, gradBuf: gradBuf, natom: natom)
+
             encoder.endEncoding()
             cmdBuf.commit()
             cmdBuf.waitUntilCompleted()
             guard cmdBuf.status == .completed else { break }
 
-            // Read results
-            let ePtr = energyBuf.contents().bindMemory(to: Float.self, capacity: natom)
-            let gPtr = gradBuf.contents().bindMemory(to: SIMD3<Float>.self, capacity: natom)
+            completedIterations += stepsInBatch
+
+            // Check convergence after the GPU batch
+            let ePtr = eBuf.contents().bindMemory(to: Float.self, capacity: loopCount)
+            let gPtr = gBuf.contents().bindMemory(to: SIMD3<Float>.self, capacity: loopCount)
 
             var totalEnergy: Float = 0
-            for i in 0..<natom { totalEnergy += ePtr[i] }
-
-            // Check convergence
             var maxGrad: Float = 0
-            for i in 0..<natom where input.isLoopAtom[i] {
-                maxGrad = max(maxGrad, simd_length(gPtr[i]))
+            for li in 0..<loopCount {
+                totalEnergy += ePtr[li]
+                maxGrad = max(maxGrad, simd_length(gPtr[li]))
             }
-
             bestEnergy = totalEnergy
             if maxGrad < tolerance { break }
-
-            // Steepest descent step: only move loop atoms
-            for i in 0..<natom where input.isLoopAtom[i] {
-                let grad = gPtr[i]
-                let gradLen = simd_length(grad)
-                guard gradLen > 1e-6 else { continue }
-
-                // Clamp step to avoid explosions
-                let scale = min(stepSize, 0.5 / gradLen)
-                atomPtr[i].position -= grad * scale
-            }
         }
 
-        // Extract final positions
+        // Extract final positions for loop atoms
+        let atomPtr = aBuf.contents().bindMemory(to: LoopRefineAtom.self, capacity: natom)
         var positions = initialPositions
-        for i in 0..<natom where input.isLoopAtom[i] {
+        for idx in loopIndices {
+            let i = Int(idx)
             positions[i] = atomPtr[i].position
         }
 
-        return LoopRefineOutput(positions: positions, finalEnergy: bestEnergy, iterations: iteration)
+        return LoopRefineOutput(positions: positions, finalEnergy: bestEnergy, iterations: completedIterations)
     }
 
-    // MARK: - GPU Dispatch
+    // MARK: - CSR Construction & Dispatch
 
-    /// Encode one loop-refinement kernel. All kernels share the binding layout
-    /// (atoms, per-term data, params, energies, gradients) and run one thread per atom.
-    private func encode(
+    private func buildCSR(
+        loopCount: Int,
+        termCount: Int,
+        visitTerm: (Int, (Int) -> Void) -> Void
+    ) -> (offsets: [UInt32], indices: [UInt32]) {
+        var counts = [Int](repeating: 0, count: loopCount)
+        for t in 0..<termCount {
+            visitTerm(t) { li in counts[li] += 1 }
+        }
+        var offsets = [UInt32](repeating: 0, count: loopCount + 1)
+        var running = 0
+        for li in 0..<loopCount {
+            offsets[li] = UInt32(running)
+            running += counts[li]
+        }
+        offsets[loopCount] = UInt32(running)
+
+        var indices = [UInt32](repeating: 0, count: max(running, 1))
+        var cursor = [Int](repeating: 0, count: loopCount)
+        for li in 0..<loopCount { cursor[li] = Int(offsets[li]) }
+        for t in 0..<termCount {
+            visitTerm(t) { li in
+                indices[cursor[li]] = UInt32(t)
+                cursor[li] += 1
+            }
+        }
+        return (offsets, indices)
+    }
+
+    private func encodeCSR(
         _ encoder: MTLComputeCommandEncoder,
         pipeline: MTLComputePipelineState,
-        atomBuf: MTLBuffer, termBuf: MTLBuffer,
-        params: inout LoopRefineParams,
-        energyBuf: MTLBuffer, gradBuf: MTLBuffer, natom: Int
+        atomBuf: MTLBuffer,
+        termBuf: MTLBuffer,
+        loopIdxBuf: MTLBuffer,
+        csrOffBuf: MTLBuffer,
+        csrIdxBuf: MTLBuffer,
+        params: inout LoopCSRParamsGPU,
+        energyBuf: MTLBuffer,
+        gradBuf: MTLBuffer,
+        loopCount: Int
     ) {
         encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(atomBuf, offset: 0, index: 0)
         encoder.setBuffer(termBuf, offset: 0, index: 1)
-        encoder.setBytes(&params, length: MemoryLayout<LoopRefineParams>.stride, index: 2)
-        encoder.setBuffer(energyBuf, offset: 0, index: 3)
-        encoder.setBuffer(gradBuf, offset: 0, index: 4)
+        encoder.setBuffer(loopIdxBuf, offset: 0, index: 2)
+        encoder.setBuffer(csrOffBuf, offset: 0, index: 3)
+        encoder.setBuffer(csrIdxBuf, offset: 0, index: 4)
+        encoder.setBytes(&params, length: MemoryLayout<LoopCSRParamsGPU>.stride, index: 5)
+        encoder.setBuffer(energyBuf, offset: 0, index: 6)
+        encoder.setBuffer(gradBuf, offset: 0, index: 7)
 
-        let (grid, tg) = threadgroupConfig(pipeline: pipeline, count: natom)
+        let (grid, tg) = threadgroupConfig(pipeline: pipeline, count: loopCount)
         encoder.dispatchThreads(grid, threadsPerThreadgroup: tg)
     }
 
@@ -234,8 +428,8 @@ final class LoopMetalAccelerator: @unchecked Sendable {
             LoopRefineAtom(
                 position: atom.position,
                 mass: atom.element.mass,
-                sigma: atom.element.vdwRadius * 0.8909,  // approximate LJ sigma
-                epsilon: 0.086,                           // generic kcal/mol
+                sigma: 2.0 * atom.element.vdwRadius * 0.8909,  // like-pair LJ sigma (2^(-1/6) * 2*R_vdW)
+                epsilon: 0.086,                                 // generic kcal/mol
                 isLoop: input.isLoopAtom[i] ? 1 : 0,
                 _pad0: 0
             )

@@ -18,7 +18,8 @@ extension DruseInterpreter {
     /// `chains=` and `waters=` of `load` and `fetch`: applied to the protein right after it
     /// is read, before anything else touches it.
     private static let loadFilterOptions: [ConsoleParameter] = [
-        ConsoleParameter(name: "chains", type: .string, summary: "Keep only these protein chains, comma-separated (e.g. A or A,B)"),
+        ConsoleParameter(name: "chains", type: .string, summary: "Keep only these protein chains, comma-separated (e.g. A or A,B)",
+                         completion: .chain(commaSeparated: true)),
         ConsoleParameter(name: "waters", type: .choice(["keep", "remove"]), summary: "Keep crystallographic waters (default) or delete them on load")
     ]
 
@@ -58,7 +59,8 @@ extension DruseInterpreter {
             category: .structure,
             forms: [
                 ConsoleForm(path: [], summary: "PDB/mmCIF replace the protein; SDF/MOL/MOL2 set the ligand; SMI/CSV import into the Ligand Database",
-                            arguments: [ConsoleParameter(name: "file", type: .path, summary: "File to load")],
+                            arguments: [ConsoleParameter(name: "file", type: .path, summary: "File to load",
+                                                         completion: .path(extensions: ["pdb", "ent", "cif", "mmcif", "sdf", "mol", "mol2", "smi", "csv"]))],
                             options: loadFilterOptions) { inv in
                     let vm = inv.viewModel
                     let url = inv.requiredURL("file")
@@ -113,7 +115,8 @@ extension DruseInterpreter {
             category: .structure,
             forms: [
                 ConsoleForm(path: [], summary: "Load a PDB entry by its 4-character ID; its first HET ligand becomes the active ligand",
-                            arguments: [ConsoleParameter(name: "id", type: .string, summary: "PDB ID, e.g. 1HSG")],
+                            arguments: [ConsoleParameter(name: "id", type: .string, summary: "PDB ID, e.g. 1HSG",
+                                                         completion: .pdbID)],
                             options: loadFilterOptions) { inv in
                     let vm = inv.viewModel
                     let id = inv.requiredString("id").uppercased()
@@ -148,7 +151,8 @@ extension DruseInterpreter {
             category: .structure,
             forms: [
                 ConsoleForm(path: ["save"], summary: "Save protein, ligands, results and settings",
-                            arguments: [ConsoleParameter(name: "dir", type: .path, summary: "Project folder (…/name.druse)")]) { inv in
+                            arguments: [ConsoleParameter(name: "dir", type: .path, summary: "Project folder (…/name.druse)",
+                                                         completion: .path(extensions: ["druse"], directoriesOnly: true))]) { inv in
                     let url = inv.requiredURL("dir")
                     do {
                         try DruseProjectIO.save(to: url, viewModel: inv.viewModel)
@@ -158,7 +162,8 @@ extension DruseInterpreter {
                     inv.emit(.success, "Project saved to \(url.path)")
                 },
                 ConsoleForm(path: ["open"], summary: "Replace the workspace with a saved project",
-                            arguments: [ConsoleParameter(name: "dir", type: .path, summary: "Project folder")]) { inv in
+                            arguments: [ConsoleParameter(name: "dir", type: .path, summary: "Project folder",
+                                                         completion: .path(extensions: ["druse"], directoriesOnly: true))]) { inv in
                     let url = inv.requiredURL("dir")
                     var isDirectory: ObjCBool = false
                     guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue else {
@@ -180,7 +185,7 @@ extension DruseInterpreter {
 
     /// `chain`: the chain operations of the Sequence step and the chain context menu.
     private static func chainCommand() -> ConsoleCommand {
-        let id = ConsoleParameter(name: "id", type: .string, summary: "Chain ID (case-sensitive)")
+        let id = ConsoleParameter(name: "id", type: .string, summary: "Chain ID (case-sensitive)", completion: .chain())
         return ConsoleCommand(
             name: "chain",
             summary: "List, remove, rename, merge or extract protein chains; print their sequence",
@@ -222,7 +227,7 @@ extension DruseInterpreter {
                     inv.emit(.success, "Renamed chain \(chain) to \(newID)")
                 },
                 ConsoleForm(path: ["merge"], summary: "Move every residue of one chain into another",
-                            arguments: [id, ConsoleParameter(name: "into", type: .string, summary: "Target chain ID")]) { inv in
+                            arguments: [id, ConsoleParameter(name: "into", type: .string, summary: "Target chain ID", completion: .chain())]) { inv in
                     let vm = inv.viewModel
                     let protein = try loadedProtein(vm)
                     let source = try existingChain(inv)
@@ -246,7 +251,8 @@ extension DruseInterpreter {
                              + (ligand.smiles.map { ", \($0)" } ?? ""))
                 },
                 ConsoleForm(path: ["sequence"], summary: "Print the one-letter amino-acid sequence of a chain (all chains when omitted)",
-                            arguments: [ConsoleParameter(name: "id", type: .string, summary: "Chain ID (default: every protein chain)", isOptional: true)],
+                            arguments: [ConsoleParameter(name: "id", type: .string, summary: "Chain ID (default: every protein chain)",
+                                                         isOptional: true, completion: .chain())],
                             options: [
                                 ConsoleParameter(name: "format", type: .choice(["plain", "fasta"]), summary: "plain (default) or FASTA records with a >name_chain header"),
                                 ConsoleParameter(name: "copy", type: .bool, summary: "Also copy it to the clipboard (GUI only, default off)")
@@ -316,7 +322,7 @@ extension DruseInterpreter {
 
     /// `residue`: residue listing, per-residue atom detail and residue deletion.
     private static func residueCommand() -> ConsoleCommand {
-        let chain = ConsoleParameter(name: "chain", type: .string, summary: "Only this chain")
+        let chain = ConsoleParameter(name: "chain", type: .string, summary: "Only this chain", completion: .chain())
         return ConsoleCommand(
             name: "residue",
             summary: "List residues, inspect one residue's atoms and protonation, or delete residues",
@@ -327,7 +333,8 @@ extension DruseInterpreter {
                                 chain,
                                 ConsoleParameter(name: "type", type: .choice(["all", "amino", "het", "water"]),
                                                  summary: "all (default), amino = standard amino acids, het = ligands/ions/modified residues, water"),
-                                ConsoleParameter(name: "name", type: .string, summary: "Only residues with this 3-letter name (e.g. HIS)")
+                                ConsoleParameter(name: "name", type: .string, summary: "Only residues with this 3-letter name (e.g. HIS)",
+                                                 completion: .residueName)
                             ]) { inv in
                     try listResidues(inv, kind: inv.string("type") ?? "all")
                 },
@@ -336,11 +343,13 @@ extension DruseInterpreter {
                     try listResidues(inv, kind: "het")
                 },
                 ConsoleForm(path: ["info"], summary: "Atoms of the matched residues with charges, B-factors and the assigned protonation state",
-                            arguments: [ConsoleParameter(name: "residues", type: .string, summary: residueSpecSummary, isVariadic: true)]) { inv in
+                            arguments: [ConsoleParameter(name: "residues", type: .string, summary: residueSpecSummary,
+                                                         isVariadic: true, completion: .residue(.all))]) { inv in
                     try residueInfo(inv)
                 },
                 ConsoleForm(path: ["remove"], summary: "Delete residues from the protein (cannot be undone; clears the selection and subsets)",
-                            arguments: [ConsoleParameter(name: "residues", type: .string, summary: residueSpecSummary, isVariadic: true)]) { inv in
+                            arguments: [ConsoleParameter(name: "residues", type: .string, summary: residueSpecSummary,
+                                                         isVariadic: true, completion: .residue(.all))]) { inv in
                     let vm = inv.viewModel
                     let protein = try loadedProtein(vm)
                     let indices = try residueIndices(matching: inv.requiredString("residues").split(separator: " ").map(String.init), in: protein)
@@ -470,7 +479,7 @@ extension DruseInterpreter {
         let strands = protein.secondaryStructureAssignments.filter { $0.type == .sheet }.count
         let helixResidues = residuesIn(.helix)
         let strandResidues = residuesIn(.sheet)
-        let gaps = ProteinPreparation.detectMissingResidues(in: atoms)
+        let gaps = ProteinPreparation.detectMissingResidues(in: atoms, bonds: protein.bonds)
 
         let chainSummary: String = protein.chains
             .map { "\($0.id) (\($0.type.label.lowercased()), \($0.residueIndices.count))" }

@@ -11,6 +11,7 @@
 
 // Shared ionizable group table (used by protomer enumeration, site detection, ensemble)
 //
+// The first query atom is the proton exchange site. Other atoms specify its environment.
 // CRITICAL ORDERING RULE: most specific patterns MUST come before generic ones
 // within each functional group class, because first-match-wins by atom index.
 // A generic "Phenol" before "2-Hydroxypyridine" would shadow the latter.
@@ -32,50 +33,50 @@ const IonizableGroupDef kIonizableGroups[] = {
     {"Phosphoric ester", "[OX2H1]P(=O)",               1.5,  true},
 
     // ---- Carboxylic acids — ALL specific subtypes before generic ----
-    {"Trifluoroacetic",  "[CX3](=O)([OX2H1])C(F)(F)F", 0.5,  true},
-    {"Trichloroacetic",  "[CX3](=O)([OX2H1])C(Cl)(Cl)Cl", 0.65, true},
-    {"Difluoroacetic",   "[CX3](=O)([OX2H1])C([F,Cl])F", 1.35, true},
-    {"Dichloroacetic",   "[CX3](=O)([OX2H1])C(Cl)Cl",  1.29, true},
-    {"Chloroacetic",     "[CX3](=O)([OX2H1])CCl",      2.86, true},
-    {"Fluoroacetic",     "[CX3](=O)([OX2H1])CF",       2.66, true},
-    {"Alpha-keto acid",  "[CX3](=O)([OX2H1])C(=O)",    2.5,  true},
-    {"Alpha-cyano acid", "[CX3](=O)([OX2H1])CC#N",     2.5,  true},
-    {"Oxalic acid",      "[CX3](=O)([OX2H1])C(=O)[OX2H1]", 1.25, true},
-    {"Maleic acid",      "[CX3](=O)([OX2H1])/C=C\\C(=O)[OX2H1]", 1.92, true},
-    {"o-Nitrobenzoic",   "[CX3](=O)([OX2H1])c1ccccc1[NX3+](=O)[O-]", 2.17, true},
-    {"ArCOOH p-NO2",     "[CX3](=O)([OX2H1])c1ccc([NX3+](=O)[O-])cc1", 3.44, true},
-    {"ArCOOH m-NO2",     "[CX3](=O)([OX2H1])c1cccc([NX3+](=O)[O-])c1", 3.45, true},
-    {"ArCOOH p-Cl",      "[CX3](=O)([OX2H1])c1ccc(Cl)cc1", 3.99, true},
-    {"ArCOOH p-F",       "[CX3](=O)([OX2H1])c1ccc(F)cc1",  4.14, true},
-    {"ArCOOH p-Br",      "[CX3](=O)([OX2H1])c1ccc(Br)cc1", 4.00, true},
-    {"ArCOOH p-CN",      "[CX3](=O)([OX2H1])c1ccc(C#N)cc1", 3.55, true},
-    {"ArCOOH p-CF3",     "[CX3](=O)([OX2H1])c1ccc(C(F)(F)F)cc1", 3.79, true},
-    {"ArCOOH p-OMe",     "[CX3](=O)([OX2H1])c1ccc(OC)cc1", 4.47, true},
-    {"ArCOOH p-OH",      "[CX3](=O)([OX2H1])c1ccc(O)cc1",  4.58, true},
-    {"ArCOOH p-NH2",     "[CX3](=O)([OX2H1])c1ccc(N)cc1",  4.92, true},
-    {"ArCOOH p-NMe2",    "[CX3](=O)([OX2H1])c1ccc(N(C)C)cc1", 5.03, true},
-    {"ArCOOH p-Me",      "[CX3](=O)([OX2H1])c1ccc(C)cc1",  4.34, true},
+    {"Trifluoroacetic",  "[OX2H1][CX3](=O)C(F)(F)F", 0.5,  true},
+    {"Trichloroacetic",  "[OX2H1][CX3](=O)C(Cl)(Cl)Cl", 0.65, true},
+    {"Difluoroacetic",   "[OX2H1][CX3](=O)C([F,Cl])F", 1.35, true},
+    {"Dichloroacetic",   "[OX2H1][CX3](=O)C(Cl)Cl",  1.29, true},
+    {"Chloroacetic",     "[OX2H1][CX3](=O)CCl",      2.86, true},
+    {"Fluoroacetic",     "[OX2H1][CX3](=O)CF",       2.66, true},
+    {"Alpha-keto acid",  "[OX2H1][CX3](=O)C(=O)",    2.5,  true},
+    {"Alpha-cyano acid", "[OX2H1][CX3](=O)CC#N",     2.5,  true},
+    {"Oxalic acid",      "[OX2H1][CX3](=O)C(=O)[OX2H1]", 1.25, true},
+    {"Maleic acid",      "[OX2H1][CX3](=O)/C=C\\C(=O)[OX2H1]", 1.92, true},
+    {"o-Nitrobenzoic",   "[OX2H1][CX3](=O)c1ccccc1[NX3+](=O)[O-]", 2.17, true},
+    {"ArCOOH p-NO2",     "[OX2H1][CX3](=O)c1ccc([NX3+](=O)[O-])cc1", 3.44, true},
+    {"ArCOOH m-NO2",     "[OX2H1][CX3](=O)c1cccc([NX3+](=O)[O-])c1", 3.45, true},
+    {"ArCOOH p-Cl",      "[OX2H1][CX3](=O)c1ccc(Cl)cc1", 3.99, true},
+    {"ArCOOH p-F",       "[OX2H1][CX3](=O)c1ccc(F)cc1",  4.14, true},
+    {"ArCOOH p-Br",      "[OX2H1][CX3](=O)c1ccc(Br)cc1", 4.00, true},
+    {"ArCOOH p-CN",      "[OX2H1][CX3](=O)c1ccc(C#N)cc1", 3.55, true},
+    {"ArCOOH p-CF3",     "[OX2H1][CX3](=O)c1ccc(C(F)(F)F)cc1", 3.79, true},
+    {"ArCOOH p-OMe",     "[OX2H1][CX3](=O)c1ccc(OC)cc1", 4.47, true},
+    {"ArCOOH p-OH",      "[OX2H1][CX3](=O)c1ccc(O)cc1",  4.58, true},
+    {"ArCOOH p-NH2",     "[OX2H1][CX3](=O)c1ccc(N)cc1",  4.92, true},
+    {"ArCOOH p-NMe2",    "[OX2H1][CX3](=O)c1ccc(N(C)C)cc1", 5.03, true},
+    {"ArCOOH p-Me",      "[OX2H1][CX3](=O)c1ccc(C)cc1",  4.34, true},
     // --- Additional COOH from Williams tables (MOVED here before generic) ---
-    {"Salicylic acid",   "[CX3](=O)([OX2H1])c1ccccc1O",  2.97, true},
-    {"Glycine COOH",     "[CX3](=O)([OX2H1])[CX4]([NX3H2,NX4H3+])", 2.35, true},
-    {"Proline COOH",     "[CX3](=O)([OX2H1])C1CCCN1",   1.99, true},
-    {"Cinnamic acid",    "[CX3](=O)([OX2H1])/C=C/c",    4.44, true},
-    {"Crotonic acid",    "[CX3](=O)([OX2H1])/C=C/C",    4.69, true},
-    {"Pyruvic acid",     "[CX3](=O)([OX2H1])C(=O)C",    2.50, true},
-    {"Lactic acid",      "[CX3](=O)([OX2H1])C(O)C",     3.86, true},
-    {"Mandelic acid",    "[CX3](=O)([OX2H1])C(O)c",     3.41, true},
-    {"Glycolic acid",    "[CX3](=O)([OX2H1])CO",        3.82, true},
-    {"Picolinic acid",   "[CX3](=O)([OX2H1])c1ccccn1",  5.25, true},
-    {"Oxalacetic acid",  "[CX3](=O)([OX2H1])CC(=O)C(=O)[OX2H1]", 2.56, true},
-    {"Malonic acid",     "[CX3](=O)([OX2H1])CC(=O)[OX2H1]", 2.83, true},
-    {"Adipic acid",      "[CX3](=O)([OX2H1])CCCCC(=O)[OX2H1]", 4.42, true},
-    {"Benzoic acid",     "[CX3](=O)([OX2H1])c",       4.20,  true},
-    {"Succinic acid",    "[CX3](=O)([OX2H1])CCC(=O)[OX2H1]", 4.19, true},
-    {"Glutaric acid",    "[CX3](=O)([OX2H1])CCCC(=O)[OX2H1]", 4.34, true},
-    {"Acetic acid",      "[CX3](=O)([OX2H1])[CX4H3]", 4.76, true},
-    {"Propionic acid",   "[CX3](=O)([OX2H1])[CX4H2][CX4]", 4.88, true},
-    {"Formic acid",      "[CX3H1](=O)[OX2H1]",        3.77, true},
-    {"Carboxylic acid",  "[CX3](=O)[OX2H1]",           4.0,  true},
+    {"Salicylic acid",   "[OX2H1][CX3](=O)c1ccccc1O",  2.97, true},
+    {"Glycine COOH",     "[OX2H1][CX3](=O)[CX4]([NX3H2,NX4H3+])", 2.35, true},
+    {"Proline COOH",     "[OX2H1][CX3](=O)C1CCCN1",   1.99, true},
+    {"Cinnamic acid",    "[OX2H1][CX3](=O)/C=C/c",    4.44, true},
+    {"Crotonic acid",    "[OX2H1][CX3](=O)/C=C/C",    4.69, true},
+    {"Pyruvic acid",     "[OX2H1][CX3](=O)C(=O)C",    2.50, true},
+    {"Lactic acid",      "[OX2H1][CX3](=O)C(O)C",     3.86, true},
+    {"Mandelic acid",    "[OX2H1][CX3](=O)C(O)c",     3.41, true},
+    {"Glycolic acid",    "[OX2H1][CX3](=O)CO",        3.82, true},
+    {"Picolinic acid",   "[OX2H1][CX3](=O)c1ccccn1",  5.25, true},
+    {"Oxalacetic acid",  "[OX2H1][CX3](=O)CC(=O)C(=O)[OX2H1]", 2.56, true},
+    {"Malonic acid",     "[OX2H1][CX3](=O)CC(=O)[OX2H1]", 2.83, true},
+    {"Adipic acid",      "[OX2H1][CX3](=O)CCCCC(=O)[OX2H1]", 4.42, true},
+    {"Benzoic acid",     "[OX2H1][CX3](=O)c",       4.20,  true},
+    {"Succinic acid",    "[OX2H1][CX3](=O)CCC(=O)[OX2H1]", 4.19, true},
+    {"Glutaric acid",    "[OX2H1][CX3](=O)CCCC(=O)[OX2H1]", 4.34, true},
+    {"Acetic acid",      "[OX2H1][CX3](=O)[CX4H3]", 4.76, true},
+    {"Propionic acid",   "[OX2H1][CX3](=O)[CX4H2][CX4]", 4.88, true},
+    {"Formic acid",      "[OX2H1][CX3H1]=O",        3.77, true},
+    {"Carboxylic acid",  "[OX2H1][CX3]=O",           4.0,  true},
 
     // ---- Tetrazoles (bioisostere of COOH) ----
     {"Tetrazole",        "[nH1]1nnn[nH0]1",            4.9,  true},
@@ -106,12 +107,13 @@ const IonizableGroupDef kIonizableGroups[] = {
     {"Hydroxypyrazine v2","[OX2H1]c1nccnc1",            9.0,  true},
     {"2-Hydroxy-4-aminopyrimidine","[OX2H1]c1nc(N)ccn1", 9.5, true},
     {"Hydroxypurine",    "[OX2H1]c1ncnc2[nH]cnc12",     8.5,  true},
-    {"2-Hydroxypyridine","[OH]c1ccccn1",                0.75, true},
-    {"3-Hydroxypyridine","[OH]c1cccnc1",               8.72, true},
+    {"2-Hydroxypyridine","[OH]c1ccccn1",               11.6,  true},
+    {"3-Hydroxypyridine","[OH]c1cccnc1",                8.72, true},
     {"4-Hydroxypyridine","[OH]c1ccncc1",               11.09, true},
     {"8-Hydroxyquinoline","[OH]c1ccc2ncccc2c1",         9.81, true},
-    {"Hydroxyquinazoline","[OX2H1]c1nc2ccccc2nc1",      2.0,  true},
-    {"Hydroxyquinoxaline","[OX2H1]c1nc2ccccc2nc1",      2.0,  true},
+    {"4-Hydroxyquinazoline","[OX2H1]c1ncnc2ccccc12",    9.8,  true},
+    {"2-Hydroxyquinazoline","[OX2H1]c1nc2ccccc2cn1",   10.2,  true},
+    {"2-Hydroxyquinoxaline","[OX2H1]c1cnc2ccccc2n1",    9.5,  true},
     // ---- para-substituted phenols ----
     {"p-Nitrophenol",    "[OX2H1]c1ccc([NX3+](=O)[O-])cc1", 7.14, true},
     {"m-Nitrophenol",    "[OX2H1]c1cccc([NX3+](=O)[O-])c1", 8.35, true},
@@ -145,7 +147,6 @@ const IonizableGroupDef kIonizableGroups[] = {
     {"2-Naphthol",       "[OX2H1]c1ccc2ccccc2c1",      9.51, true},
     {"Catechol",         "[OX2H1]c1ccccc1[OX2H1]",     9.45, true},
     {"Resorcinol",       "[OX2H1]c1cccc([OX2H1])c1",   9.15, true},
-    {"Hydroquinone",     "[OX2H1]c1ccc([OX2H1])cc1",   9.85, true},
     // ---- Generic phenol LAST in this class ----
     {"Phenol",           "[OX2H1]c",                   10.0,  true},
 
@@ -211,7 +212,6 @@ const IonizableGroupDef kIonizableGroups[] = {
     {"Subst malononitrile","[CH1](C#N)C#N",            11.5, true},
     // --- Malonate / ester C-H acids ---
     {"Malonate diester", "[CH2](C(=O)OC)C(=O)OC",     12.9,  true},
-    {"Malonic acid CH",  "[CH2](C(=O)[OH])C(=O)[OH]",  2.83, true},
     // --- Nitroalkane C-H acids ---
     {"Dinitromethane",   "[CH1]([NX3+](=O)[O-])[NX3+](=O)[O-]", 3.6, true},
     {"Phenylnitromethane","[CH2](c)[NX3+](=O)[O-]",    7.1,  true},
@@ -224,8 +224,6 @@ const IonizableGroupDef kIonizableGroups[] = {
     // NEW: alpha-sulfonyl carbon acids
     {"Sulfonyl-CH2-CN", "[CH2](S(=O)(=O))C#N",         12.0, true},
     {"Sulfonyl-CH2-CO", "[CH2](S(=O)(=O))C(=O)",       11.5, true},
-    // NEW: alpha-NO2 / alpha-CN single activating group on CH2/CH3
-    {"ArCH2NO2",         "[CH2](c)[NX3+](=O)[O-]",     7.1, true},
     // NEW: ketone alpha-CH2 (simple, high pKa but detected in dataset)
     {"Alpha-CO-CH2-Ar",  "[CH2](C(=O)c)c",             10.0, true},
 
@@ -278,7 +276,7 @@ const IonizableGroupDef kIonizableGroups[] = {
     {"Amidine alt2",     "[NH2]/C(=N\\H)c",            11.6,  false},
     {"Amidine alt3",     "[NH2]C(=[NH])[CX4]",         12.4,  false},
     {"Amidine charged",  "[NH2]C(=[NH2+])c",           11.6,  false},
-    {"DBU",              "C1=NCCCN1CCC",               12.0,  false},
+    {"DBU",              "N1=CN(CCC)CCC1",               12.0,  false},
     {"Acetamidine",      "[NX3]C(=[NX2])C",            12.4,  false},
 
     // ---- Saturated N-heterocycles — most specific ring patterns first ----
@@ -295,19 +293,21 @@ const IonizableGroupDef kIonizableGroups[] = {
     {"1-Tosylpiperazine","[NX3H1;R1]1CC[NX3;R1](S(=O)(=O))CC1", 7.4, false},
     {"N-Bz piperazine",  "[NX3H1;R1]1CC[NX3;R1](C(=O)c)CC1", 7.8, false},
     {"Piperazine N",     "[NX3H1;R1;!$(NC=O);!$(NS(=O)=O)]1CC[NX3;R1]CC1", 9.0, false},
-    {"4-Aryl morpholine","[NX3H0;R1](c)1CCOCC1",       7.4,  false},
+    {"N-aryl morpholine","[NX3H0;R1](c)1CCOCC1",        4.3,  false},
     {"N-Me morpholine",  "[NX3H0;R1](C)1CCOCC1",       7.4,  false},
     {"Morpholine NH",    "[NX3H1;R1]1CCOCC1",           8.33, false},
-    {"Morpholine N",     "[NX3;R1;!$(NC=O)]1CCOCC1",    8.33, false},
+    {"Morpholine N",     "[NX3;R1;!$(NC=O);!$(Nc)]1CCOCC1", 8.33, false},
     {"Thiomorpholine NH","[NX3H1;R1]1CCSCC1",           8.70, false},
-    {"Thiomorpholine N", "[NX3;R1;!$(NC=O)]1CCSCC1",    8.70, false},
+    {"Thiomorpholine N", "[NX3;R1;!$(NC=O);!$(Nc)]1CCSCC1", 8.70, false},
+    {"N-aryl pyrrolidine","[NX3H0;R1](c)1CCCC1",        5.4,  false},
     {"Pyrrolidine NH",   "[NX3H1;R1;!$(NC=O);!$(NS=O)]1CCCC1", 11.27, false},
     {"N-Me pyrrolidine", "[NX3H0;R1;!$(NC=O)](C)1CCCC1", 10.46, false},
+    {"N-aryl piperidine","[NX3H0;R1](c)1CCCCC1",        5.2,  false},
     {"4-Aryl piperidine","[NX3H1;R1;!$(NC=O)]1CCC(c)CC1", 10.1, false},
     {"N-Me piperidine",  "[NX3H0;R1;!$(NC=O)](C)1CCCCC1", 10.08, false},
     {"N-Bz piperidine",  "[NX3H0;R1](Cc)1CCCCC1",      9.6,  false},
     {"Piperidine NH",    "[NX3H1;R1;!$(NC=O);!$(NS=O)]1CCCCC1", 11.22, false},
-    {"Piperidine N",     "[NX3;R1;!$(NC=O);!$(NS=O)]1CCCCC1", 10.5, false},
+    {"Piperidine N",     "[NX3;R1;!$(NC=O);!$(NS=O);!$(Nc)]1CCCCC1", 10.5, false},
     {"Azetidine NH",     "[NX3H1;R1;!$(NC=O)]1CCC1",    11.3, false},
     {"Azepane NH",       "[NX3H1;R1;!$(NC=O)]1CCCCCC1",  10.5, false},
     {"DABCO N",          "[NX3;R2]1CC[NX3;R2]CC1",      8.82, false},
@@ -346,16 +346,18 @@ const IonizableGroupDef kIonizableGroups[] = {
     {"Pyridazine N",     "[nH0;X2]1[nH0;X2]cccc1",        2.33, false},
     {"Pyrimidine N",     "[nH0;X2]1c[nH0;X2]ccc1",        1.10, false},
     {"Pyrazine N",       "[nH0;X2]1cc[nH0;X2]cc1",        0.60, false},
+    {"4-Aminoquinazoline","[nH0;X2]1c[nH0;X2]c(N)c2ccccc12", 5.73, false},
     {"Quinazoline N",    "[nH0;X2]1c[nH0;X2]c2ccccc2c1",  3.31, false},
     {"Quinoxaline N",    "[nH0;X2]1[nH0;X2]cc2ccccc2c1",  0.60, false},
     {"Phthalazine N",    "[nH0;X2]1[nH0;X2]cc2ccccc12",   3.47, false},
     {"Cinnoline N",      "[nH0;X2]1[nH0;X2]c2ccccc2cc1",  2.64, false},
-    {"Pyrazole =N",      "[nH0;X2]1cc[nH1]c1",            2.5,  false},
+    {"Pyrazole =N",      "[nH0;X2]1[nH1]ccc1",            2.5,  false},
     {"1,2,4-Triazole =N","[nH0;X2]1c[nH1]nc1",            2.2,  false},
     {"Benzotriazole =N", "[nH0;X2]1[nH0;X2][nH1]c2ccccc12", 1.6, false},
     {"Pyridine N",       "[nH0;X2;R1]1ccccc1",            5.14, false},
 
     // ---- 5-membered heterocyclic bases ----
+    {"2-Acylaminothiazole","[nH0;X2]1csc([NX3]C(=O))c1",  2.7,  false},
     {"2-Aminothiazole",  "[nH0;X2]1csc(N)c1",             5.36, false},
     {"4-Me-thiazole",    "[nH0;X2]1csc(C)c1",             3.5,  false},
     {"Thiazole =N",      "[nH0;X2]1cscc1",                2.5,  false},
@@ -400,9 +402,9 @@ const IonizableGroupDef kIonizableGroups[] = {
     {"Aminotriazine",    "[nH0;X2]1c(N)[nH0;X2]c[nH0;X2]c1", 5.0, false},
 
     // ---- Aminoquinolines / Aminoisoquinolines ----
-    {"2-Aminoquinoline", "[nH0;X2]1cccc2ccc(N)cc12",      7.34, false},
-    {"4-Aminoquinoline", "[nH0;X2]1cccc2c(N)cccc12",      9.17, false},
-    {"6-Aminoquinoline", "[nH0;X2]1cccc2ccc(N)cc12",      5.63, false},
+    {"2-Aminoquinoline", "[nH0;X2]1c(N)ccc2ccccc12",      7.34, false},
+    {"4-Aminoquinoline", "[nH0;X2]1ccc(N)c2ccccc12",      9.17, false},
+    {"6-Aminoquinoline", "[nH0;X2]1cccc2cc(N)ccc12",      5.63, false},
     {"1-Aminoisoquinoline","[nH0;X2]1cc(N)c2ccccc2c1",    7.62, false},
     {"3-Aminoisoquinoline","[nH0;X2]1cnc(N)c2ccccc12",    5.05, false},
     {"Benzoquinoline N", "[nH0;X2]1cccc2cccc3ccccc123",   5.05, false},
@@ -411,7 +413,7 @@ const IonizableGroupDef kIonizableGroups[] = {
 
     // ---- Aliphatic amines ----
     {"alpha-Amino acid", "[NX3H2][CX4H1](C(=O)[O,N])",    9.0,  false},
-    {"Benzylamine",      "[NX3H2]Cc",                      9.34, false},
+    {"Benzylamine",      "[NX3H2][CX4]c",                  9.34, false},
     {"CF3-ethylamine",   "[NX3H2]CC(F)(F)F",               5.7,  false},
     {"2-Fluoroethylamine","[NX3H2]CCF",                    8.5,  false},
     {"2-Methoxyethylamine","[NX3H2]CCOC",                  9.2,  false},
@@ -493,8 +495,8 @@ const IonizableGroupDef kIonizableGroups[] = {
     {"Cyanoguanidine",   "[NX3H2]C(=[NX2])NC#N",          0.4, false},
 
     // ---- Urea / Thiourea (very weak bases) ----
-    {"Urea N",           "[NX3H2]C(=O)[NX3H2]",           0.18, false},
-    {"Thiourea N",       "[NX3H2]C(=S)[NX3H2]",          -0.96, false},
+    {"Urea O",           "O=C([NX3H2])[NX3H2]",           0.18, false},
+    {"Thiourea S",       "S=C([NX3H2])[NX3H2]",          -0.96, false},
 
     // ---- Nitrogen mustard class / Aziridine ----
     {"Aziridine NH",     "[NX3H1;R1]1CC1",                8.0,  false},
@@ -503,9 +505,9 @@ const IonizableGroupDef kIonizableGroups[] = {
     {"Pyridine N-oxide", "[nX3;R1]([O-])1ccccc1",         0.8,  false},
 
     // NEW: ---- Amide basicity (very weak base, protonation on O) ----
-    {"Amide base ArCO",  "[NX3H2]C(=O)c",                -1.0,  false},
-    {"Amide base",       "[NX3H2]C(=O)[CX4]",            -0.5,  false},
-    {"Amide base generic","[NX3H2]C(=O)",                 -0.5,  false},
+    {"Amide base ArCO",  "O=C([NX3H2])c",                -1.0,  false},
+    {"Amide base",       "O=C([NX3H2])[CX4]",            -0.5,  false},
+    {"Amide base generic","O=C[NX3H2]",                   -0.5,  false},
 
     // =====================================================================
     // GENERIC FALLBACK PATTERNS — catch anything the specific patterns above miss
@@ -513,7 +515,7 @@ const IonizableGroupDef kIonizableGroups[] = {
     {"Generic S-OH acid","[OX2H1]S",                       2.0,  true},
     {"Generic P-OH acid","[OX2H1]P",                       2.0,  true},
     {"Generic ArOH",     "[OX2H1]a",                      10.0,  true},
-    {"Generic COOH",     "[CX3](=O)[OX2H1]",              4.0,  true},
+    {"Generic COOH",     "[OX2H1][CX3]=O",              4.0,  true},
     {"Generic SH",       "[SX2H1]",                        8.3,  true},
     {"Generic NH-SO2",   "[NH]S(=O)(=O)",                 10.0,  true},
     {"Generic NH-CO-NH-CO","[NH1](C=O)C=O",               9.0,  true},
@@ -525,13 +527,12 @@ const IonizableGroupDef kIonizableGroups[] = {
     {"Generic prim amine","[NX3H2;!$(NC=O);!$(NS=O);!$(NC=S)]", 10.5, false},
     {"Generic sec amine", "[NX3H1;!$(NC=O);!$(NS=O);!$(NC=S);!$(Nc);!R]", 10.5, false},
     {"Generic tert amine","[NX3H0;!$(NC=O);!$(NS=O);!$(NC=S);!$(Nc);!R]([CX4])([CX4])[CX4]", 9.8, false},
-    {"Generic arom ring NH","[nH1]",                        5.0, false},
 };
 
 const int kNumIonizableGroups = sizeof(kIonizableGroups) / sizeof(kIonizableGroups[0]);
 
 /// Lazily compiled SMARTS cache — compiled once on first use, reused forever.
-const std::vector<std::unique_ptr<ROMol>>& getCompiledPatterns() {
+static const std::vector<std::unique_ptr<ROMol>>& getCompiledPatterns() {
     static const std::vector<std::unique_ptr<ROMol>> patterns = []() {
         std::vector<std::unique_ptr<ROMol>> p(kNumIonizableGroups);
         for (int g = 0; g < kNumIonizableGroups; g++) {
@@ -542,95 +543,220 @@ const std::vector<std::unique_ptr<ROMol>>& getCompiledPatterns() {
     return patterns;
 }
 
-/// First-shell environment fingerprint used to gate symmetry expansion of ring
-/// matches. Distinguishes atoms whose SMARTS-defined substituent class differs
-/// (aryl vs acyl vs sulfonyl), so we do NOT propagate a basic-amine pKa onto
-/// an amide N when a single asymmetric pattern like "Piperaz NR,N-acyl" matches
-/// two ring nitrogens with different roles.
-unsigned neighborEnvironmentFingerprint(const ROMol &mol, int atomIdx) {
-    const Atom *a = mol.getAtomWithIdx(atomIdx);
-    unsigned fp = 0;
-    for (const auto bond : mol.atomBonds(a)) {
-        const Atom *nb = bond->getOtherAtom(a);
-        int an = nb->getAtomicNum();
-        if (an == 6) {
-            if (nb->getIsAromatic()) fp |= 1;  // aryl carbon neighbor
-            for (const auto b2 : mol.atomBonds(nb)) {
-                const Atom *n2 = b2->getOtherAtom(nb);
-                int n2an = n2->getAtomicNum();
-                if ((n2an == 8 || n2an == 16) && b2->getBondType() == Bond::DOUBLE) {
-                    fp |= 2;  // acyl/thioacyl carbon neighbor (C=O, C=S)
-                    break;
-                }
-            }
-        } else if (an == 16) {
-            int oxo = 0;
-            for (const auto b2 : mol.atomBonds(nb)) {
-                const Atom *n2 = b2->getOtherAtom(nb);
-                if (n2->getAtomicNum() == 8 && b2->getBondType() == Bond::DOUBLE) oxo++;
-            }
-            if (oxo >= 2) fp |= 4;  // sulfonyl neighbor
+// Resonance descriptions of an amidine or guanidine refer to one basic site.
+int basicSiteAtom(const ROMol &mol, int index) {
+    const Atom *nitrogen = mol.getAtomWithIdx(index);
+    if (nitrogen->getAtomicNum() != 7 || nitrogen->getIsAromatic()) return index;
+    for (const Bond *link : mol.atomBonds(nitrogen)) {
+        const Atom *carbon = link->getOtherAtom(nitrogen);
+        if (link->getBondType() != Bond::SINGLE || carbon->getAtomicNum() != 6) continue;
+        for (const Bond *bond : mol.atomBonds(carbon)) {
+            const Atom *imine = bond->getOtherAtom(carbon);
+            if (bond->getBondType() == Bond::DOUBLE && imine->getAtomicNum() == 7)
+                return imine->getIdx();
         }
     }
-    return fp;
+    return index;
 }
 
-/// Detect all ionizable sites in a molecule (dedup by atom index, first match wins).
+// A valence check alone accepts e.g. R-[FH+] and protonated amide N.
+// Neither is an amine-like basic site in the aqueous preparation model.
+bool canProtonateBaseSite(const ROMol &mol, int index) {
+    const Atom *atom = mol.getAtomWithIdx(index);
+    if (atom->getFormalCharge() > 0) return false;
+    const int z = atom->getAtomicNum();
+    if (z == 9 || z == 17 || z == 35 || z == 53) return atom->getDegree() == 0;
+    if (z != 7 || atom->getFormalCharge() < 0) return true;
+    for (const Bond *link : mol.atomBonds(atom)) {
+        if (link->getBondType() != Bond::SINGLE) continue;
+        const Atom *center = link->getOtherAtom(atom);
+        const int c = center->getAtomicNum();
+        if (c != 6 && c != 16) continue;
+        for (const Bond *bond : mol.atomBonds(center)) {
+            if (bond->getBondType() != Bond::DOUBLE) continue;
+            const int other = bond->getOtherAtom(center)->getAtomicNum();
+            if (other == 8 || (c == 6 && other == 16)) return false;
+        }
+    }
+    return true;
+}
+
+bool protonateBaseSite(RWMol &mol, int index) {
+    if (!canProtonateBaseSite(mol, index)) return false;
+    Atom *atom = mol.getAtomWithIdx(index);
+    atom->setNumExplicitHs(atom->getTotalNumHs() + 1);
+    atom->setNoImplicit(true);
+    atom->setFormalCharge(atom->getFormalCharge() + 1);
+    return true;
+}
+
+bool deprotonateAcidSite(RWMol &mol, int index) {
+    Atom *atom = mol.getAtomWithIdx(index);
+    const auto hydrogens = atom->getTotalNumHs();
+    if (!hydrogens) return false;
+    atom->setNumExplicitHs(hydrogens - 1);
+    atom->setNoImplicit(true);
+    atom->setFormalCharge(atom->getFormalCharge() - 1);
+    return true;
+}
+
 std::vector<std::tuple<int, int, bool, double>> detectIonSitesInternal(const ROMol &mol) {
     const auto &patterns = getCompiledPatterns();
     std::vector<std::tuple<int, int, bool, double>> sites;
     std::set<int> seen;
-    const auto *ri = mol.getRingInfo();
-    for (int g = 0; g < kNumIonizableGroups; g++) {
+    // Symmetry can put the query root on either of two equivalent atoms.
+    // Only actual matches of the complete query can designate another site.
+    SubstructMatchParameters params;
+    params.uniquify = false;
+    for (int g = 0; g < kNumIonizableGroups; ++g) {
         if (!patterns[g]) continue;
-        std::vector<MatchVectType> matches;
-        SubstructMatch(mol, *patterns[g], matches);
-        for (const auto &m : matches) {
-            if (m.empty()) continue;
-            int aIdx = m[0].second;
-            if (!seen.count(aIdx)) {
-                seen.insert(aIdx);
-                sites.emplace_back(aIdx, g, kIonizableGroups[g].isAcid, kIonizableGroups[g].pKa);
+        const auto &rule = kIonizableGroups[g];
+        for (const auto &match : SubstructMatch(mol, *patterns[g], params)) {
+            int index = match.front().second;
+            if (rule.isAcid && !mol.getAtomWithIdx(index)->getTotalNumHs()) continue;
+            if (!rule.isAcid) {
+                index = basicSiteAtom(mol, index);
+                if (!canProtonateBaseSite(mol, index)) continue;
             }
+            if (seen.insert(index).second)
+                sites.emplace_back(index, g, rule.isAcid, rule.pKa);
+        }
+    }
+    return sites;
+}
 
-            if (m.size() > 2 && ri && ri->numAtomRings(aIdx) > 0) {
-                const Atom *primary = mol.getAtomWithIdx(aIdx);
-                int pAN = primary->getAtomicNum();
-                bool pArom = primary->getIsAromatic();
-                unsigned pDeg = primary->getDegree();
-                unsigned pH = primary->getTotalNumHs();
-                unsigned pFP = neighborEnvironmentFingerprint(mol, aIdx);
-                for (size_t mi = 1; mi < m.size(); mi++) {
-                    int otherIdx = m[mi].second;
-                    if (seen.count(otherIdx)) continue;
-                    const Atom *other = mol.getAtomWithIdx(otherIdx);
-                    if (other->getAtomicNum() == pAN &&
-                        ri->numAtomRings(otherIdx) > 0 &&
-                        other->getIsAromatic() == pArom &&
-                        other->getDegree() == pDeg &&
-                        other->getTotalNumHs() == pH &&
-                        neighborEnvironmentFingerprint(mol, otherIdx) == pFP) {
-                        seen.insert(otherIdx);
-                        sites.emplace_back(otherIdx, g, kIonizableGroups[g].isAcid,
-                                           kIonizableGroups[g].pKa);
-                    }
+bool isHighConfidenceAnchorGroup(int groupIdx) {
+    if (groupIdx < 0 || groupIdx >= kNumIonizableGroups) return false;
+    const char *name = kIonizableGroups[groupIdx].name;
+    const char *smarts = kIonizableGroups[groupIdx].smarts;
+    if (!name || !smarts) return false;
+
+    // Never treat generic fallback rules as high-confidence overrides/backfills
+    if (strncmp(name, "Generic ", 8) == 0) return false;
+
+    const bool isAcid = kIonizableGroups[groupIdx].isAcid;
+    if (isAcid) {
+        // Strong / unambiguous acids: sulfonic, phosphoric/phosphonic, carboxylic, tetrazole, sulfinic
+        if (strstr(smarts, "[OX2H1]S(=O)(=O)") != nullptr) return true;
+        if (strstr(smarts, "[OX2H1]S(=O)") != nullptr) return true;
+        if (strstr(smarts, "[OX2H1]P(=O)") != nullptr) return true;
+        if (strstr(smarts, "[OX2H1][CX3](=O)") != nullptr) return true;
+        if (strcmp(name, "Carboxylic acid") == 0 || strcmp(name, "Formic acid") == 0) return true;
+        if (strncmp(name, "Tetrazole", 9) == 0) return true;
+        return false;
+    } else {
+        // Strong / unambiguous bases: guanidines, amidines, and unconjugated aliphatic/alicyclic amines
+        if (strncmp(name, "Guanidine", 9) == 0 || strncmp(name, "Amidine", 7) == 0 ||
+            strcmp(name, "DBU") == 0 || strcmp(name, "Acetamidine") == 0 ||
+            strcmp(name, "Biguanide") == 0 || strcmp(name, "Arginine guanidine") == 0) {
+            return true;
+        }
+        // Exclude N-aryl, N-acyl, N-sulfonyl, N-oxide, anilines, hydrazines, hydroxylamines, amides, heteroaromatics
+        if (strstr(name, "aryl") != nullptr || strstr(name, "Aryl") != nullptr ||
+            strstr(name, "acyl") != nullptr || strstr(name, "Tosyl") != nullptr ||
+            strstr(name, "Aniline") != nullptr || strstr(name, "aniline") != nullptr) {
+            return false;
+        }
+        // Unconjugated aliphatic / saturated cyclic amines with pKa >= 7.0
+        if (kIonizableGroups[groupIdx].pKa >= 7.0 &&
+            (strstr(smarts, "[NX3") != nullptr) &&
+            strstr(smarts, "c") == nullptr) {
+            return true;
+        }
+        // Benzylamines / phenethylamines / piperazine alkN (N not directly attached to aromatic ring)
+        if (strcmp(name, "Piperaz N-aryl alkN") == 0 ||
+            strcmp(name, "Benzylamine") == 0 ||
+            strcmp(name, "N-Me benzylamine") == 0 ||
+            strcmp(name, "Dibenzylamine") == 0 ||
+            strcmp(name, "Phenethylamine") == 0 ||
+            strcmp(name, "Amphetamine") == 0 ||
+            strcmp(name, "Ephedrine") == 0 ||
+            strcmp(name, "N-Bz piperidine") == 0 ||
+            strcmp(name, "Tetrahydroisoquinoline") == 0) {
+            return true;
+        }
+        return false;
+    }
+}
+
+void applySiteProximityCoupling(const ROMol &mol, std::vector<IonizableSiteEntry> &sites) {
+    if (sites.size() < 2) return;
+
+    const auto *ringInfo = mol.getRingInfo();
+    const double *distMatrix = MolOps::getDistanceMat(mol);
+    const int nAtoms = (int)mol.getNumAtoms();
+    if (!distMatrix || nAtoms <= 0) return;
+
+    auto sharesRing = [&](int ai, int aj) -> bool {
+        if (!ringInfo) return false;
+        for (const auto &ring : ringInfo->atomRings()) {
+            bool hasI = false, hasJ = false;
+            for (int idx : ring) {
+                if (idx == ai) hasI = true;
+                if (idx == aj) hasJ = true;
+            }
+            if (hasI && hasJ) return true;
+        }
+        return false;
+    };
+
+    // Apply pairwise electrostatic coupling on coupled polyprotic / zwitterionic sites.
+    // Process base-base, acid-acid, and acid-base (zwitterion) interactions consistently.
+    for (size_t i = 0; i < sites.size(); i++) {
+        for (size_t j = i + 1; j < sites.size(); j++) {
+            const int ai = sites[i].atomIdx;
+            const int aj = sites[j].atomIdx;
+            if (ai < 0 || ai >= nAtoms || aj < 0 || aj >= nAtoms) continue;
+            const int topoDist = (int)distMatrix[ai * nAtoms + aj];
+            if (topoDist <= 0 || topoDist > 6) continue;
+
+            const bool sameRing = sharesRing(ai, aj);
+
+            if (!sites[i].isAcid && !sites[j].isAcid) {
+                // Base–Base coupling (diamines, piperazines, pyrimidines, etc.):
+                // Protonation of the stronger base depresses pKa2 of the weaker base.
+                double depression;
+                if (sameRing) {
+                    depression = 3.0;
+                } else if (topoDist <= 3) {
+                    depression = 2.0;
+                } else if (topoDist <= 5) {
+                    depression = 1.0;
+                } else {
+                    depression = 0.3;
                 }
-            }
-
-            if (kIonizableGroups[g].isAcid && mol.getAtomWithIdx(aIdx)->getTotalNumHs() == 0) {
-                for (size_t mi = 1; mi < m.size(); mi++) {
-                    int otherIdx = m[mi].second;
-                    if (seen.count(otherIdx)) continue;
-                    const Atom *other = mol.getAtomWithIdx(otherIdx);
-                    int an = other->getAtomicNum();
-                    if (other->getTotalNumHs() > 0 && (an == 8 || an == 16 || an == 7)) {
-                        seen.insert(otherIdx);
-                        sites.emplace_back(otherIdx, g, true, kIonizableGroups[g].pKa);
-                        break;
-                    }
+                if (sites[i].pKa >= sites[j].pKa) {
+                    sites[j].pKa -= depression;
+                } else {
+                    sites[i].pKa -= depression;
+                }
+            } else if (sites[i].isAcid && sites[j].isAcid) {
+                // Acid–Acid coupling (dicarboxylic acids, phosphates, catechols, etc.):
+                // Deprotonation of the stronger acid raises pKa2 of the second acid.
+                double elevation;
+                if (sameRing || topoDist <= 3) {
+                    elevation = 2.2;
+                } else if (topoDist <= 5) {
+                    elevation = 1.1;
+                } else {
+                    elevation = 0.35;
+                }
+                if (sites[i].pKa <= sites[j].pKa) {
+                    sites[j].pKa += elevation;
+                } else {
+                    sites[i].pKa += elevation;
+                }
+            } else if (topoDist <= 4) {
+                // Acid–Base zwitterionic coupling (alpha/beta-amino acids):
+                // Opposite formal charges stabilize each other slightly when acid.pKa < base.pKa.
+                auto &acid = sites[i].isAcid ? sites[i] : sites[j];
+                auto &base = sites[i].isAcid ? sites[j] : sites[i];
+                if (acid.pKa < base.pKa) {
+                    const double shift = (topoDist <= 3) ? 0.5 : 0.25;
+                    if (acid.pKa > 3.0) acid.pKa -= shift;
+                    if (base.pKa < 10.5) base.pKa += shift;
                 }
             }
         }
     }
-    return sites;
 }

@@ -31,7 +31,7 @@ struct Uniforms {
     float         _pad1;
     simd_float3   lightColor;
     float         ambientIntensity;
-    float         time;
+    float         selectionFlash;   // 1 → 0 just after the selection changes: brightens the highlight
     int32_t       selectedAtomIndex;
     float         atomRadiusScale;
     float         bondRadiusScale;
@@ -43,7 +43,11 @@ struct Uniforms {
     float         backgroundOpacity; // 0 = plain white/black, 1 = full gradient
     float         surfaceOpacity;    // 0.1–1.0 for molecular surface alpha
     float         gridLineWidth;     // screen-space pixels for grid box lines
-    float         _pad2;
+    float         ribbonReveal;      // 0 → 1 while the ribbon fades in from the background
+    simd_float2   viewportSize;      // render target size in pixels
+    float         depthCueStart;     // view depth where depth cueing starts
+    float         depthCueInvSpan;   // 1 / depth over which it reaches full strength
+    float         depthCueStrength;  // share of their brightness the farthest atoms lose (0 = off)
 };
 
 // Per-atom instance data for impostor sphere rendering
@@ -81,7 +85,7 @@ struct InteractionLineVertex {
     simd_float3 positionA;
     simd_float3 positionB;
     simd_float4 color;
-    float       dashLength;     // 0 = solid, >0 = dashed
+    float       dashLength;     // 0 = solid, >0 = length of one dash in Å
     int32_t     interactionType; // 0=hbond, 1=hydrophobic, 2=ionic, 3=pi-stack, 4=halogen
     float       _pad0;
     float       _pad1;
@@ -110,7 +114,7 @@ struct GridParams {
     simd_float3 searchCenter;      // translation search center (usually pocket center)
     float       _pad3;
     simd_float3 searchHalfExtent;  // centroid search half-extent around the center
-    float       _pad4;
+    float       siteBias;          // REMC centroid restraint (kcal/mol/Å²), zero for scoring
 };
 
 // AutoDock Vina X-Score atom types (subset aligned with upstream ids).
@@ -137,9 +141,16 @@ enum VinaAtomType {
     VINA_OTHER = 31
 };
 
-// Flags for GridProteinAtom (salt bridge detection in Drusina scoring)
+// Flags for GridProteinAtom (salt bridge detection & per-metal optima in Drusina scoring)
 #define GRPROT_FLAG_POS_CHARGED  (1u << 0)  // Lys NZ, Arg NH1/NH2/NE/CZ, His+ NE2/ND1
 #define GRPROT_FLAG_NEG_CHARGED  (1u << 1)  // Asp OD1/OD2, Glu OE1/OE2
+#define GRPROT_METAL_SHIFT       2u
+#define GRPROT_METAL_MASK        (0x7u << GRPROT_METAL_SHIFT)
+#define GRPROT_METAL_OTHER       0u
+#define GRPROT_METAL_ZN_FE       1u         // Zn, Fe, Cu, Co, Ni (opt 2.08 Å)
+#define GRPROT_METAL_MG          2u         // Mg (opt 2.13 Å)
+#define GRPROT_METAL_MN          3u         // Mn (opt 2.20 Å)
+#define GRPROT_METAL_CA          4u         // Ca, Na (opt 2.46 Å)
 
 // Protein atom for grid map computation (packed for GPU)
 struct GridProteinAtom {
@@ -147,22 +158,48 @@ struct GridProteinAtom {
     float       vdwRadius;
     float       charge;       // partial charge
     int32_t     vinaType;     // VinaAtomType enum
-    uint32_t    flags;        // GRPROT_FLAG_POS_CHARGED, GRPROT_FLAG_NEG_CHARGED
+    uint32_t    flags;        // GRPROT_FLAG_* and GRPROT_METAL_*
     float       _pad1;
 };
 
 // Ligand atom flags
 #define LIGATOM_FLAG_AROMATIC 1u
 
-// Ligand atom for scoring
+// Ligand atom for scoring (32 bytes, 16-byte aligned)
 struct DockLigandAtom {
     simd_float3 position;     // will be transformed by pose (centroid-subtracted)
     float       vdwRadius;
     float       charge;
     int32_t     vinaType;     // VinaAtomType enum
-    int32_t     formalCharge;  // formal charge (for π-cation / salt bridge detection)
-    float       _pad1;
-    uint32_t    flags;        // bit 0 = LIGATOM_FLAG_AROMATIC (member of aromatic ring)
+    int16_t     formalCharge; // formal charge (for π-cation / salt bridge detection)
+    uint16_t    flags;        // bit 0 = LIGATOM_FLAG_AROMATIC (member of aromatic ring)
+};
+
+// Non-parametric Vina site ranking. Coordinates are relative to the selected site.
+#define VSR_DONOR     1u
+#define VSR_ACCEPTOR  2u
+#define VSR_NEGATIVE  4u
+#define VSR_POSITIVE  8u
+#define VSR_METAL    16u
+#define VSR_HETERO   32u
+#define VSR_POLAR    64u
+
+struct VinaSiteReceptor {
+    simd_float3 position;
+    uint32_t flags;
+};
+
+struct VinaSiteLigand {
+    simd_uint4 neighbors;     // Directly bonded heavy atoms
+    uint32_t flags;
+};
+
+struct VinaSiteParams {
+    uint32_t poseCount;
+    uint32_t ligandCount;
+    uint32_t receptorCount;
+    uint32_t residueCount;
+    float normalization;      // Vina rotor normalization
 };
 
 // A single docking pose (chromosome in GA / ILS state)
@@ -214,7 +251,7 @@ struct FlexParams {
     uint32_t    numFlexResidues;   // 0 = rigid receptor (skip all flex scoring)
     float       flexWeight;        // weight for flex-ligand pairwise scoring (default 1.0)
     float       chiStep;           // chi angle mutation step in radians (full=0.6, soft=0.25)
-    float       _pad0;
+    uint32_t    excludedFromGrid;  // 1 when flex atoms were excluded from static affinity grids (score directly, no ref subtraction)
 };
 
 // Torsion tree edge (for applying torsion rotations)
@@ -223,6 +260,29 @@ struct TorsionEdge {
     int32_t     atom2;        // axis atom of rotation
     int32_t     movingStart;  // first atom index that moves
     int32_t     movingCount;  // number of atoms that move
+};
+
+// Rigid segment in the ligand torsion tree for parallel SIMD forward kinematics
+// and bottom-up gradient projection (root + up to 32 torsions).
+struct RigidSegment {
+    simd_float4 localPivot;   // xyz = torsion pivot in ligand conformer frame
+    simd_float4 localAxis;    // xyz = pre-normalized unit torsion axis in conformer frame
+    int32_t     parentSeg;    // -1 for root (seg 0), else parent segment index
+    uint32_t    depth;        // 0 for root, 1..maxDepth
+    uint16_t    atomStart;    // slice start in segAtoms[]
+    uint16_t    atomCount;    // atoms owned directly by this segment
+    uint16_t    childStart;   // slice start in segChildren[]
+    uint16_t    childCount;   // direct child segments
+    uint32_t    valid;        // 1 if torsion axis is non-degenerate, 0 otherwise
+    uint32_t    _pad0;
+};
+
+// Compact metadata for rigid-segment kinematics and fused REMC epochs.
+struct KinematicsMeta {
+    uint32_t    maxDepth;
+    uint32_t    maxChildren;
+    uint32_t    numPackedPairs; // count of entries in packedIntraPairs[] (i:7, j:7, hydro:1, hbond:1, radSum10:16)
+    uint32_t    epochSteps;     // steps per fused REMC epoch (unused by standalone lsRefine)
 };
 
 // GA parameters
@@ -248,7 +308,7 @@ struct GAParams {
     float       torsionLocalAmplitude;
     float       torsionRandomResetProbability;
     float       torsionPerturbationScale;
-    float       _pad0;
+    uint32_t    replicaPopSize;      // 0 = single population; >0 = stratify initialization within each replica of this size
 };
 
 struct BatchLigandInfo {
@@ -429,28 +489,8 @@ struct DrusinaParams {
     float       _padDP0;
 };
 
-// ============================================================================
-// DruseAF ML scoring types
-// ============================================================================
-
-// Parameters for the DruseAF neural network scoring kernel
-struct DruseAFParams {
-    uint32_t    numProteinAtoms;   // actual P (<=256)
-    uint32_t    numLigandAtoms;    // actual L (<=64)
-    uint32_t    hiddenDim;         // 256
-    uint32_t    numHeads;          // 4
-    uint32_t    headDim;           // 64 (hiddenDim / numHeads)
-    uint32_t    rbfBins;           // 50
-    float       rbfGamma;          // 10.0
-    float       rbfSpacing;        // 10.0 / 49.0 (matches torch.linspace(0, 10, 50))
-    uint32_t    numCrossAttnLayers; // 3
-    uint32_t    numWeightTensors;  // 56
-    uint32_t    _pad0;
-    uint32_t    _pad1;
-};
-
-// Weight tensor offset entry (byte offset + element count into packed weight buffer)
-struct DruseAFWeightEntry {
+// Packed model tensors shared by PIGNet2 and the pKa predictor.
+struct ModelWeightEntry {
     uint32_t    offset;    // float offset into weight buffer
     uint32_t    count;     // number of float elements
 };
@@ -462,11 +502,7 @@ struct DruseAFWeightEntry {
 #define PIG_DIM            128u   // hidden dimension
 #define PIG_FEAT_DIM        47u   // input feature dimension (atom_to_features)
 #define PIG_MAX_PROT       256u   // max protein heavy atoms in pocket
-#define PIG_MAX_LIG         64u   // max ligand heavy atoms
-#define PIG_MAX_TOTAL      320u   // PIG_MAX_PROT + PIG_MAX_LIG
-#define PIG_MAX_INTRA_PROT 2048u  // max intramolecular edges (protein, bidirectional)
-#define PIG_MAX_INTRA_LIG   512u  // max intramolecular edges (ligand, bidirectional)
-#define PIG_MAX_INTER      8192u  // max intermolecular edges per pose (bidirectional)
+#define PIG_MAX_LIG        128u   // same heavy-atom limit as the search
 #define PIG_N_GNN            3u   // GatedGAT / InteractionNet layers
 #define PIG_INTER_CUTOFF   5.0f   // intermolecular edge distance cutoff (Angstroms)
 #define PIG_INTERACT_MIN   0.5f   // min distance for pairwise interactions
@@ -510,18 +546,11 @@ struct PIGNet2Edge {
 };
 
 // PIGNet2 setup buffer layout offsets (in floats, relative to buffer start)
-// After setup kernel: stores protein embeddings after 3x intra-GatedGAT.
-// Total: P x PIG_DIM floats
+// After setup kernel:
+//   [0 .. P * PIG_DIM)           : protein embeddings after 3x intra-GatedGAT
+//   [P * PIG_DIM .. (P+L)*PIG_DIM): ligand embeddings after 3x intra-GatedGAT
 #define PIG_SETUP_PROT_EMBED    0u
-// Offsets computed at runtime based on actual P
-
-// Parameters for the DruseAF v4 Pairwise Geometric Network (PGN)
-struct DruseAFv4Params {
-    uint32_t    numProteinAtoms;   // actual P (<=256)
-    uint32_t    numLigandAtoms;    // actual L (<=64)
-    uint32_t    numWeightTensors;  // 56
-    uint32_t    numPoses;          // population size (for score kernel dispatch)
-};
+// Offsets computed at runtime based on actual P and L
 
 // ============================================================================
 // Parallel Tempering / Replica Exchange types
@@ -541,7 +570,7 @@ struct ReplicaParams {
 // Fragment-Based Docking types
 // ============================================================================
 
-#define MAX_FRAGMENT_ATOMS  64u
+#define MAX_FRAGMENT_ATOMS 128u
 #define MAX_FRAGMENTS       16u
 #define MAX_BEAM_WIDTH     256u
 
@@ -587,38 +616,14 @@ struct FragmentSearchParams {
     uint32_t    torsionSamples;     // torsion angle subdivisions per growth step
     float       pruneThreshold;     // kcal/mol above best for pruning
     uint32_t    numLigandAtoms;     // total atoms in full ligand
-};
-
-// ============================================================================
-// Diffusion-Guided Docking types
-// ============================================================================
-
-struct DiffusionParams {
-    uint32_t    numPoses;           // number of parallel diffusion trajectories
-    uint32_t    currentStep;        // reverse diffusion step (T → 0)
-    uint32_t    totalSteps;         // total denoising steps
-    float       noiseScale;         // sigma_t for current step
-    float       guidanceScale;      // DruseAF attention gradient multiplier
-    uint32_t    numLigandAtoms;
-    uint32_t    numTorsions;
-    float       translationNoise;   // noise magnitude for translation
-    float       rotationNoise;      // noise magnitude for rotation
-    float       torsionNoise;       // noise magnitude for torsions
-    uint32_t    _pad0;
-    uint32_t    _pad1;
-};
-
-// Per-ligand-atom attention gradient from DruseAF (output of druseAFScoreWithGradient)
-struct AttentionGradient {
-    simd_float3 pullDirection;      // attention-weighted protein centroid minus ligand atom pos
-    float       pullMagnitude;      // norm of raw attention-weighted pull
+    uint32_t    runSeed;
 };
 
 // ============================================================================
 // Pharmacophore constraint types
 // ============================================================================
 
-#define MAX_PHARMACOPHORE_CONSTRAINTS 16u
+#define MAX_PHARMACOPHORE_CONSTRAINTS 48u
 
 // Constraint interaction category (determines compatible ligand atom matching)
 enum PharmacophoreInteractionType {
@@ -666,19 +671,10 @@ struct PocketGridParams {
     simd_float3 origin;
     float       spacing;
     simd_uint3  dims;
-    uint32_t    totalPoints;
     float       minProbeDist;
     float       maxProbeDist;
-    uint32_t    numAtoms;
     float       rayStep;
     float       rayMaxDist;
-    uint32_t    probeCount;
-    uint32_t    _pad0;
-};
-
-struct PocketProbe {
-    simd_float3 position;
-    float       buriedness;
 };
 
 // ============================================================================
@@ -724,20 +720,6 @@ struct InteractionDetectParams {
 };
 
 // ============================================================================
-// ML Feature compute types
-// ============================================================================
-
-struct RBFParams {
-    uint32_t nProt;
-    uint32_t nLig;
-    uint32_t numBins;       // 50
-    float    gamma;         // 10.0
-    float    binSpacing;    // 10.0 / 49.0 (torch.linspace(0, 10, 50))
-    uint32_t _pad0;
-};
-
-
-// ============================================================================
 // H-Bond Network Scoring types (Phase 4)
 // ============================================================================
 
@@ -747,7 +729,7 @@ struct HBondEnvAtom {
     float       vdwRadius;
     uint32_t    flags;          // HBNET_FLAG_* below
     int32_t     formalCharge;
-    uint32_t    _pad0;
+    int32_t     residueId;      // Dense residue tag (-1 if not owned by any moveable group)
     uint32_t    _pad1;
 };
 
@@ -765,20 +747,24 @@ struct HBondCandidateAtom {
     float       vdwRadius;
     uint32_t    flags;          // HBNET_FLAG_*
     int32_t     formalCharge;
-    uint32_t    _pad0;
+    int32_t     residueId;      // Dense residue tag matching same-residue HBondEnvAtom
     uint32_t    _pad1;
 };
 
 // Parameters for the scoring kernel
 struct HBondScoringParams {
-    uint32_t numCandidates;       // Total candidate atoms across all group-state combos
-    uint32_t numEnvAtoms;         // Number of environment (background) atoms
-    float    bumpWeight;          // 10.0 (Reduce default)
-    float    hbondWeight;         // 4.0  (Reduce default)
-    float    minRegHBGap;         // 0.6 Å
-    float    minChargedHBGap;     // 0.8 Å
-    float    badBumpGapCut;       // 0.4 Å
-    float    gapScale;            // 0.25 Å
+    uint32_t    numCandidates;    // Total candidate atoms across all group-state combos
+    uint32_t    numEnvAtoms;      // Number of environment (background) atoms
+    float       bumpWeight;       // 10.0 (Reduce default)
+    float       hbondWeight;      // 4.0  (Reduce default)
+    float       minRegHBGap;      // 0.6 Å
+    float       minChargedHBGap;  // 0.8 Å
+    float       badBumpGapCut;    // 0.4 Å
+    float       gapScale;         // 0.25 Å
+    simd_float3 gridOrigin;       // Spatial hash origin (Å)
+    float       invCellSize;      // 1.0 / cellSize (cellSize >= maxSumRadii + 1.0)
+    simd_uint3  gridDims;         // (nx, ny, nz)
+    uint32_t    numCells;         // nx * ny * nz
 };
 
 // Output: per-candidate-atom score
@@ -797,82 +783,36 @@ struct HBondAtomScore {
 // MARK: - GFN2-xTB GPU Types
 // ============================================================================
 
-/// Parameters for GPU-accelerated coordination number.
-struct GFN2CNParams {
+// Each pair kernel reduces one row of atoms per SIMD group.
+struct GFN2PairParams {
     uint32_t atomCount;
-    uint32_t _pad0;
-    uint32_t _pad1;
-    uint32_t _pad2;
-};
-
-/// Per-atom data for CN computation.
-struct GFN2CNAtom {
-    simd_float3 position;        // Bohr
-    float       covRadius;       // covalent radius (Bohr)
-};
-
-/// Parameters for GPU-accelerated Born radii computation.
-struct GFN2BornParams {
-    uint32_t atomCount;
+    uint32_t computeGrad;
     float    probeRadius;        // Bohr
     float    bornOffset;         // Bohr
-    float    bornScale;          // OBC descreening factor
+    float    bornScale;
+    float    keps;               // dielectric prefactor
+    float    gamma;              // Hartree/Bohr²
 };
 
-/// Per-atom data for Born radii GPU kernel.
+struct GFN2CNAtom {
+    simd_float3 position;       // Bohr
+    float       covRadius;
+    float       weightedC6Root; // sqrt(reference C6) * exp(-0.5 * cnDelta²)
+    float       cnDelta;
+    float       qDipole;
+};
+
 struct GFN2BornAtom {
-    simd_float3 position;        // Bohr
-    float       vdwRadius;       // Bohr (Bondi)
+    simd_float3 position;
+    float       vdwRadius;      // Bondi radius, Bohr
+    float       charge;
 };
 
-/// Parameters for GPU-accelerated D4 dispersion.
-struct GFN2DispParams {
-    uint32_t atomCount;
-    float    s6;
-    float    s8;
-    float    a1;
-    float    a2_bohr;           // a2 in Bohr
-    uint32_t computeGrad;       // 0 = energy only, 1 = energy + gradient
-    uint32_t _pad0;
-    uint32_t _pad1;
-};
-
-/// Per-atom data for D4 dispersion GPU kernel.
-struct GFN2DispAtom {
-    simd_float3 position;       // Bohr
-    float       c6ref;          // reference C6 (Hartree·Bohr⁶)
-    float       cn;             // coordination number
-    float       cnRef;          // reference CN for D4 weighting
-    float       qDipole;        // sqrt(C6_ref) * 2.5, for C8 = 3*C6ij*sqrt(qi*qj)
-    float       _pad0;
-};
-
-/// Parameters for GPU-accelerated repulsion energy.
-struct GFN2RepParams {
-    uint32_t atomCount;
-    float    kexp;              // exponent (1.5 for GFN2)
-    uint32_t computeGrad;       // 0 = energy only, 1 = energy + gradient
-    uint32_t _pad0;
-};
-
-/// Per-atom data for repulsion GPU kernel.
 struct GFN2RepAtom {
-    simd_float3 position;       // Bohr
-    float       zeff;           // effective nuclear charge
-    float       arep;           // repulsion exponent
-    float       isLight;        // 1 when Z <= 2 (H/He): light-light pairs use kexp = 1.0
-    float       _pad1;
-    float       _pad2;
-};
-
-/// Per-atom data for CN gradient propagation kernel.
-struct GFN2CNGradAtom {
-    simd_float3 position;       // Bohr
-    float       covRadius;      // covalent radius (Bohr)
-    float       dEdCN;          // dE/dCN_i chain rule factor
-    float       _pad0;
-    float       _pad1;
-    float       _pad2;
+    simd_float3 position;
+    float       zeff;
+    float       arep;
+    uint32_t    isLight;        // H, He
 };
 
 // ============================================================================
@@ -1013,5 +953,97 @@ struct DrusinaDecomposition {
     float total;             // sum after cap
     float _pad;
 };
+
+// ============================================================================
+// MARK: - Protonation Burial & Desolvation GPU Types (Phase 2)
+// ============================================================================
+
+struct ProtonationHeavyAtom {
+    simd_float3 position;
+    float       vdwVolume;
+    int32_t     residueId;
+    uint32_t    _pad0;
+    uint32_t    _pad1;
+    uint32_t    _pad2;
+};
+
+struct ProtonationSiteQuery {
+    simd_float3 center;
+    int32_t     residueId;
+    uint32_t    _pad0;
+    uint32_t    _pad1;
+    uint32_t    _pad2;
+};
+
+struct ProtonationSiteResult {
+    float       desolvVolume;
+    uint32_t    buriedStrict;     // distance < buriedCutoff
+    uint32_t    buriedInclusive;  // distance <= buriedCutoff
+    uint32_t    _pad0;
+};
+
+struct ProtonationParams {
+    uint32_t    numSites;
+    uint32_t    numHeavyAtoms;
+    float       desolvCutoffSq;
+    float       buriedCutoffSq;
+    float       minDistFourth;
+    uint32_t    _pad0;
+    uint32_t    _pad1;
+    uint32_t    _pad2;
+};
+
+// ============================================================================
+// MARK: - Gasteiger Partial Charge GPU Types (Phase 5)
+// ============================================================================
+
+struct GasteigerAtomParams {
+    float       a;
+    float       b;
+    float       c;
+    float       ionX;
+    uint32_t    nbrStart;
+    uint32_t    nbrCount;
+    uint32_t    implicitH;
+    uint32_t    _pad0;
+};
+
+struct GasteigerStepParams {
+    uint32_t    numAtoms;
+    float       damp;
+    uint32_t    _pad0;
+    uint32_t    _pad1;
+};
+
+// ============================================================================
+// MARK: - Bond Perception Spatial Grid GPU Types
+// ============================================================================
+
+struct BondPerceptionAtom {
+    simd_float3 position;
+    float       covalentRadius;
+    uint32_t    originalIndex;
+    uint32_t    _pad0;
+    uint32_t    _pad1;
+    uint32_t    _pad2;
+};
+
+struct BondPerceptionPair {
+    uint32_t    atomIndex1;
+    uint32_t    atomIndex2;
+};
+
+struct BondPerceptionParams {
+    uint32_t    numAtoms;
+    float       tolerance;
+    float       minDistSq;
+    float       invCellSize;
+    simd_float3 gridOrigin;
+    uint32_t    maxBonds;
+    simd_uint3  gridDims;
+    uint32_t    numCells;
+};
+
+#include "DrusinaTypes.h"
 
 #endif /* ShaderTypes_h */

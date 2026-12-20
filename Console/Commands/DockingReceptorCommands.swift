@@ -12,19 +12,22 @@ extension DruseInterpreter {
 
     /// `flex`: the receptor side chains the search may rotate (induced fit).
     static func flexCommand() -> ConsoleCommand {
-        let residues = ConsoleParameter(name: "residues", type: .string,
-                                        summary: "Residues as [chain:][name]number, e.g. TYR95 A:ASP189 120",
-                                        isVariadic: true)
+        let addResidues = ConsoleParameter(name: "residues", type: .string,
+                                           summary: "Residues as [chain:][name]number, e.g. TYR95 A:ASP189 120",
+                                           isVariadic: true, completion: .residue(.rotatable))
+        let removeResidues = ConsoleParameter(name: "residues", type: .string,
+                                              summary: "Residues as [chain:][name]number, e.g. TYR95 A:ASP189 120",
+                                              isVariadic: true, completion: .residue(.flexible))
         return ConsoleCommand(
             name: "flex",
             summary: "Receptor flexibility: sidechains the docking search may rotate (induced fit)",
             category: .docking,
             forms: [
                 ConsoleForm(path: ["add"], summary: "Make sidechains fully flexible (max \(FlexibleResidueConfig.maxFlexibleResidues); matched by residue number)",
-                            arguments: [residues]) { inv in
+                            arguments: [addResidues]) { inv in
                     try addFlexResidues(inv)
                 },
-                ConsoleForm(path: ["remove"], summary: "Make sidechains rigid again", arguments: [residues]) { inv in
+                ConsoleForm(path: ["remove"], summary: "Make sidechains rigid again", arguments: [removeResidues]) { inv in
                     try removeFlexResidues(inv)
                 },
                 ConsoleForm(path: ["auto"], summary: "Soft flexibility of the pocket-lining sidechains chosen at launch (replaces manual residues)",
@@ -128,7 +131,7 @@ extension DruseInterpreter {
 
     /// `constraint`: pharmacophore constraints the docked pose must (hard) or should (soft) satisfy.
     static func constraintCommand() -> ConsoleCommand {
-        let index = ConsoleParameter(name: "n", type: .int, summary: "1-based index from 'constraint list'")
+        let index = ConsoleParameter(name: "n", type: .int, summary: "1-based index from 'constraint list'", completion: .constraint)
         return ConsoleCommand(
             name: "constraint",
             summary: "Pharmacophore constraints: interactions the docked pose must (hard) or should (soft) make",
@@ -138,8 +141,10 @@ extension DruseInterpreter {
                             arguments: [ConsoleParameter(name: "type", type: .choice(DockingNames.names(DockingNames.constraintTypes)),
                                                          summary: "Interaction the ligand must make")],
                             options: [
-                                ConsoleParameter(name: "residue", type: .string, summary: "Target residue as [chain:][name]number, e.g. A:ASP189"),
-                                ConsoleParameter(name: "atom", type: .string, summary: "Atom name within the residue (e.g. OD1); implies scope=atom"),
+                                ConsoleParameter(name: "residue", type: .string, summary: "Target residue as [chain:][name]number, e.g. A:ASP189",
+                                                 completion: .residue(.nonWater)),
+                                ConsoleParameter(name: "atom", type: .string, summary: "Atom name within the residue (e.g. OD1); implies scope=atom",
+                                                 completion: .residueAtom),
                                 ConsoleParameter(name: "position", type: .vec3, summary: "Target point in Å instead of a residue"),
                                 ConsoleParameter(name: "scope", type: .choice(["atom", "residue"]),
                                                  summary: "residue = satisfied by any relevant atom of the residue (default without atom=)"),
@@ -231,11 +236,8 @@ extension DruseInterpreter {
                 chainID: residue.chainID, residueName: "\(residue.name) \(residue.sequenceNumber)", atomName: atomName
             )
         }
-        vm.addPharmacophoreConstraint(constraint)
-        guard let added = vm.docking.pharmacophoreConstraints.last, !added.targetPositions.isEmpty else {
-            vm.docking.pharmacophoreConstraints.removeLast()
-            vm.pushToRenderer()
-            throw ConsoleError("no target atom found for this constraint")
+        guard vm.addPharmacophoreConstraint(constraint), let added = vm.docking.pharmacophoreConstraints.last else {
+            throw ConsoleError(vm.workspace.statusMessage)
         }
         inv.emit(.success, "Constraint #\(vm.docking.pharmacophoreConstraints.count): \(type.rawValue) → \(added.targetLabel), "
                  + "\(added.targetPositions.count) target point(s), within \(DockingSettings.format(radius)) Å, \(strength.label)")
@@ -256,8 +258,9 @@ extension DruseInterpreter {
     private static func setConstraint(_ inv: ConsoleInvocation, enabled: Bool) throws {
         let vm = inv.viewModel
         let i = try constraintIndex(inv)
-        vm.docking.pharmacophoreConstraints[i].isEnabled = enabled
-        vm.pushToRenderer()
+        var constraints = vm.docking.pharmacophoreConstraints
+        constraints[i].isEnabled = enabled
+        guard vm.applyConstraints(constraints) else { throw ConsoleError(vm.workspace.statusMessage) }
         inv.emit(.success, "Constraint #\(i + 1) \(enabled ? "enabled" : "disabled")")
     }
 

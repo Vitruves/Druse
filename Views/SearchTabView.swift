@@ -47,17 +47,9 @@ struct SearchTabView: View {
         }
         loadStructureCard
         searchRCSBCard
-        // While the Welcome screen fills the canvas it owns the Recent list;
-        // the navigator shows it once a structure is open.
-        if !isWelcomeVisible && (isLoadingCache || !cachedEntries.isEmpty) {
+        if isLoadingCache || !cachedEntries.isEmpty {
             recentDownloadsCard
         }
-    }
-
-    /// Mirrors the canvas rule that shows `WelcomeScreen` (no molecule, no demo, Metal up).
-    private var isWelcomeVisible: Bool {
-        viewModel.molecules.protein == nil && viewModel.molecules.ligand == nil
-            && !viewModel.isDemoRunning && viewModel.renderer != nil
     }
 
     /// True when the global isLoading flag is set AND this card initiated
@@ -89,8 +81,7 @@ struct SearchTabView: View {
                         clearHelp: "Unload protein",
                         clearID: AccessibilityID.searchClearProtein
                     ) {
-                        viewModel.molecules.protein = nil
-                        viewModel.pushToRenderer()
+                        viewModel.clearProtein()
                     }
                 }
                 if let lig = viewModel.molecules.ligand {
@@ -163,7 +154,7 @@ struct SearchTabView: View {
         PanelCard("Load Structure", icon: "square.and.arrow.down.on.square") {
             VStack(alignment: .leading, spacing: DS.Space.m) {
                 PanelLabeledDivider(title: "From a file")
-                PanelChoiceGrid(columns: 2) {
+                PanelButtonGrid(columns: 2) {
                     PanelSecondaryButton(
                         title: "Protein…", icon: "cube",
                         help: "Open a .pdb / .cif protein file (⌘O)"

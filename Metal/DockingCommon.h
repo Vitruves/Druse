@@ -52,7 +52,8 @@ inline float trilinearInterpolate(
     device const half *gridMap,
     float3 pos, float3 origin, float spacing, uint3 dims)
 {
-    float3 gc = (pos - origin) / spacing;
+    float invS = 1.0f / spacing;
+    float3 gc = (pos - origin) * invS;
 
     if (gc.x < 0 || gc.y < 0 || gc.z < 0 ||
         gc.x > float(dims.x - 1) || gc.y > float(dims.y - 1) || gc.z > float(dims.z - 1)) {
@@ -68,23 +69,27 @@ inline float trilinearInterpolate(
     uint ix = min(uint(gc.x), max(dims.x, 2u) - 2u);
     uint iy = min(uint(gc.y), max(dims.y, 2u) - 2u);
     uint iz = min(uint(gc.z), max(dims.z, 2u) - 2u);
-    uint ix1 = min(ix + 1u, dims.x - 1u);
-    uint iy1 = min(iy + 1u, dims.y - 1u);
-    uint iz1 = min(iz + 1u, dims.z - 1u);
     float fx = gc.x - float(ix);
     float fy = gc.y - float(iy);
     float fz = gc.z - float(iz);
-    uint nx = dims.x;  uint ny = dims.y;
+    uint nx = dims.x;
+    uint slice = nx * dims.y;
+    uint dx = (ix + 1u < nx) ? 1u : 0u;
+    uint dy = (iy + 1u < dims.y) ? nx : 0u;
+    uint dz = (iz + 1u < dims.z) ? slice : 0u;
+    uint b00 = iz * slice + iy * nx + ix;
+    uint b10 = b00 + dy;
+    uint b01 = b00 + dz;
+    uint b11 = b01 + dy;
 
-    // Read half-precision grid values and promote to float for interpolation math
-    float c000 = float(gridMap[iz  * nx * ny + iy  * nx + ix ]);
-    float c100 = float(gridMap[iz  * nx * ny + iy  * nx + ix1]);
-    float c010 = float(gridMap[iz  * nx * ny + iy1 * nx + ix ]);
-    float c110 = float(gridMap[iz  * nx * ny + iy1 * nx + ix1]);
-    float c001 = float(gridMap[iz1 * nx * ny + iy  * nx + ix ]);
-    float c101 = float(gridMap[iz1 * nx * ny + iy  * nx + ix1]);
-    float c011 = float(gridMap[iz1 * nx * ny + iy1 * nx + ix ]);
-    float c111 = float(gridMap[iz1 * nx * ny + iy1 * nx + ix1]);
+    float c000 = float(gridMap[b00]);
+    float c100 = float(gridMap[b00 + dx]);
+    float c010 = float(gridMap[b10]);
+    float c110 = float(gridMap[b10 + dx]);
+    float c001 = float(gridMap[b01]);
+    float c101 = float(gridMap[b01 + dx]);
+    float c011 = float(gridMap[b11]);
+    float c111 = float(gridMap[b11 + dx]);
 
     return mix(mix(mix(c000, c100, fx), mix(c010, c110, fx), fy),
                mix(mix(c001, c101, fx), mix(c011, c111, fx), fy), fz);
@@ -95,6 +100,38 @@ inline float3 quatRotate(float4 q, float3 v) {
     float3 u = q.xyz;
     float s = q.w;
     return 2.0f * dot(u, v) * u + (s * s - dot(u, u)) * v + 2.0f * s * cross(u, v);
+}
+
+/// Convert unit quaternion q = (xyz, w) to a 3×3 rotation matrix (column-major).
+/// Amortizes quaternion arithmetic across all atoms in a rigid-body transform.
+inline float3x3 quatToMat3(float4 q) {
+    float x = q.x, y = q.y, z = q.z, w = q.w;
+    float xx = x * x, yy = y * y, zz = z * z;
+    float xy = x * y, xz = x * z, yz = y * z;
+    float wx = w * x, wy = w * y, wz = w * z;
+    return float3x3(
+        float3(1.0f - 2.0f * (yy + zz), 2.0f * (xy + wz),        2.0f * (xz - wy)),
+        float3(2.0f * (xy - wz),        1.0f - 2.0f * (xx + zz), 2.0f * (yz + wx)),
+        float3(2.0f * (xz + wy),        2.0f * (yz - wx),        1.0f - 2.0f * (xx + yy))
+    );
+}
+
+/// Reflect out-of-box translation back into [gMin, gMax] instead of hard wall clamping,
+/// preventing walkers from piling up on box faces.
+inline float3 reflectIntoBox(float3 pos, float3 gMin, float3 gMax) {
+    float3 span = max(gMax - gMin, float3(1e-4f));
+    for (int d = 0; d < 3; d++) {
+        float v = pos[d];
+        if (v < gMin[d]) {
+            v = gMin[d] + (gMin[d] - v);
+            if (v > gMax[d]) v = gMin[d] + fmod(v - gMin[d], span[d]);
+        } else if (v > gMax[d]) {
+            v = gMax[d] - (v - gMax[d]);
+            if (v < gMin[d]) v = gMax[d] - fmod(gMax[d] - v, span[d]);
+        }
+        pos[d] = clamp(v, gMin[d], gMax[d]);
+    }
+    return pos;
 }
 
 /// Smooth quadratic penalty for atoms outside the grid (gives gradient back to GA).
@@ -309,7 +346,8 @@ inline float trilinearInterpolateWithGrad(
     float3 pos, float3 origin, float spacing, uint3 dims,
     thread float3 &grad)
 {
-    float3 gc = (pos - origin) / spacing;
+    float invS = 1.0f / spacing;
+    float3 gc = (pos - origin) * invS;
 
     if (gc.x < 0 || gc.y < 0 || gc.z < 0 ||
         gc.x > float(dims.x - 1) || gc.y > float(dims.y - 1) || gc.z > float(dims.z - 1)) {
@@ -320,7 +358,7 @@ inline float trilinearInterpolateWithGrad(
         float sx = gc.x < 0 ? -1.0f : 1.0f;
         float sy = gc.y < 0 ? -1.0f : 1.0f;
         float sz = gc.z < 0 ? -1.0f : 1.0f;
-        grad = float3(200.0f * dx * sx, 200.0f * dy * sy, 200.0f * dz * sz) / spacing;
+        grad = float3(200.0f * dx * sx, 200.0f * dy * sy, 200.0f * dz * sz) * invS;
         return 100.0f * (dx * dx + dy * dy + dz * dz);
     }
 
@@ -329,33 +367,40 @@ inline float trilinearInterpolateWithGrad(
     uint ix = min(uint(gc.x), max(dims.x, 2u) - 2u);
     uint iy = min(uint(gc.y), max(dims.y, 2u) - 2u);
     uint iz = min(uint(gc.z), max(dims.z, 2u) - 2u);
-    uint ix1 = min(ix + 1u, dims.x - 1u);
-    uint iy1 = min(iy + 1u, dims.y - 1u);
-    uint iz1 = min(iz + 1u, dims.z - 1u);
     float fx = gc.x - float(ix);
     float fy = gc.y - float(iy);
     float fz = gc.z - float(iz);
-    uint nx = dims.x;  uint ny = dims.y;
+    uint nx = dims.x;
+    uint slice = nx * dims.y;
+    uint dx = (ix + 1u < nx) ? 1u : 0u;
+    uint dy = (iy + 1u < dims.y) ? nx : 0u;
+    uint dz = (iz + 1u < dims.z) ? slice : 0u;
+    uint b00 = iz * slice + iy * nx + ix;
+    uint b10 = b00 + dy;
+    uint b01 = b00 + dz;
+    uint b11 = b01 + dy;
 
-    // Read half-precision grid values and promote to float for interpolation math
-    float c000 = float(gridMap[iz  * nx * ny + iy  * nx + ix ]);
-    float c100 = float(gridMap[iz  * nx * ny + iy  * nx + ix1]);
-    float c010 = float(gridMap[iz  * nx * ny + iy1 * nx + ix ]);
-    float c110 = float(gridMap[iz  * nx * ny + iy1 * nx + ix1]);
-    float c001 = float(gridMap[iz1 * nx * ny + iy  * nx + ix ]);
-    float c101 = float(gridMap[iz1 * nx * ny + iy  * nx + ix1]);
-    float c011 = float(gridMap[iz1 * nx * ny + iy1 * nx + ix ]);
-    float c111 = float(gridMap[iz1 * nx * ny + iy1 * nx + ix1]);
+    float c000 = float(gridMap[b00]);
+    float c100 = float(gridMap[b00 + dx]);
+    float c010 = float(gridMap[b10]);
+    float c110 = float(gridMap[b10 + dx]);
+    float c001 = float(gridMap[b01]);
+    float c101 = float(gridMap[b01 + dx]);
+    float c011 = float(gridMap[b11]);
+    float c111 = float(gridMap[b11 + dx]);
 
-    // Value
-    float val = mix(mix(mix(c000, c100, fx), mix(c010, c110, fx), fy),
-                    mix(mix(c001, c101, fx), mix(c011, c111, fx), fy), fz);
+    // Reuse x- and y-interpolated intermediates for both value and gradient.
+    float c00 = mix(c000, c100, fx);
+    float c10 = mix(c010, c110, fx);
+    float c01 = mix(c001, c101, fx);
+    float c11 = mix(c011, c111, fx);
+    float c0  = mix(c00,  c10,  fy);
+    float c1  = mix(c01,  c11,  fy);
+    float val = mix(c0,   c1,   fz);
 
-    // Gradient in grid coordinates, then convert to world via /spacing
-    float invS = 1.0f / spacing;
-    grad.x = mix(mix(c100-c000, c110-c010, fy), mix(c101-c001, c111-c011, fy), fz) * invS;
-    grad.y = mix(mix(c010-c000, c110-c100, fx), mix(c011-c001, c111-c101, fx), fz) * invS;
-    grad.z = mix(mix(c001-c000, c101-c100, fx), mix(c011-c010, c111-c110, fx), fy) * invS;
+    grad.x = mix(mix(c100 - c000, c110 - c010, fy), mix(c101 - c001, c111 - c011, fy), fz) * invS;
+    grad.y = mix(c10 - c00, c11 - c01, fz) * invS;
+    grad.z = (c1 - c0) * invS;
 
     return val;
 }
@@ -438,18 +483,22 @@ inline void applyTorsions(
 
         TorsionEdge edge = torsionEdges[t];
         float3 pivot = positions[edge.atom1];
-        float3 axis  = normalize(positions[edge.atom2] - pivot);
+        float3 axisVec = positions[edge.atom2] - pivot;
+        float axisLenSq = length_squared(axisVec);
+        if (axisLenSq < 1e-12f) continue;
+        float3 axis = axisVec * rsqrt(axisLenSq);
 
         // Rodrigues rotation
         float cosA = cos(angle);
         float sinA = sin(angle);
+        float oneMinusCos = 1.0f - cosA;
 
         for (int i = 0; i < edge.movingCount; i++) {
             int atomIdx = movingIndices[edge.movingStart + i];
             if (atomIdx < 0 || uint(atomIdx) >= nAtoms) continue;
 
             float3 v = positions[atomIdx] - pivot;
-            float3 rotated = v * cosA + cross(axis, v) * sinA + axis * dot(axis, v) * (1.0f - cosA);
+            float3 rotated = v * cosA + cross(axis, v) * sinA + axis * (dot(axis, v) * oneMinusCos);
             positions[atomIdx] = pivot + rotated;
         }
     }
@@ -471,8 +520,9 @@ inline float intramolecularLigandEnergy(
         uint i = packed & 0xFFFFu;
         uint j = packed >> 16u;
         if (i >= nAtoms || j >= nAtoms) continue;
-        float r = distance(positions[i], positions[j]);
-        total += vinaPairEnergy(ligandAtoms[i].vinaType, ligandAtoms[j].vinaType, r);
+        float r2 = distance_squared(positions[i], positions[j]);
+        if (r2 >= 64.0f) continue;
+        total += vinaPairEnergy(ligandAtoms[i].vinaType, ligandAtoms[j].vinaType, sqrt(r2));
     }
     return total;
 }
@@ -487,9 +537,11 @@ inline void transformAtoms(
     constant int32_t           *movingIndices,
     uint                        numTorsions)
 {
-    // Step 1: rigid-body transform (quaternion rotation + translation)
+    // Step 1: rigid-body transform (precomputed 3x3 rotation matrix + translation)
+    float3x3 rotMat = quatToMat3(pose.rotation);
+    float3 trans = pose.translation;
     for (uint a = 0; a < nAtoms; a++) {
-        outPositions[a] = quatRotate(pose.rotation, ligandAtoms[a].position) + pose.translation;
+        outPositions[a] = rotMat * ligandAtoms[a].position + trans;
     }
     // Step 2: apply torsion rotations (root -> leaf order)
     applyTorsions(outPositions, nAtoms, pose, torsionEdges, movingIndices, numTorsions);
@@ -572,8 +624,9 @@ inline float evaluateConstraintPenalty(
     return totalPenalty * params.globalScale;
 }
 
-/// Compute constraint penalty WITH per-atom force accumulation for analytical gradients.
-/// Returns the total penalty and adds forces (negative gradient) to the forces array.
+/// Compute constraint penalty WITH per-atom gradient/force accumulation.
+/// Returns the total penalty and adds `gradSign * dE/dpos` to `forces`
+/// (default `gradSign = -1.0f` for force = -grad; pass `+1.0f` for +grad).
 template <typename PositionPtr, typename ForcePtr>
 inline float evaluateConstraintPenaltyWithGrad(
     PositionPtr                  positions,
@@ -581,7 +634,8 @@ inline float evaluateConstraintPenaltyWithGrad(
     constant DockLigandAtom     *ligandAtoms,
     uint                         nAtoms,
     constant PharmacophoreConstraint *constraints,
-    constant PharmacophoreParams &params)
+    constant PharmacophoreParams &params,
+    float                        gradSign = -1.0f)
 {
     if (params.numConstraints == 0 || params.globalScale < 1e-6f) return 0.0f;
 
@@ -645,7 +699,7 @@ inline float evaluateConstraintPenaltyWithGrad(
             float dist = length(diff);
             if (dist > 1e-6f) {
                 float3 grad = 2.0f * groupStrength[g] * v * params.globalScale * (diff / dist);
-                forces[ai] -= grad;
+                forces[ai] += gradSign * grad;
             }
         }
     }

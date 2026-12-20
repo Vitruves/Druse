@@ -14,7 +14,7 @@ import MetalKit
 //
 //   xcodebuild test ... -only-testing:DruseTests/BenchmarkRunner/testCASF_Vina
 //   xcodebuild test ... -only-testing:DruseTests/BenchmarkRunner/testCASF_Drusina
-//   xcodebuild test ... -only-testing:DruseTests/BenchmarkRunner/testCASF_DruseAF
+//   xcodebuild test ... -only-testing:DruseTests/BenchmarkRunner/testCASF_DrusML1
 //   xcodebuild test ... -only-testing:DruseTests/BenchmarkRunner/testCASF_PIGNet2
 //
 // Each writes its own results JSON. The Python analyzer compares all three.
@@ -39,7 +39,7 @@ final class BenchmarkRunner: XCTestCase {
         }
     }
 
-    // MARK: - Shared Engine & DruseAF Scorer
+    // MARK: - Shared Engine
 
     @MainActor private static var _engine: DockingEngine?
     @MainActor private static var _pocketDetector: PocketDetectorInference?
@@ -215,8 +215,7 @@ final class BenchmarkRunner: XCTestCase {
 
     @MainActor
     private func prepareProteinForBenchmark(
-        rawProtein: Molecule,
-        rawPDBContent: String?
+        rawProtein: Molecule
     ) async -> Molecule {
         switch Self.cfgProteinPrepMode {
         case "raw":
@@ -240,9 +239,8 @@ final class BenchmarkRunner: XCTestCase {
             let rawBonds = rawProtein.bonds
             let metalDevice = MTLCreateSystemDefaultDevice()
             let prepared = await Task.detached { @Sendable in
-                ProteinPreparation.prepareForDocking(
+                await ProteinPreparation.prepareForDocking(
                     atoms: rawAtoms, bonds: rawBonds,
-                    rawPDBContent: rawPDBContent,
                     pH: 7.4,
                     chargeMethod: Self.cfgChargeMethod,
                     device: metalDevice
@@ -601,11 +599,7 @@ final class BenchmarkRunner: XCTestCase {
                 guard let rawProtein = loadProtein(path: resolve(complex.proteinPdb)) else {
                     throw BenchmarkError.step("parse protein")
                 }
-                let pdbContent = try? String(contentsOfFile: resolve(complex.proteinPdb), encoding: .utf8)
-                let protein = await prepareProteinForBenchmark(
-                    rawProtein: rawProtein,
-                    rawPDBContent: pdbContent
-                )
+                let protein = await prepareProteinForBenchmark(rawProtein: rawProtein)
 
                 // 2. Load crystal ligand from SDF (reference for RMSD and optional redocking)
                 guard let crystalLig = loadCrystalLigand(sdfPath: resolve(complex.ligandSdf)) else {
@@ -665,14 +659,14 @@ final class BenchmarkRunner: XCTestCase {
                 eng.setProtein(protein.atoms, protein.bonds)
                 configureFlexibleResiduesIfNeeded(engine: eng, protein: protein, pocket: pocket)
 
-                // 5. Dock (DruseAF runs its own ML scoring on Metal during the GA)
+                // 5. Dock and apply the requested pose ranking.
                 let gaResults = await eng.runDocking(
                     ligand: ligand, pocket: pocket,
                     config: config, scoringMethod: scoringMethod
                 )
 
                 let results: [DockingResult]
-                if Self.cfgPipelineMode == "full" {
+                if Self.cfgPipelineMode == "full" && scoringMethod != .drusML1 {
                     var rankedResults = gaResults.sorted { $0.energy < $1.energy }
                     // Keep the benchmark Vina path scorer-pure; strain reranking is a Druse-side heuristic.
                     if config.strainPenaltyEnabled && scoringMethod != .vina {
@@ -701,7 +695,7 @@ final class BenchmarkRunner: XCTestCase {
 
                 if let best = results.first {
                     entry.bestEnergy = best.energy
-                    entry.bestDisplayScore = best.displayScore(method: scoringMethod)
+                    entry.bestDisplayScore = best.energy
                     entry.success = true
 
                     // RMSD
@@ -815,14 +809,7 @@ final class BenchmarkRunner: XCTestCase {
                     let debugStr = Self.cfgDebug
                         ? "  pocket=\(pocketMethod) dist=\(String(format: "%.1f", pocketDist))A vol=\(String(format: "%.0f", pocket.volume))A3"
                         : ""
-                    let scoreStr: String
-                    if scoringMethod.isAffinityScore {
-                        let pKd = best.displayScore(method: scoringMethod)
-                        let conf = Int(best.afConfidence * 100)
-                        scoreStr = "pKi=\(String(format: "%.2f", pKd))  conf=\(conf)%"
-                    } else {
-                        scoreStr = "E=\(String(format: "%.2f", best.energy))"
-                    }
+                    let scoreStr = "E=\(String(format: "%.2f", best.energy))"
                     emit("  [\(idx+1)/\(total)] \(complex.pdbId)  \(scoreStr)  RMSD=\(rmsd)A\(gfn2Str)\(debugStr)  \(String(format: "%.0f", elapsed))ms")
                     succeeded += 1
                 } else {
@@ -1165,13 +1152,13 @@ final class BenchmarkRunner: XCTestCase {
         )
     }
 
-    /// Dock with Druse Affinity scoring (ML-driven GA).
+    /// Rerank rigid Vina candidates with DrusML1.
     @MainActor
-    func testCASF_DruseAF() async throws {
+    func testCASF_DrusML1() async throws {
         try await runBenchmark(
-            scoringMethod: .druseAffinity,
-            label: "DruseAF",
-            outputFile: Self.cfgOutputFile(fallbackMethod: "druseaf"),
+            scoringMethod: .drusML1,
+            label: "DrusML1",
+            outputFile: Self.cfgOutputFile(fallbackMethod: "drusml1"),
             maxComplexes: Self.cfgMaxComplexes,
             enableGFN2Scoring: Self.cfgGFN2Scoring
         )
@@ -1213,7 +1200,7 @@ final class BenchmarkRunner: XCTestCase {
         print("\n" + String(repeating: "=", count: 60) + "\n")
         try await runBenchmark(scoringMethod: .drusina, label: "Drusina", outputFile: Self.cfgOutputFile(fallbackMethod: "drusina"), maxComplexes: n)
         print("\n" + String(repeating: "=", count: 60) + "\n")
-        try await runBenchmark(scoringMethod: .druseAffinity, label: "DruseAF", outputFile: Self.cfgOutputFile(fallbackMethod: "druseaf"), maxComplexes: n)
+        try await runBenchmark(scoringMethod: .drusML1, label: "DrusML1", outputFile: Self.cfgOutputFile(fallbackMethod: "drusml1"), maxComplexes: n)
         print("\n" + String(repeating: "=", count: 60) + "\n")
         try await runBenchmark(scoringMethod: .pignet2, label: "PIGNet2", outputFile: Self.cfgOutputFile(fallbackMethod: "pignet2"), maxComplexes: n)
         print("\n" + String(repeating: "=", count: 60) + "\n")

@@ -11,6 +11,7 @@ struct ConstraintConfigSheet: View {
 
     let context: ConstraintSheetContext
 
+    @State private var issue: String?
     @State private var targetScope: TargetScope = .atom
     @State private var interactionType: ConstraintInteractionType = .hbondAcceptor
     @State private var strengthMode: StrengthMode = .soft
@@ -29,6 +30,7 @@ struct ConstraintConfigSheet: View {
             systemImage: "scope"
         ) {
             Form {
+                if let issue { Text(issue).foregroundStyle(.red) }
                 targetSection
                 interactionSection
                 strengthSection
@@ -39,8 +41,7 @@ struct ConstraintConfigSheet: View {
             Button("Cancel", role: .cancel) { dismiss() }
                 .keyboardShortcut(.cancelAction)
             Button("Add Constraint") {
-                addConstraint()
-                dismiss()
+                if addConstraint() { dismiss() } else { issue = viewModel.workspace.statusMessage }
             }
             .buttonStyle(DSPrimaryButtonStyle(fullWidth: false))
             .keyboardShortcut(.defaultAction)
@@ -199,12 +200,12 @@ struct ConstraintConfigSheet: View {
         }
     }
 
-    private func addConstraint() {
+    private func addConstraint() -> Bool {
         let strength: ConstraintStrength = strengthMode == .hard
             ? .hard
             : .soft(kcalPerAngstromSq: softStrength)
 
-        viewModel.addPharmacophoreConstraint(PharmacophoreConstraintDef(
+        return viewModel.addPharmacophoreConstraint(PharmacophoreConstraintDef(
             targetScope: targetScope,
             interactionType: interactionType,
             strength: strength,

@@ -12,6 +12,33 @@ import Foundation
 
 extension DruseInterpreter {
 
+    private static func runComplexProtonate(_ inv: ConsoleInvocation) async throws {
+        let vm = inv.viewModel
+        guard vm.molecules.protein != nil else { throw ConsoleError("load a protein first") }
+        guard vm.molecules.ligand != nil else { throw ConsoleError("load a placed 3D ligand first") }
+        let ph = inv.double("ph") ?? Double(vm.molecules.protonationPH)
+        let cutoff = Float(inv.double("cutoff") ?? 6.5)
+        let apply = inv.bool("apply") ?? true
+
+        guard let report = await vm.optimizeCoupledProtonation(pH: ph, cutoff: cutoff, apply: apply) else {
+            throw ConsoleError("coupled protonation failed — check protein and ligand coordinates")
+        }
+
+        var lines: [String] = [
+            String(format: "Coupled protonation (pH %.1f): optimal ligand form '%@' (net charge %+d), ΔG_stab = %.2f kcal/mol",
+                   report.pH, report.optimalLigandLabel, report.ligandNetCharge, report.stabilizationVsUncoupledKcal)
+        ]
+        if report.residueShifts.isEmpty {
+            lines.append("  Active-site residues: all remain in their solution-dominant states")
+        } else {
+            for s in report.residueShifts {
+                lines.append(String(format: "  Shifted %@: %@ -> %@ (intrinsic cost +%.2f kcal/mol)",
+                                    s.residueLabel, s.fromState, s.toState, s.intrinsicPenaltyKcal))
+            }
+        }
+        inv.emit(.success, lines.joined(separator: "\n"))
+    }
+
     /// Registry entry: the protein preparation commands.
     static func preparationCommands() -> [ConsoleCommand] {
         [prepCommand()]
@@ -77,6 +104,14 @@ extension DruseInterpreter {
                 },
                 ConsoleForm(path: ["repair"], summary: "Build short missing loops, rebuild missing heavy atoms, re-protonate if hydrogens were present") { inv in
                     try await runPrep(inv) { await $0.detectAndFixMissingResidues()?.value }
+                },
+                ConsoleForm(path: ["complex-protonate"], summary: "Coupled Protonate3D-style optimization of active-site protein residues + placed ligand protomers at pH",
+                            options: [
+                                phOption,
+                                ConsoleParameter(name: "cutoff", type: .float, summary: "Active-site radius around the ligand in Å (default 6.5)"),
+                                ConsoleParameter(name: "apply", type: .bool, summary: "Apply shifted residue protonation states to the loaded protein (default on)")
+                            ]) { inv in
+                    try await runComplexProtonate(inv)
                 },
                 ConsoleForm(path: ["repair", "all"], summary: "Same as 'prep repair'") { inv in
                     try await runPrep(inv) { await $0.detectAndFixMissingResidues()?.value }
@@ -386,8 +421,7 @@ extension DruseInterpreter {
         try applyPrepOptions(inv)
         try await runPrep(inv) { vm in
             guard let task = vm.assignCharges() else {
-                throw ConsoleError("cannot compute \(ConsoleNames.charge(vm.docking.chargeMethod)) charges here"
-                    + (vm.docking.chargeMethod == .gasteiger ? " — Gasteiger needs the original PDB text; try method=eem" : ""))
+                throw ConsoleError("cannot compute \(ConsoleNames.charge(vm.docking.chargeMethod)) charges here")
             }
             guard await task.value else {
                 throw ConsoleError("\(ConsoleNames.charge(vm.docking.chargeMethod)) charge calculation failed — see the activity log")
@@ -412,12 +446,12 @@ extension DruseInterpreter {
     /// `prep missing`: gaps, chain breaks and residue completeness, without changing anything.
     private static func missingReport(_ inv: ConsoleInvocation) throws {
         let protein = try loadedProtein(inv.viewModel)
-        let gaps = ProteinPreparation.detectMissingResidues(in: protein.atoms)
+        let gaps = ProteinPreparation.detectMissingResidues(in: protein.atoms, bonds: protein.bonds)
         let breaks = ProteinPreparation.detectChainBreaks(in: protein.atoms, bonds: protein.bonds)
         let incomplete = ProteinPreparation.analyzeResidueCompleteness(atoms: protein.atoms, bonds: protein.bonds)
 
         if gaps.isEmpty {
-            inv.emit(.output, "Missing residues: none — residue numbering is contiguous")
+            inv.emit(.output, "Missing residues: none")
         } else {
             let limit = AppViewModel.maxBuildableLoopLength
             let rows = gaps.map { gap -> [String] in
@@ -486,8 +520,10 @@ extension DruseInterpreter {
         }
         let rows = shown.map { state -> [String] in
             let charge = state.atomFormalCharges.values.reduce(0, +)
+            let bound = state.metalBoundAtoms.sorted().joined(separator: ",")
+            let label = bound.isEmpty ? state.state.rawValue : "\(state.state.rawValue) (\(bound)–metal)"
             return ["\(state.chainID):\(state.residueName)\(state.residueSeq)\(state.insertionCode)", "\(state.chemicalKind)",
-                    state.state.rawValue, String(format: "%.2f", state.modelPKa), String(format: "%.2f", state.shiftedPKa),
+                    label, String(format: "%.2f", state.modelPKa), String(format: "%.2f", state.shiftedPKa),
                     String(format: "%+.2f", state.burialContribution), String(format: "%+.2f", state.hydrogenBondContribution),
                     String(format: "%+.2f", state.chargeContribution), charge == 0 ? "0" : String(format: "%+d", charge)]
         }

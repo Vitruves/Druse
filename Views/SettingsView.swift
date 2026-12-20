@@ -35,6 +35,10 @@ enum AppTheme: String, CaseIterable {
 
 struct SettingsView: View {
     @AppStorage("appTheme") private var appTheme: String = AppTheme.auto.rawValue
+    @AppStorage("toolbar.showCPU") private var toolbarShowCPU: Bool = true
+    @AppStorage("toolbar.showGPU") private var toolbarShowGPU: Bool = true
+    @AppStorage("toolbar.showRAM") private var toolbarShowRAM: Bool = true
+    @AppStorage("toolbar.showStructure") private var toolbarShowStructure: Bool = true
     @AppStorage("ui.confirmBeforeDocking") private var confirmBeforeDocking: Bool = true
     @AppStorage("ui.docking.advancedExpanded") private var dockingAdvancedExpanded: Bool = false
     @Environment(AppViewModel.self) private var viewModel
@@ -51,22 +55,27 @@ struct SettingsView: View {
 
     var body: some View {
         TabView {
-            generalPane
-                .tabItem { Label("General", systemImage: "gearshape") }
-            viewportPane
-                .tabItem { Label("Viewport", systemImage: "cube.transparent") }
-            dockingPane
-                .tabItem { Label("Docking", systemImage: "arrow.down.right.and.arrow.up.left") }
-            loggingPane
-                .tabItem { Label("Logging", systemImage: "doc.text.magnifyingglass") }
-            PerformanceSettingsPane()
-                .tabItem { Label("Performance", systemImage: "cpu") }
-            ConsoleSettingsPane()
-                .tabItem { Label("Console", systemImage: "text.and.command.macwindow") }
-            CommandLineSettingsPane()
-                .tabItem { Label("Command Line", systemImage: "apple.terminal") }
-            ShellCompletionsSettingsPane()
-                .tabItem { Label("Shell Completions", systemImage: "text.insert") }
+            Tab("General", systemImage: "gearshape") {
+                generalPane
+            }
+            Tab("Viewport", systemImage: "cube.transparent") {
+                viewportPane
+            }
+            Tab("Docking", systemImage: "arrow.down.right.and.arrow.up.left") {
+                dockingPane
+            }
+            Tab("Logging", systemImage: "doc.text.magnifyingglass") {
+                loggingPane
+            }
+            Tab("Performance", systemImage: "cpu") {
+                PerformanceSettingsPane()
+            }
+            Tab("Terminal & CLI", systemImage: "apple.terminal") {
+                TerminalCLISettingsPane()
+            }
+            Tab("Drusio", systemImage: "sparkles") {
+                AssistantSettingsPane()
+            }
         }
         .frame(width: Self.paneSize.width, height: Self.paneSize.height)
     }
@@ -88,6 +97,19 @@ struct SettingsView: View {
                 .pickerStyle(.segmented)
             } footer: {
                 Text(themeDescription)
+                    .font(DS.Font.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
+                Toggle("Active Complex / Best Pose Pill", isOn: $toolbarShowStructure)
+                Toggle("Real-Time CPU Load Graph", isOn: $toolbarShowCPU)
+                Toggle("Real-Time Metal GPU Load Graph", isOn: $toolbarShowGPU)
+                Toggle("App Memory Footprint (RAM)", isOn: $toolbarShowRAM)
+            } header: {
+                Text("Toolbar Widgets")
+            } footer: {
+                Text("Customize the live hardware telemetry graphs and status pills displayed in the top toolbar.")
                     .font(DS.Font.caption)
                     .foregroundStyle(.secondary)
             }
@@ -442,11 +464,25 @@ private struct PerformanceSettingsPane: View {
     }
 }
 
-// MARK: - Console
+// MARK: - Terminal & CLI (Console + Command Line + Shell Completions)
 
-/// In-app console behaviour and the default log verbosity of terminal runs.
-private struct ConsoleSettingsPane: View {
+/// Combined Terminal & CLI pane: in-app console preferences, `druse` CLI installation,
+/// shell PATH diagnostics, and per-shell tab completions in one grouped Form.
+private struct TerminalCLISettingsPane: View {
+    @Environment(AppViewModel.self) private var viewModel
     @Bindable private var settings = AppSettings.shared
+    private let installer = CommandLineInstaller.current
+    private let shell = CommandLineInstaller.loginShell
+
+    @State private var userStatus: CommandLineInstaller.ToolStatus = .notInstalled
+    @State private var systemStatus: CommandLineInstaller.ToolStatus = .notInstalled
+    /// nil until the login shell has reported its PATH.
+    @State private var shellPath: [String]?
+    @State private var cliMessage: (text: String, isError: Bool)?
+
+    @State private var scripts: [CompletionShell: String] = [:]
+    @State private var completionStatuses: [CompletionShell: CommandLineInstaller.CompletionStatus] = [:]
+    @State private var completionError: String?
 
     var body: some View {
         Form {
@@ -454,71 +490,64 @@ private struct ConsoleSettingsPane: View {
                 NumberStepperRow(title: "History length", value: $settings.consoleHistoryLength,
                                  range: AppSettings.historyLengthRange, step: 50, unit: "commands")
                 Toggle("Suggest completions while typing", isOn: $settings.consoleAutosuggestions)
-            } header: {
-                Text("Console")
-            } footer: {
-                Text("Tab completes commands, subcommands and options; ↑ and ↓ walk the history, ⌃R searches it. Activity-log entries appear in the Logs panel (⇧⌘Y), never in the terminal (⌃`).")
-                    .font(DS.Font.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Section {
-                Picker("Log level", selection: $settings.headlessLogLevel) {
+                Picker("Headless log level", selection: $settings.headlessLogLevel) {
                     ForEach(LogVerbosity.allCases, id: \.self) { level in
                         Text(level.rawValue).tag(level)
                     }
                 }
             } header: {
-                Text("Terminal Runs")
+                Text("In-App Console & Headless Runs")
             } footer: {
-                Text("Activity-log lines 'druse' prints on stderr. Override per run with --log-level, or in a script with 'log level <level>'.")
+                Text("Tab completes commands, subcommands and options; ↑ and ↓ walk history, ⌃R searches it. Headless log level sets stderr verbosity for 'druse' runs (override with --log-level).")
                     .font(DS.Font.caption)
                     .foregroundStyle(.secondary)
             }
-        }
-        .settingsPane()
-    }
-}
 
-// MARK: - Command Line
-
-/// Installs the `druse` terminal command and reports whether the user's shell can find it.
-private struct CommandLineSettingsPane: View {
-    private let installer = CommandLineInstaller.current
-    private let shell = CommandLineInstaller.loginShell
-    @State private var userStatus: CommandLineInstaller.ToolStatus = .notInstalled
-    @State private var systemStatus: CommandLineInstaller.ToolStatus = .notInstalled
-    /// nil until the login shell has reported its PATH.
-    @State private var shellPath: [String]?
-    @State private var message: (text: String, isError: Bool)?
-
-    var body: some View {
-        Form {
             Section {
                 locationRow(.user, title: "For me", subtitle: "~/.local/bin — no password needed", status: userStatus)
                 locationRow(.system, title: "For all users", subtitle: "/usr/local/bin — asks for an administrator password", status: systemStatus)
-                if let message {
-                    Text(message.text)
+                if let cliMessage {
+                    Text(cliMessage.text)
                         .font(DS.Font.caption)
-                        .foregroundStyle(message.isError ? DS.Color.danger : DS.Color.success)
+                        .foregroundStyle(cliMessage.isError ? DS.Color.danger : DS.Color.success)
                         .textSelection(.enabled)
                 }
             } header: {
-                Text("Terminal Command")
+                Text("Command Line Tool (druse)")
             } footer: {
-                Text("Runs DruseScript from a terminal without opening a window: 'druse script.druse', 'druse dock method=vina', or 'druse' alone for an interactive prompt. See 'druse --help'.")
+                Text("Runs DruseScript from a terminal without opening a window: 'druse script.druse', 'druse dock scoring=vina', or 'druse' alone for an interactive prompt.")
                     .font(DS.Font.caption)
                     .foregroundStyle(.secondary)
             }
 
             if let shell {
-                Section("Your Shell") {
+                Section("Shell PATH") {
                     pathStatus(shell)
                 }
             }
+
+            Section {
+                ForEach(CompletionShell.allCases, id: \.self) { completionShell in
+                    shellRow(completionShell)
+                }
+                if let completionError {
+                    Text(completionError)
+                        .font(DS.Font.caption)
+                        .foregroundStyle(DS.Color.danger)
+                }
+            } header: {
+                Text("Shell Tab Completions")
+            } footer: {
+                Text("Completes commands, subcommands, options, values, cached PDBs, saved ligands and files — dynamically updated whenever Druse adds new commands.")
+                    .font(DS.Font.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .settingsPane()
-        .task { await refresh() }
+        .task {
+            refreshCompletions()
+            await refreshCLI()
+        }
     }
 
     @ViewBuilder
@@ -528,12 +557,12 @@ private struct CommandLineSettingsPane: View {
             HStack {
                 switch status {
                 case .notInstalled:
-                    Button("Install") { perform { try install(location) } }
+                    Button("Install") { performCLI { try installCLI(location) } }
                 case .installed:
-                    Button("Uninstall") { perform { try installer.uninstall(from: location) } }
+                    Button("Uninstall") { performCLI { try installer.uninstall(from: location) } }
                 case .stale:
-                    Button("Update") { perform { try install(location) } }
-                    Button("Uninstall") { perform { try installer.uninstall(from: location) } }
+                    Button("Update") { performCLI { try installCLI(location) } }
+                    Button("Uninstall") { performCLI { try installer.uninstall(from: location) } }
                 case .foreign:
                     EmptyView()
                 }
@@ -543,12 +572,12 @@ private struct CommandLineSettingsPane: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                 Text(subtitle).font(DS.Font.caption).foregroundStyle(.secondary)
-                statusLabel(status, path: installer.toolURL(for: location).path)
+                cliStatusLabel(status, path: installer.toolURL(for: location).path)
             }
         }
     }
 
-    private func statusLabel(_ status: CommandLineInstaller.ToolStatus, path: String) -> some View {
+    private func cliStatusLabel(_ status: CommandLineInstaller.ToolStatus, path: String) -> some View {
         let (text, color): (String, Color) = switch status {
         case .notInstalled: ("Not installed", .secondary)
         case .installed: ("Installed: \(path)", DS.Color.success)
@@ -580,79 +609,20 @@ private struct CommandLineSettingsPane: View {
         }
     }
 
-    private func install(_ location: CommandLineInstaller.Location) throws {
-        switch location {
-        case .user: try installer.installForUser()
-        case .system: try installer.installForAllUsers()
-        }
-    }
-
-    private func perform(_ action: () throws -> Void) {
-        do {
-            try action()
-            message = ("Done.", false)
-        } catch {
-            message = (error.localizedDescription, true)
-        }
-        Task { await refresh() }
-    }
-
-    private func refresh() async {
-        userStatus = installer.status(at: .user)
-        systemStatus = installer.status(at: .system)
-        if let shell {
-            shellPath = await CommandLineInstaller.shellPATH(for: shell)
-        }
-    }
-}
-
-// MARK: - Shell completions
-
-/// Installs per-shell completion scripts generated from the console's command registry.
-private struct ShellCompletionsSettingsPane: View {
-    @Environment(AppViewModel.self) private var viewModel
-    private let installer = CommandLineInstaller.current
-    @State private var scripts: [CompletionShell: String] = [:]
-    @State private var statuses: [CompletionShell: CommandLineInstaller.CompletionStatus] = [:]
-    @State private var errorMessage: String?
-
-    var body: some View {
-        Form {
-            Section {
-                ForEach(CompletionShell.allCases, id: \.self) { shell in
-                    shellRow(shell)
-                }
-                if let errorMessage {
-                    Text(errorMessage)
-                        .font(DS.Font.caption)
-                        .foregroundStyle(DS.Color.danger)
-                }
-            } header: {
-                Text("Tab Completion for druse")
-            } footer: {
-                Text("Completes commands, subcommands, options and their values, and .druse files. Install again after updating Druse to pick up new commands.")
-                    .font(DS.Font.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .settingsPane()
-        .onAppear(perform: refresh)
-    }
-
     @ViewBuilder
     private func shellRow(_ shell: CompletionShell) -> some View {
-        let status = statuses[shell] ?? .notInstalled
+        let status = completionStatuses[shell] ?? .notInstalled
         VStack(alignment: .leading, spacing: DS.Space.s) {
             LabeledContent {
                 HStack {
                     switch status {
                     case .notInstalled:
-                        Button("Install") { perform { try install(shell) } }
+                        Button("Install") { performCompletion { try installCompletion(shell) } }
                     case .current:
-                        Button("Uninstall") { perform { try installer.uninstallCompletions(for: shell) } }
+                        Button("Uninstall") { performCompletion { try installer.uninstallCompletions(for: shell) } }
                     case .outdated:
-                        Button("Update") { perform { try install(shell) } }
-                        Button("Uninstall") { perform { try installer.uninstallCompletions(for: shell) } }
+                        Button("Update") { performCompletion { try installCompletion(shell) } }
+                        Button("Uninstall") { performCompletion { try installer.uninstallCompletions(for: shell) } }
                     case .foreign:
                         EmptyView()
                     }
@@ -664,7 +634,7 @@ private struct ShellCompletionsSettingsPane: View {
                     Text(installer.displayPath(installer.completionURL(for: shell)))
                         .font(DS.Font.monoSmall)
                         .foregroundStyle(.secondary)
-                    Text(statusText(status))
+                    Text(completionStatusText(status))
                         .font(DS.Font.caption)
                         .foregroundStyle(status == .current ? DS.Color.success : status == .outdated ? DS.Color.warning : .secondary)
                 }
@@ -678,7 +648,7 @@ private struct ShellCompletionsSettingsPane: View {
         }
     }
 
-    private func statusText(_ status: CommandLineInstaller.CompletionStatus) -> String {
+    private func completionStatusText(_ status: CommandLineInstaller.CompletionStatus) -> String {
         switch status {
         case .notInstalled: "Not installed"
         case .current: "Installed"
@@ -687,26 +657,51 @@ private struct ShellCompletionsSettingsPane: View {
         }
     }
 
-    private func install(_ shell: CompletionShell) throws {
+    private func installCLI(_ location: CommandLineInstaller.Location) throws {
+        switch location {
+        case .user: try installer.installForUser()
+        case .system: try installer.installForAllUsers()
+        }
+    }
+
+    private func performCLI(_ action: () throws -> Void) {
+        do {
+            try action()
+            cliMessage = ("Done.", false)
+        } catch {
+            cliMessage = (error.localizedDescription, true)
+        }
+        Task { await refreshCLI() }
+    }
+
+    private func refreshCLI() async {
+        userStatus = installer.status(at: .user)
+        systemStatus = installer.status(at: .system)
+        if let shell {
+            shellPath = await CommandLineInstaller.shellPATH(for: shell)
+        }
+    }
+
+    private func installCompletion(_ shell: CompletionShell) throws {
         try installer.installCompletions(for: shell, script: scripts[shell] ?? "")
     }
 
-    private func perform(_ action: () throws -> Void) {
+    private func performCompletion(_ action: () throws -> Void) {
         do {
             try action()
-            errorMessage = nil
+            completionError = nil
         } catch {
-            errorMessage = error.localizedDescription
+            completionError = error.localizedDescription
         }
-        refresh()
+        refreshCompletions()
     }
 
-    private func refresh() {
+    private func refreshCompletions() {
         if scripts.isEmpty {
             let completions = ShellCompletions(viewModel: viewModel)
             scripts = Dictionary(uniqueKeysWithValues: CompletionShell.allCases.map { ($0, completions.script(for: $0)) })
         }
-        statuses = Dictionary(uniqueKeysWithValues: CompletionShell.allCases.map {
+        completionStatuses = Dictionary(uniqueKeysWithValues: CompletionShell.allCases.map {
             ($0, installer.completionStatus(for: $0, script: scripts[$0] ?? ""))
         })
     }
@@ -766,5 +761,380 @@ private extension View {
     /// Grouped form filling the fixed-size Settings window (it scrolls when a pane is taller).
     func settingsPane() -> some View {
         formStyle(.grouped)
+    }
+}
+
+// MARK: - AI Assistant (MLX)
+
+/// Settings pane for Drusio: choose between the local Apple Silicon MLX response model or an
+/// OpenAI-compatible external API provider (such as OpenRouter), plus local help-sheet indexing
+/// and cache controls.
+private struct AssistantSettingsPane: View {
+    @Environment(AssistantSession.self) private var assistant
+    @State private var cacheBytes: Int64 = 0
+    @State private var cacheMessage: String?
+    @State private var showAPIKey = false
+    @State private var isTestingConnection = false
+    @State private var connectionTestMessage: (text: String, isError: Bool)?
+
+    var body: some View {
+        @Bindable var assistantBindable = assistant
+
+        Form {
+            Section {
+                Picker("Response engine", selection: $assistantBindable.responseBackend) {
+                    ForEach(AssistantResponseBackend.allCases) { backend in
+                        Text(backend.displayName).tag(backend)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                if assistant.responseBackend == .localMLX {
+                    let hw = AssistantHardwareProfile.current
+                    let rec = AssistantModelPreset.recommended(for: hw)
+
+                    Picker("Profile", selection: $assistantBindable.selectedPreset) {
+                        ForEach(AssistantModelPreset.allCases) { preset in
+                            let suffix = preset == rec ? " · Recommended" : ""
+                            Text("\(preset.displayName) · \(preset.sizeLabel)\(suffix)")
+                                .tag(preset)
+                        }
+                    }
+
+                    Text(assistant.selectedPreset.summary)
+                        .font(DS.Font.caption)
+                        .foregroundStyle(.secondary)
+
+                    LabeledContent("This Mac") {
+                        Text("\(hw.summaryLabel) → \(rec.displayName)")
+                            .font(DS.Font.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    LabeledContent("Package status") {
+                        let cached = AssistantModelStorage.isCachedLocally(assistant.selectedPreset.rawValue)
+                        Label(
+                            cached ? "Installed locally" : "Downloads as package",
+                            systemImage: cached ? "checkmark.circle.fill" : "arrow.down.circle"
+                        )
+                        .font(DS.Font.secondary)
+                        .foregroundStyle(cached ? DS.Color.success : .secondary)
+                    }
+
+                    LabeledContent("Want stronger answers for free?") {
+                        Button("Set Up Free OpenRouter…") {
+                            assistant.apiProvider = .openRouter
+                            assistant.useOpenRouterFreeFallback = true
+                            assistant.responseBackend = .externalAPI
+                        }
+                        .controlSize(.small)
+                    }
+                } else {
+                    Picker("Provider", selection: $assistantBindable.apiProvider) {
+                        ForEach(AssistantAPIProvider.allCases) { provider in
+                            Text(provider.displayName).tag(provider)
+                        }
+                    }
+                    .onChange(of: assistant.apiProvider) { _, _ in
+                        connectionTestMessage = nil
+                    }
+
+                    Text(assistant.apiProvider.summary)
+                        .font(DS.Font.caption)
+                        .foregroundStyle(.secondary)
+
+                    if assistant.apiProvider == .openRouter {
+                        VStack(alignment: .leading, spacing: DS.Space.xs) {
+                            Label("Boost Drusio for Free (No Credit Card Required)", systemImage: "sparkles")
+                                .font(DS.Font.secondary.weight(.semibold))
+                                .foregroundStyle(DS.Color.accent)
+                            Text("Using a free OpenRouter API key unlocks much stronger cloud models at $0/token and sends full .md help sheets instead of short excerpts — dramatically improving Drusio's accuracy and multi-step DruseScript generation.")
+                                .font(DS.Font.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("1. Create a free account at openrouter.ai (no credit card needed)\n2. Open openrouter.ai/keys and click Create Key\n3. Paste your sk-or-v1-… key below")
+                                .font(DS.Font.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            HStack(spacing: DS.Space.m) {
+                                Link(destination: OpenRouterFreeCatalog.signupURL) {
+                                    Label("Sign Up Free (No Card)", systemImage: "arrow.up.right.square")
+                                        .font(DS.Font.caption.weight(.medium))
+                                }
+                                Link(destination: OpenRouterFreeCatalog.keysPortalURL) {
+                                    Label("Get OpenRouter API Key", systemImage: "key")
+                                        .font(DS.Font.caption.weight(.medium))
+                                }
+                            }
+                            .padding(.top, 2)
+                        }
+                        .padding(.vertical, DS.Space.xs)
+                    }
+
+                    if assistant.apiProvider == .custom {
+                        LabeledContent("Endpoint URL") {
+                            TextField(
+                                "https://openrouter.ai/api/v1/chat/completions",
+                                text: $assistantBindable.apiCustomBaseURL
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .font(DS.Font.monoSmall)
+                            .labelsHidden()
+                            .onChange(of: assistant.apiCustomBaseURL) { _, _ in
+                                connectionTestMessage = nil
+                            }
+                        }
+                    } else {
+                        LabeledContent("Endpoint") {
+                            Text(assistant.apiProvider.defaultEndpoint)
+                                .font(DS.Font.monoSmall)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                        }
+                    }
+
+                    LabeledContent("API key") {
+                        HStack(spacing: DS.Space.xs) {
+                            Group {
+                                if showAPIKey {
+                                    TextField(assistant.apiProvider.keyPlaceholder, text: $assistantBindable.apiKey)
+                                } else {
+                                    SecureField(assistant.apiProvider.keyPlaceholder, text: $assistantBindable.apiKey)
+                                }
+                            }
+                            .textFieldStyle(.roundedBorder)
+                            .font(DS.Font.monoSmall)
+                            .labelsHidden()
+                            .onChange(of: assistant.apiKey) { _, _ in
+                                connectionTestMessage = nil
+                            }
+
+                            Button {
+                                showAPIKey.toggle()
+                            } label: {
+                                Image(systemName: showAPIKey ? "eye.slash" : "eye")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .help(showAPIKey ? "Hide API key" : "Show API key")
+
+                            if !assistant.apiKey.isEmpty {
+                                Button {
+                                    assistant.apiKey = ""
+                                    connectionTestMessage = nil
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Clear API key")
+                            }
+                        }
+                    }
+
+                    if assistant.apiProvider == .openRouter {
+                        Toggle("Use free models automatically (with fallback)", isOn: $assistantBindable.useOpenRouterFreeFallback)
+                            .onChange(of: assistant.useOpenRouterFreeFallback) { _, _ in
+                                connectionTestMessage = nil
+                            }
+                    }
+
+                    if assistant.isUsingOpenRouterFreeFallback {
+                        LabeledContent("Fallback chain") {
+                            VStack(alignment: .trailing, spacing: 2) {
+                                Text(OpenRouterFreeCatalog.fallbackModels.joined(separator: " → "))
+                                    .font(DS.Font.monoSmall)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.trailing)
+                                Text("Verified $0 on launch · auto-falls back to local MLX if offline or down")
+                                    .font(DS.Font.caption)
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                    } else {
+                        LabeledContent("Model name") {
+                            TextField(assistant.apiProvider.modelPlaceholder, text: $assistantBindable.apiModelName)
+                                .textFieldStyle(.roundedBorder)
+                                .font(DS.Font.monoSmall)
+                                .labelsHidden()
+                                .onChange(of: assistant.apiModelName) { _, _ in
+                                    connectionTestMessage = nil
+                                }
+                        }
+                    }
+
+                    LabeledContent("Connection") {
+                        HStack(spacing: DS.Space.s) {
+                            if isTestingConnection || assistant.isProbingFreeModels {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text(assistant.isUsingOpenRouterFreeFallback ? "Probing free models…" : "Testing…")
+                                    .font(DS.Font.secondary)
+                                    .foregroundStyle(.secondary)
+                            } else if let validationError = assistant.externalAPIConfig.validationError {
+                                Label(validationError, systemImage: "exclamationmark.triangle.fill")
+                                    .font(DS.Font.caption)
+                                    .foregroundStyle(DS.Color.warning)
+                                    .lineLimit(2)
+                            } else if let result = connectionTestMessage {
+                                Label(result.text, systemImage: result.isError ? "xmark.circle.fill" : "checkmark.circle.fill")
+                                    .font(DS.Font.caption)
+                                    .foregroundStyle(result.isError ? DS.Color.danger : DS.Color.success)
+                                    .lineLimit(2)
+                            } else if assistant.isUsingOpenRouterFreeFallback, let probe = assistant.openRouterFreeProbe {
+                                Label(
+                                    probe.statusSummary,
+                                    systemImage: probe.hasHealthyFreeModel ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                                )
+                                .font(DS.Font.caption)
+                                .foregroundStyle(probe.hasHealthyFreeModel ? DS.Color.success : DS.Color.warning)
+                                .lineLimit(2)
+                            } else {
+                                Label("Configured", systemImage: "checkmark.circle")
+                                    .font(DS.Font.secondary)
+                                    .foregroundStyle(DS.Color.success)
+                            }
+
+                            Button(assistant.isUsingOpenRouterFreeFallback ? "Verify Free Models" : "Test") {
+                                runConnectionTest()
+                            }
+                            .controlSize(.small)
+                            .disabled(isTestingConnection || assistant.isProbingFreeModels || !assistant.externalAPIConfig.isConfigured)
+                        }
+                    }
+                }
+            } header: {
+                Text("Drusio Intelligence")
+            } footer: {
+                if assistant.responseBackend == .localMLX {
+                    Text("Drusio automatically picks Compact on lower-memory Macs and Standard on Pro, Max, and Ultra Macs (≥ 24 GB RAM). You can also switch to External API with a free OpenRouter key (no credit card required) for much stronger responses.")
+                        .font(DS.Font.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("External and OpenRouter :free models receive complete .md help sheets instead of short excerpts, while Druse's local help index and DruseScript validator stay active. Your API key is stored locally on this Mac with private 0600 permissions.")
+                        .font(DS.Font.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section {
+                LabeledContent("Help index package") {
+                    let cached = AssistantModelStorage.isCachedLocally(AssistantModelPreset.routerModelID)
+                    Text("\(AssistantModelPreset.routerSizeLabel) · \(cached ? "Installed locally" : "Downloads as package")")
+                        .font(DS.Font.secondary)
+                        .foregroundStyle(cached ? DS.Color.success : .secondary)
+                }
+            } header: {
+                Text("Documentation Index")
+            } footer: {
+                Text("A lightweight local search index scans Druse's 25 built-in help sheets (CLI, parameters, Drusio setup, option guides, troubleshooting, and interpretation). Local MLX models receive focused excerpts; external and free API models receive the full matched .md sheets.")
+                    .font(DS.Font.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
+                Toggle("Download Drusio packages on first launch", isOn: $assistantBindable.autoDownloadPackagesOnLaunch)
+                Toggle("Preload models into memory when opening Drusio", isOn: $assistantBindable.autoPreloadOnOpen)
+                Toggle("Share current workspace state (protein, ligand, pocket, poses)", isOn: $assistantBindable.includeWorkspaceContext)
+
+                if assistant.isDownloadingPackages {
+                    LabeledContent("Package download") {
+                        HStack(spacing: DS.Space.s) {
+                            ProgressView(value: assistant.packageDownloadProgress)
+                                .frame(width: 110)
+                            Text("\(Int((assistant.packageDownloadProgress * 100).rounded()))%")
+                                .font(DS.Font.monoSmall)
+                                .monospacedDigit()
+                            Button("Pause") { assistant.cancelPackageDownload() }
+                                .controlSize(.small)
+                        }
+                    }
+                } else if !assistant.hasAllPackagesCached {
+                    LabeledContent("Packages") {
+                        Button(assistant.isUsingExternalAPI ? "Download Help Index" : "Download Packages Now") {
+                            assistant.downloadPackagesNow()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                LabeledContent("Engine") {
+                    HStack(spacing: DS.Space.s) {
+                        Text(assistant.activeEngineStatusText)
+                            .font(DS.Font.secondary)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        if assistant.engineState.isReady || assistant.engineState.isLoading {
+                            Button("Unload") { assistant.unloadModels() }
+                                .controlSize(.small)
+                        } else {
+                            Button("Load Now") { assistant.preload(force: true) }
+                                .controlSize(.small)
+                        }
+                    }
+                }
+            } header: {
+                Text("Behavior & Packages")
+            }
+
+            Section {
+                LabeledContent("App cache") {
+                    HStack(spacing: DS.Space.s) {
+                        Text(ByteSize.string(Int(cacheBytes)))
+                            .font(DS.Font.monoSmall)
+                            .foregroundStyle(.secondary)
+                        Button("Clear Cache") {
+                            assistant.unloadModels()
+                            do {
+                                try AssistantModelStorage.clearAppCache()
+                                cacheBytes = AssistantModelStorage.appCacheByteSize()
+                                cacheMessage = "Cleared Drusio package cache."
+                            } catch {
+                                cacheMessage = error.localizedDescription
+                            }
+                        }
+                        .controlSize(.small)
+                        .disabled(cacheBytes == 0)
+                    }
+                }
+                if let cacheMessage {
+                    Text(cacheMessage)
+                        .font(DS.Font.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("Storage")
+            } footer: {
+                Text("Downloaded Drusio packages are stored locally for offline use.")
+                    .font(DS.Font.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .settingsPane()
+        .onAppear {
+            cacheBytes = AssistantModelStorage.appCacheByteSize()
+        }
+    }
+
+    private func runConnectionTest() {
+        isTestingConnection = true
+        connectionTestMessage = nil
+        Task {
+            defer { isTestingConnection = false }
+            do {
+                let result = try await assistant.testExternalAPIConnection()
+                let short = AssistantExternalAPIConfig.shortBadge(for: result.model)
+                if result.latencySeconds > 0 {
+                    let ms = Int((result.latencySeconds * 1000).rounded())
+                    connectionTestMessage = ("Connected · \(short) (\(ms) ms)", false)
+                } else {
+                    connectionTestMessage = ("Free model ready · \(short)", false)
+                }
+            } catch {
+                connectionTestMessage = (error.localizedDescription, true)
+            }
+        }
     }
 }

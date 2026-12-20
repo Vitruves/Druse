@@ -51,7 +51,7 @@ Three modes, all sharing one set of session defaults (the Enumerate sheet in the
 | Mode | What it does |
 | --- | --- |
 | `enumerate` | Full protomer × tautomer × conformer ensemble at the target pH. Every kept form is inserted as its own entry below the unchanged source entry. |
-| `dominant` | The same pipeline limited to one protomer and one tautomer: the entry is updated in place with its most populated form and that form's conformers. |
+| `dominant` | Search the protomers and tautomers within the configured limits and update the source with the highest-population form and its conformers. Successful in-place preparation replaces the previous set of enumerated forms. |
 | `basic` | Plain RDKit preparation without pH handling: hydrogens, MMFF94 minimisation and Gasteiger charges (each switchable), one conformer. |
 
 | Option | Default | Range | Meaning |
@@ -93,7 +93,7 @@ ligand pka 4 method=both ph=7.4
 
 ### Protomers
 
-The molecule is first "washed" to its unambiguous state at the pH: acids with pH − pKa above the threshold are deprotonated, bases with pH − pKa below the negative threshold are protonated. The remaining **ambiguous** sites (\|pH − pKa\| ≤ the threshold, capped at 16 sites) define the enumeration. Setting `min-population=0` lifts the threshold entirely, so every detected site is treated as ambiguous and `max-protomers` alone limits the result. In `dominant` mode a single protomer and tautomer are generated, so the threshold applies as given.
+The molecule is first "washed" to its unambiguous state at the pH: acids with pH − pKa above the threshold are deprotonated, bases with pH − pKa below the negative threshold are protonated. The remaining **ambiguous** sites (\|pH − pKa\| ≤ the threshold, capped at 16 sites) define the enumeration. Setting `min-population=0` lifts the threshold entirely, so every detected site is treated as ambiguous and `max-protomers` alone limits the result. Dominant mode applies the configured threshold and selects the most populated surviving form.
 
 Those ambiguous sites define 2^N protonation combinations. Each combination's Henderson–Hasselbalch population is the product of its per-site fractions, with the protonated fraction 1/(1 + 10^(pH − pKa)). Combinations are ranked by population and the top `max-protomers` distinct SMILES are kept and labelled by the toggles they apply (`prot_<group>`, `deprot_<group>`, or `Parent`).
 

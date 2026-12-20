@@ -33,27 +33,38 @@ extension AppViewModel {
         log.info("Target: Bovine Trypsin (3PTB) — serine protease, ~1,600 atoms", category: .system)
         log.info("Ligand: Nafamostat from SMILES — serine protease inhibitor", category: .system)
 
-        Task {
+        demoTask?.cancel()
+        demoTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.demoTask = nil }
             do {
-                try await demoPhase1_FetchProtein()
-                try await demoPhase2_VisualExploration()
-                try await demoPhase3_PocketDetection()
-                try await demoPhase4_BuildLigand()
-                try await demoPhase5_Docking()
-                try await demoPhase6_Results()
+                try Task.checkCancellation()
+                try await self.demoPhase1_FetchProtein()
+                try Task.checkCancellation()
+                try await self.demoPhase2_VisualExploration()
+                try Task.checkCancellation()
+                try await self.demoPhase3_PocketDetection()
+                try Task.checkCancellation()
+                try await self.demoPhase4_BuildLigand()
+                try Task.checkCancellation()
+                try await self.demoPhase5_Docking()
+                try Task.checkCancellation()
+                try await self.demoPhase6_Results()
             } catch is CancellationError {
-                log.info("Demo cancelled", category: .system)
-                demoStep = .idle
-                demoNarration = ""
+                self.log.info("Demo cancelled", category: .system)
+                self.demoStep = .idle
+                self.demoNarration = ""
             } catch {
-                log.error("Demo failed: \(error.localizedDescription)", category: .system)
-                demoStep = .idle
-                demoNarration = ""
+                self.log.error("Demo failed: \(error.localizedDescription)", category: .system)
+                self.demoStep = .idle
+                self.demoNarration = ""
             }
         }
     }
 
     func cancelDemo() {
+        demoTask?.cancel()
+        demoTask = nil
         if docking.isDocking { stopDocking() }
         demoStep = .idle
         demoNarration = ""
@@ -63,13 +74,13 @@ extension AppViewModel {
 
     private func demoPhase1_FetchProtein() async throws {
         setDemoStep(.fetching,
-            narration: "Downloading Bovine Trypsin from RCSB (PDB: 3PTB) — a serine protease with one of the deepest, most well-defined binding pockets in structural biology. Small protein (~1,600 atoms) = fast docking.")
+            narration: "Fetching Bovine Trypsin (PDB: 3PTB, ~1,600 atoms) from RCSB.")
 
         let content = try await PDBService.shared.fetchPDBFile(id: Self.demoPDBID)
         molecules.rawPDBContent = content
 
         setDemoStep(.parsing,
-            narration: "Parsing the crystal structure — Trypsin has ~1,600 atoms with the catalytic triad (His57, Asp102, Ser195) and a deep S1 specificity pocket lined by Asp189 at the bottom.")
+            narration: "Parsing crystal structure and computing GPU EEM partial charges.")
 
         let result = await Task.detached { PDBParser.parse(content) }.value
 
@@ -79,7 +90,7 @@ extension AppViewModel {
             mol.secondaryStructureAssignments = protData.ssRanges.map {
                 (start: $0.start, end: $0.end, type: $0.type, chain: $0.chain)
             }
-            molecules.protein = mol
+            replaceReceptor(mol, rawPDB: content)
         }
         guard molecules.protein != nil else { throw DemoError.missingProtein }
 
@@ -99,7 +110,7 @@ extension AppViewModel {
         if let prot = molecules.protein {
             let calculator = EEMChargeCalculator(device: renderer?.device)
             if let charges = try? await calculator.computeCharges(
-                atoms: prot.atoms, bonds: prot.bonds, totalCharge: 0
+                atoms: prot.atoms, bonds: prot.bonds, totalCharge: prot.atoms.reduce(0) { $0 + $1.formalCharge }
             ) {
                 var updatedAtoms = prot.atoms
                 for i in 0..<min(charges.count, updatedAtoms.count) {
@@ -118,40 +129,39 @@ extension AppViewModel {
         renderer?.fitToContent()
 
         log.success("Demo: Loaded 3PTB — \(molecules.protein!.atomCount) atoms", category: .pdb)
-        try await Task.sleep(for: .seconds(5.0))
+        try await Task.sleep(for: .seconds(1.5))
     }
 
     // MARK: - Phase 2: Visual Exploration
 
     private func demoPhase2_VisualExploration() async throws {
         setDemoStep(.overview,
-            narration: "Trypsin in ball & stick — a compact serine protease with surface loops surrounding a deep active site cavity. The S1 specificity pocket determines what substrates the enzyme can cleave.")
+            narration: "Trypsin in Ball & Stick — compact serine protease with a deep S1 binding pocket.")
 
+        setSurfaceVisible(false)
+        workspace.enableClipping = false
         setRenderMode(.ballAndStick)
         renderer?.fitToContent()
-        try await Task.sleep(for: .seconds(6.0))
+        try await Task.sleep(for: .seconds(2.0))
 
         setDemoStep(.ribbon,
-            narration: "Ribbon view reveals Trypsin's two beta-barrel domains with the catalytic triad at their junction. The S1 pocket is a deep slot between the domains — this is where Nafamostat will bind.")
+            narration: "Ribbon view reveals two β-barrel domains framing the catalytic site.")
 
         setRenderMode(.ribbon)
         pushToRenderer()
         renderer?.fitToContent()
-        try await Task.sleep(for: .seconds(6.0))
+        try await Task.sleep(for: .seconds(2.0))
 
-        // Generate a translucent Connolly surface with electrostatic coloring.
-        // EEM charges were computed in Phase 1, so ESP mapping is functional.
+        // Translucent ESP Connolly surface (0.52 opacity) so internal pocket stays legible.
         workspace.surfaceType = .connolly
         workspace.surfaceColorMode = .esp
-        workspace.surfaceOpacity = 0.85
-        workspace.showSurface = true
-        generateSurface()
-        renderer?.surfaceOpacity = 0.85
+        workspace.surfaceOpacity = 0.52
+        setSurfaceVisible(true)
 
         setDemoStep(.ribbon,
-            narration: "The electrostatic surface reveals the pocket chemistry — red regions are negative (Asp189), blue regions are positive. The deep S1 slot is clearly visible as a concavity.")
+            narration: "Translucent ESP surface: red marks negative Asp189 at the S1 pocket floor.")
 
-        try await Task.sleep(for: .seconds(6.0))
+        try await Task.sleep(for: .seconds(2.8))
     }
 
     // MARK: - Phase 3: Pocket Detection (blind — before ligand is loaded)
@@ -161,12 +171,16 @@ extension AppViewModel {
             throw DemoError.missingProtein
         }
 
+        // Fade surface to a subtle veil so the detected cavity & grid box stay clearly visible.
+        workspace.surfaceOpacity = 0.22
+        renderer?.surfaceOpacity = 0.22
+
         setDemoStep(.pocketScan,
-            narration: "Scanning the protein surface for druggable pockets — no ligand information is used. The ML model scores each surface point for cavity depth and chemical environment to identify where a drug could bind.")
+            narration: "Blind ML + geometric pocket detection scanning surface cavities…")
 
-        try await Task.sleep(for: .seconds(3.0))
+        try await Task.sleep(for: .seconds(0.8))
 
-        let geometricPockets = BindingSiteDetector.detectPockets(protein: prot)
+        let geometricPockets = await BindingSiteDetector.detectPocketsForDisplay(protein: prot, excludedChainIDs: [])
         let mlPockets: [BindingPocket]
 
         if pocketDetectorML.isAvailable {
@@ -194,21 +208,26 @@ extension AppViewModel {
         showGridBoxForPocket(best)
 
         setDemoStep(.pocketFound,
-            narration: "Found \(pockets.count) pocket(s). The top-ranked cavity — volume \(String(format: "%.0f", best.volume)) \u{00C5}\u{00B3}, druggability \(String(format: "%.2f", best.druggability)) — this is the S1 specificity pocket, lined by Asp189 at the floor.")
+            narration: "Top pocket found: \(String(format: "%.0f", best.volume)) Å³, druggability \(String(format: "%.2f", best.druggability)) (S1 site).")
 
         log.success("Demo: Best pocket \(String(format: "%.0f", best.volume)) \u{00C5}\u{00B3}, druggability \(String(format: "%.2f", best.druggability))", category: .dock)
 
-        try await Task.sleep(for: .seconds(5.0))
+        try await Task.sleep(for: .seconds(2.2))
+
+        // Hide surface before zooming into pocket so ligand & interactions are 100% unobstructed.
+        setSurfaceVisible(false)
+        workspace.sideChainDisplay = .interacting
+        pushToRenderer()
 
         setDemoStep(.gridSetup,
-            narration: "The green wireframe defines the docking search space. Now let's build the drug from its chemical formula and dock it into this pocket.")
+            narration: "Green grid box defines the Metal GPU search space around the S1 pocket.")
 
         focusOnPocket(best)
         showGridBoxForPocket(best)
-        try await Task.sleep(for: .seconds(5.0))
+        try await Task.sleep(for: .seconds(1.8))
     }
 
-    // MARK: - Phase 4: Build Tamiflu from SMILES (AFTER pocket detection)
+    // MARK: - Phase 4: Build Nafamostat from SMILES (AFTER pocket detection)
 
     private func demoPhase4_BuildLigand() async throws {
         guard let pocket = docking.selectedPocket else {
@@ -216,7 +235,7 @@ extension AppViewModel {
         }
 
         setDemoStep(.parsing,
-            narration: "Building Nafamostat from SMILES — a serine protease inhibitor used as an anticoagulant, also studied as a COVID-19 therapeutic. RDKit generates 3D coordinates, minimizes energy, and computes partial charges.")
+            narration: "Building Nafamostat 3D structure & partial charges from SMILES…")
 
         let smiles = Self.demoLigandSMILES
         let name = Self.demoLigandName
@@ -225,7 +244,7 @@ extension AppViewModel {
             RDKitBridge.prepareLigand(
                 smiles: smiles,
                 name: name,
-                numConformers: 20,
+                numConformers: 5,
                 addHydrogens: true,
                 minimize: true,
                 computeCharges: true
@@ -264,6 +283,7 @@ extension AppViewModel {
         )
         ligandDB.add(entry)
 
+        workspace.colorScheme = .ligandFocus
         pushToRenderer()
 
         // Keep camera on the pocket (don't fitToContent which would zoom out)
@@ -272,7 +292,7 @@ extension AppViewModel {
 
         let heavyCount = ligand.atoms.filter { $0.element != .H }.count
         log.success("Demo: Built \(name) from SMILES — \(heavyCount) heavy atoms, placed at pocket center", category: .molecule)
-        try await Task.sleep(for: .seconds(5.0))
+        try await Task.sleep(for: .seconds(1.8))
     }
 
     // MARK: - Phase 5: GPU Docking
@@ -283,18 +303,21 @@ extension AppViewModel {
             throw DemoError.missingLigand
         }
 
-        // Keep ligand VISIBLE — the ghost pose renders on top during docking
-
         showGridBoxForPocket(pocket)
         focusOnPocket(pocket)
 
-        // Use Drusina scoring — salt bridge term is critical for Nafamostat's
-        // amidinium↔Asp189 ionic interaction that drives binding
-        docking.scoringMethod = .drusina
+        // Pure Metal GPU Vina path + GPU pharmacophore constraint on Asp189:
+        // avoids CPU ring-fold / CPU strain bottlenecks and runs at full GPU speed.
+        docking.scoringMethod = .vina
+        docking.dockingConfig.searchMethod = .genetic
+        docking.dockingConfig.placementMethod = .hybrid
+        docking.dockingConfig.strainPenaltyEnabled = false
+        docking.dockingConfig.complexRefinementEnabled = false
+        docking.dockingConfig.pocketRefinement = .off
+        docking.dockingConfig.gfn2Refinement.enabled = false
+        docking.dockingConfig.ensemble.enabled = false
+        docking.dockingConfig.waterDockingMode = .strip
 
-        // Pharmacophore constraint: Nafamostat must form a salt bridge with Asp189
-        // (the S1 specificity pocket floor). This guides the GA toward the correct
-        // binding mode where an amidinium/guanidinium cation contacts the carboxylate.
         if let protein = molecules.protein,
            let asp189Idx = protein.residues.firstIndex(where: {
                $0.name == "ASP" && $0.sequenceNumber == 189
@@ -302,7 +325,7 @@ extension AppViewModel {
             let constraint = PharmacophoreConstraintDef(
                 targetScope: .residue,
                 interactionType: .saltBridge,
-                strength: .soft(kcalPerAngstromSq: 5.0),
+                strength: .soft(kcalPerAngstromSq: 6.0),
                 distanceThreshold: 4.0,
                 sourceType: .receptor,
                 residueIndex: asp189Idx,
@@ -312,74 +335,64 @@ extension AppViewModel {
             log.info("Demo: Added salt bridge constraint → ASP 189 (residue index \(asp189Idx))", category: .dock)
         }
 
-        // Configure docking for VISUAL DEMO — dramatic exploration that still converges.
-        // Exploration phase: large jumps for visual movement.
-        // Refinement phase: full-strength local search so the ligand reaches the pocket floor.
-        docking.dockingConfig.generationsPerRun = 300
-        docking.dockingConfig.numRuns = 5                       // 5 independent starts — visible resets without diluting sampling
-        docking.dockingConfig.populationSize = 300              // full population for deep-pocket convergence
-        docking.dockingConfig.liveUpdateFrequency = 1           // ghost pose updates EVERY generation
+        // Fast, GPU-native visual docking budget (~2–4s total on Apple Silicon Metal GPU)
+        docking.dockingConfig.generationsPerRun = 150
+        docking.dockingConfig.numRuns = 3
+        docking.dockingConfig.populationSize = 200
+        docking.dockingConfig.liveUpdateFrequency = 6   // smooth ~15-20 fps ghost pose without stalling GPU
         docking.dockingConfig.autoMode = false
 
-        // Exploration: 55% exploration for visible movement, 45% serious refinement
-        docking.dockingConfig.explorationPhaseRatio = 0.55
-        docking.dockingConfig.explorationTranslationStep = 6.0  // large jumps — cross the pocket visually
-        docking.dockingConfig.explorationRotationStep = 1.0     // ~57° flips — dramatic but recoverable
-        docking.dockingConfig.explorationMutationRate = 0.30    // visible diversity during exploration
-        docking.dockingConfig.translationStep = 2.0             // default refinement steps
-        docking.dockingConfig.rotationStep = 0.3                // default — fine-grained convergence
-        docking.dockingConfig.mutationRate = 0.10               // default refinement mutation
+        docking.dockingConfig.explorationPhaseRatio = 0.45
+        docking.dockingConfig.explorationTranslationStep = 5.0
+        docking.dockingConfig.explorationRotationStep = 0.9
+        docking.dockingConfig.explorationMutationRate = 0.25
+        docking.dockingConfig.translationStep = 2.0
+        docking.dockingConfig.rotationStep = 0.3
+        docking.dockingConfig.mutationRate = 0.10
 
-        // Local search: frequent in refinement so the ligand sinks into deep pockets
-        docking.dockingConfig.localSearchFrequency = 3          // every 3rd gen in refinement (default)
-        docking.dockingConfig.localSearchSteps = 20             // full gradient descent per refinement
-        docking.dockingConfig.explorationLocalSearchFrequency = 10  // sparse during exploration (movement preserved)
+        docking.dockingConfig.localSearchFrequency = 4
+        docking.dockingConfig.localSearchSteps = 16
+        docking.dockingConfig.explorationLocalSearchFrequency = 12
+        docking.dockingConfig.mcTemperature = 1.4
 
-        // Moderate MC temperature — enough acceptance for exploration, tight enough for convergence
-        docking.dockingConfig.mcTemperature = 1.5
-
-        // Accuracy: explicit reranking refines top cluster representatives against
-        // actual protein atoms (not grid approximation) for reliable final ranking
-        docking.dockingConfig.explicitRerankTopClusters = 15
-        docking.dockingConfig.explicitRerankVariantsPerCluster = 6
-        docking.dockingConfig.explicitRerankLocalSearchSteps = 30
+        docking.dockingConfig.explicitRerankTopClusters = 6
+        docking.dockingConfig.explicitRerankVariantsPerCluster = 2
+        docking.dockingConfig.explicitRerankLocalSearchSteps = 15
 
         setDemoStep(.dockingStart,
-            narration: "Launching the Metal GPU docking engine — 5 independent trajectories exploring the pocket. Watch Nafamostat jump between positions, flip orientations, and gradually find the optimal binding pose.")
+            narration: "Launching Metal GPU docking (3 runs × 200 poses) into the S1 pocket…")
 
-        log.info("Demo: Docking config — 5 runs × 300 gens, pop=300, exploration=55%, LS=3/20, mcTemp=1.5", category: .dock)
+        log.info("Demo: GPU Docking config — Vina Metal, 3 runs × 150 gens, pop=200, liveFreq=6", category: .dock)
 
-        try await Task.sleep(for: .seconds(3.0))
+        try await Task.sleep(for: .seconds(0.8))
 
         runDocking()
 
-        // Wait for engine to initialize grids and start GA
-        try await Task.sleep(for: .seconds(2.0))
+        try await Task.sleep(for: .seconds(0.6))
 
         setDemoStep(.dockingRun,
-            narration: "Nafamostat is dancing in the active site — the molecule tries thousands of orientations and conformations. The scoring function evaluates steric fit, hydrogen bonds, hydrophobic contacts, and torsional strain at each step.")
+            narration: "Evaluating thousands of poses in parallel on Metal GPU…")
 
         while docking.isDocking {
-            try await Task.sleep(for: .milliseconds(200))
+            try await Task.sleep(for: .milliseconds(150))
 
             let gen = docking.dockingGeneration
             let total = docking.dockingTotalGenerations
             let energy = docking.dockingBestEnergy
 
-            // Update narration with current best energy so it stays in sync with the live counter
             if total > 0 && gen > total / 2 {
                 let eStr = energy < .infinity ? String(format: "%.1f", energy) : "---"
                 setDemoStep(.dockingConverge,
-                    narration: "Converging — poses cluster in the S1 pocket. Best energy: \(eStr) kcal/mol. The amidinium groups form salt bridges with Asp189 and nearby residues.")
+                    narration: "Converging in the S1 pocket — best score \(eStr) kcal/mol.")
             }
         }
 
-        try await Task.sleep(for: .seconds(1.5))
+        try await Task.sleep(for: .seconds(0.6))
 
         setDemoStep(.scoring,
-            narration: "Docking complete in \(String(format: "%.1f", docking.dockingDuration))s — \(docking.dockingResults.count) poses generated and ranked by binding energy with cluster analysis to identify distinct binding modes.")
+            narration: "Docked in \(String(format: "%.1f", docking.dockingDuration))s — \(docking.dockingResults.count) ranked poses clustered by binding mode.")
 
-        try await Task.sleep(for: .seconds(5.0))
+        try await Task.sleep(for: .seconds(2.0))
     }
 
     // MARK: - Phase 6: Results & Interactions
@@ -394,17 +407,20 @@ extension AppViewModel {
         let best = docking.dockingResults[0]
         let totalPoses = docking.dockingResults.count
         let clusterCount = Set(docking.dockingResults.map(\.clusterID)).subtracting([-1]).count
-        let energySpread = docking.dockingResults.last.map { $0.energy - best.energy } ?? 0
 
         showDockingPose(at: 0)
 
-        setDemoStep(.bestPose,
-            narration: "Best pose: \(String(format: "%.1f", best.energy)) kcal/mol — ranked #1 of \(totalPoses) poses across \(clusterCount) distinct clusters (energy spread \(String(format: "%.1f", energySpread)) kcal/mol). The amidinium cation points toward Asp189 at the pocket floor.")
-
+        // Ensure unobstructed pocket view (Ribbon + pocket sidechains + Ligand Focus, no opaque surface)
+        setSurfaceVisible(false)
+        workspace.sideChainDisplay = .interacting
         workspace.colorScheme = .ligandFocus
         pushToRenderer()
+        fitToLigand()
 
-        try await Task.sleep(for: .seconds(6.0))
+        setDemoStep(.bestPose,
+            narration: "Best pose: \(String(format: "%.1f", best.energy)) kcal/mol (#1 of \(totalPoses) poses, \(clusterCount) clusters).")
+
+        try await Task.sleep(for: .seconds(2.6))
 
         let hbonds = docking.currentInteractions.filter { $0.type == .hbond }.count
         let hydro = docking.currentInteractions.filter { $0.type == .hydrophobic }.count
@@ -412,23 +428,22 @@ extension AppViewModel {
         let total = docking.currentInteractions.count
 
         setDemoStep(.interactions,
-            narration: "\(total) interactions: \(hbonds) hydrogen bonds, \(salt) salt bridges, \(hydro) hydrophobic contacts. Nafamostat covalently inhibits trypsin in vivo — this pose shows the initial recognition complex.")
+            narration: "\(total) contacts: \(hbonds) H-bonds, \(salt) salt bridges (Asp189), \(hydro) hydrophobic.")
 
         log.success("Demo: Best \(String(format: "%.1f", best.energy)) kcal/mol — \(hbonds) H-bonds, \(salt) salt bridges, \(hydro) hydrophobic", category: .dock)
 
-        // Open the 2D interaction diagram for the best pose
-        docking.interactionDiagramPoseIndex = 0
+        // Open the 2D interaction diagram modal for the best pose
         docking.showInteractionDiagram = true
 
-        try await Task.sleep(for: .seconds(8.0))
+        try await Task.sleep(for: .seconds(4.0))
 
         // Close diagram before completing
         docking.showInteractionDiagram = false
 
-        try await Task.sleep(for: .seconds(1.0))
+        try await Task.sleep(for: .seconds(0.5))
 
         demoStep = .complete
-        demoNarration = "Druse found the binding mode from scratch — drug built from SMILES, pocket found blindly, pose discovered by GPU evolution. Try loading your own protein!"
+        demoNarration = "Complete — drug built from SMILES, pocket found blindly, pose docked on Metal GPU."
 
         log.info("=== GUIDED DEMO COMPLETE ===", category: .system)
     }

@@ -38,6 +38,7 @@ enum EEMAtomType: Hashable, Sendable {
 final class EEMChargeCalculator: ChargeCalculator, @unchecked Sendable {
 
     private let device: MTLDevice?
+    private let queue: MTLCommandQueue?
     private let pipeline: MTLComputePipelineState?
 
     // MARK: - Bultinck STO-3G Parameters
@@ -81,19 +82,50 @@ final class EEMChargeCalculator: ChargeCalculator, @unchecked Sendable {
         .Mn:     (chi: 4.330,  eta: 8.440),
     ]
 
-    /// Coulomb scaling factor (Bohr to Angstrom conversion).
-    static let kappa: Float = 0.529177
+    /// Coulomb constant e^2 / (4 * pi * eps0) in eV * Angstrom.
+    static let coulombConstant: Float = 14.3996
+
+    /// Dimensionless EEM Coulomb scaling factor (Bultinck STO-3G).
+    static let kappaScale: Float = 0.529177
+
+    /// Effective EEM Coulomb coupling in eV * Angstrom so J_ij = kappa / r_ij matches chi/eta in eV.
+    static let kappa: Float = coulombConstant * kappaScale
+
+    // MARK: - Cached GPU State
+
+    private struct GPUContext {
+        let queue: MTLCommandQueue
+        let pipeline: MTLComputePipelineState
+    }
+
+    private static let gpuCacheLock = NSLock()
+    private nonisolated(unsafe) static var gpuContextCache: [UInt64: GPUContext] = [:]
+
+    private static func cachedGPUContext(for device: MTLDevice) -> GPUContext? {
+        let key = device.registryID
+        gpuCacheLock.lock()
+        defer { gpuCacheLock.unlock() }
+        if let cached = gpuContextCache[key] { return cached }
+        guard let q = device.makeCommandQueue(),
+              let lib = device.makeDefaultLibrary(),
+              let fn = lib.makeFunction(name: "computeEEMMatrix"),
+              let pso = try? device.makeComputePipelineState(function: fn) else {
+            return nil
+        }
+        let ctx = GPUContext(queue: q, pipeline: pso)
+        gpuContextCache[key] = ctx
+        return ctx
+    }
 
     // MARK: - Init
 
     init(device: MTLDevice? = nil) {
         self.device = device
-        // Try to load Metal kernel for GPU-accelerated matrix construction.
-        if let dev = device,
-           let lib = dev.makeDefaultLibrary(),
-           let fn = lib.makeFunction(name: "computeEEMMatrix") {
-            self.pipeline = try? dev.makeComputePipelineState(function: fn)
+        if let dev = device, let ctx = Self.cachedGPUContext(for: dev) {
+            self.queue = ctx.queue
+            self.pipeline = ctx.pipeline
         } else {
+            self.queue = nil
             self.pipeline = nil
         }
     }
@@ -129,47 +161,43 @@ final class EEMChargeCalculator: ChargeCalculator, @unchecked Sendable {
         let n = atoms.count
         let dim = n + 1
 
-        // Build (N+1)x(N+1) matrix A in column-major order (LAPACK convention)
+        // Build (N+1)x(N+1) matrix A in column-major order using 4-wide ARM64 NEON
         var A = [Float](repeating: 0.0, count: dim * dim)
         var b = [Float](repeating: 0.0, count: dim)
+        var px = [Float](repeating: 0, count: n), py = [Float](repeating: 0, count: n), pz = [Float](repeating: 0, count: n)
+        for i in 0..<n { let p = atoms[i].position; px[i] = p.x; py[i] = p.y; pz[i] = p.z }
+        druse_neon_eem_matrix(px, py, pz, eta, chi, n, Self.kappa, Float(totalCharge), &A, &b)
 
-        for i in 0..<n {
-            // Diagonal: hardness
-            A[i * dim + i] = eta[i]
-            // RHS: -electronegativity
-            b[i] = -chi[i]
+        // Solve symmetric indefinite Ax = b using LAPACK ssysv (Bunch-Kaufman, ~2x faster than sgesv).
+        try Self.solveSymmetricIndefinite(matrix: &A, rhs: &b, dim: dim)
 
-            // Off-diagonal: Coulomb interactions
-            for j in (i + 1)..<n {
-                let r = simd_distance(atoms[i].position, atoms[j].position)
-                let jij = Self.kappa / max(r, 0.1)
-                A[i * dim + j] = jij
-                A[j * dim + i] = jij
-            }
+        // b[0..<n] contains charges, b[n] is the equalized chemical potential (mu)
+        return Array(b[0..<n])
+    }
 
-            // Lagrange multiplier column/row for charge constraint
-            A[i * dim + n] = -1.0
-            A[n * dim + i] = -1.0
-        }
-        A[n * dim + n] = 0.0
-        b[n] = -Float(totalCharge)
-
-        // Solve Ax = b using LAPACK sgesv (general linear solve with partial pivoting)
-        var n_lapack = Int32(dim)
+    private static func solveSymmetricIndefinite(
+        matrix: UnsafeMutablePointer<Float>,
+        rhs: UnsafeMutablePointer<Float>,
+        dim: Int
+    ) throws {
+        var uplo: Int8 = Int8(UInt8(ascii: "L"))
+        var nLapack = Int32(dim)
         var nrhs = Int32(1)
         var lda = Int32(dim)
         var ipiv = [Int32](repeating: 0, count: dim)
         var ldb = Int32(dim)
+        var workQuery: Float = 0
+        var lwork = Int32(-1)
         var info = Int32(0)
 
-        sgesv_(&n_lapack, &nrhs, &A, &lda, &ipiv, &b, &ldb, &info)
+        ssysv_(&uplo, &nLapack, &nrhs, matrix, &lda, &ipiv, rhs, &ldb, &workQuery, &lwork, &info)
+        lwork = max(Int32(workQuery), Int32(dim))
+        var work = [Float](repeating: 0, count: Int(lwork))
+        ssysv_(&uplo, &nLapack, &nrhs, matrix, &lda, &ipiv, rhs, &ldb, &work, &lwork, &info)
 
         guard info == 0 else {
             throw ChargeCalculationError.singularMatrix
         }
-
-        // b[0..<n] contains charges, b[n] is the equalized chemical potential (mu)
-        return Array(b[0..<n])
     }
 
     // MARK: - GPU Solve
@@ -199,7 +227,7 @@ final class EEMChargeCalculator: ChargeCalculator, @unchecked Sendable {
         var kappaVal = Self.kappa
         var totalChargeF = Float(totalCharge)
 
-        guard let queue = device.makeCommandQueue(),
+        guard let queue = self.queue,
               let cmdBuffer = queue.makeCommandBuffer(),
               let encoder = cmdBuffer.makeComputeCommandEncoder()
         else {
@@ -226,28 +254,17 @@ final class EEMChargeCalculator: ChargeCalculator, @unchecked Sendable {
         encoder.endEncoding()
         cmdBuffer.commit()
         await cmdBuffer.completed()
-
-        // Copy matrix and RHS back for LAPACK solve
-        var A = [Float](repeating: 0.0, count: dim * dim)
-        var b = [Float](repeating: 0.0, count: dim)
-        memcpy(&A, matBuffer.contents(), dim * dim * MemoryLayout<Float>.stride)
-        memcpy(&b, rhsBuffer.contents(), dim * MemoryLayout<Float>.stride)
-
-        // Solve with LAPACK
-        var n_lapack = Int32(dim)
-        var nrhs = Int32(1)
-        var lda = Int32(dim)
-        var ipiv = [Int32](repeating: 0, count: dim)
-        var ldb = Int32(dim)
-        var info = Int32(0)
-
-        sgesv_(&n_lapack, &nrhs, &A, &lda, &ipiv, &b, &ldb, &info)
-
-        guard info == 0 else {
-            throw ChargeCalculationError.singularMatrix
+        guard cmdBuffer.status == .completed else {
+            return try solveCPU(atoms: atoms, chi: chi, eta: eta, totalCharge: totalCharge)
         }
 
-        return Array(b[0..<n])
+        // Solve symmetric indefinite Ax = b in place on shared unified-memory buffers.
+        let matPtr = matBuffer.contents().bindMemory(to: Float.self, capacity: dim * dim)
+        let rhsPtr = rhsBuffer.contents().bindMemory(to: Float.self, capacity: dim)
+
+        try Self.solveSymmetricIndefinite(matrix: matPtr, rhs: rhsPtr, dim: dim)
+
+        return Array(UnsafeBufferPointer(start: rhsPtr, count: n))
     }
 
     // MARK: - Atom Type Classification

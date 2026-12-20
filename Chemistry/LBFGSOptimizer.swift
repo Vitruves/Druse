@@ -107,10 +107,8 @@ struct LBFGSOptimizer {
             var candidateEnergy: Float?
 
             for _ in 0..<params.maxLineSearch {
-                // x_new = x + step * d
-                for i in 0..<n {
-                    xNew[i] = x0[i] + step * direction[i]
-                }
+                // x_new = x + step * d (4-wide ARM64 NEON)
+                druse_neon_vec_add_scaled(x0, step, direction, &xNew, n)
 
                 let fNew = evaluate(&xNew, &gradNew)
 
@@ -205,8 +203,8 @@ struct LBFGSOptimizer {
         let yy = dot(yHistory[newest], yHistory[newest], n: n)
         let gamma = yy > 1e-20 ? ys / yy : 1.0
 
-        // r = gamma * q
-        for i in 0..<n { direction[i] *= gamma }
+        // r = gamma * q (4-wide ARM64 NEON)
+        druse_neon_vec_scale(gamma, &direction, n)
 
         // Backward loop (oldest to newest)
         for i in 0..<k {
@@ -216,64 +214,31 @@ struct LBFGSOptimizer {
         }
     }
 
-    // MARK: - Vector operations (flat Float arrays)
+    // MARK: - Vector operations (C + ARM64 NEON 4x-unrolled)
 
     @inline(__always)
     private static func dot(_ a: [Float], _ b: [Float], n: Int) -> Float {
-        var sum: Float = 0
-        // Process in chunks of 4 using SIMD
-        let n4 = n & ~3
-        var i = 0
-        while i < n4 {
-            let va = simd_float4(a[i], a[i+1], a[i+2], a[i+3])
-            let vb = simd_float4(b[i], b[i+1], b[i+2], b[i+3])
-            sum += simd_dot(va, vb)
-            i += 4
-        }
-        while i < n {
-            sum += a[i] * b[i]
-            i += 1
-        }
-        return sum
+        druse_neon_vec_dot(a, b, n)
     }
 
     /// y += alpha * x
     @inline(__always)
     private static func axpy(_ alpha: Float, _ x: [Float], _ y: inout [Float], n: Int) {
-        let n4 = n & ~3
-        let va = simd_float4(repeating: alpha)
-        var i = 0
-        while i < n4 {
-            let vx = simd_float4(x[i], x[i+1], x[i+2], x[i+3])
-            let vy = simd_float4(y[i], y[i+1], y[i+2], y[i+3])
-            let vr = vy + va * vx
-            y[i]   = vr.x
-            y[i+1] = vr.y
-            y[i+2] = vr.z
-            y[i+3] = vr.w
-            i += 4
-        }
-        while i < n {
-            y[i] += alpha * x[i]
-            i += 1
-        }
+        druse_neon_vec_axpy(alpha, x, &y, n)
     }
 
     /// Return a - b
     @inline(__always)
     private static func subtract(_ a: [Float], _ b: [Float], n: Int) -> [Float] {
-        var result = [Float](repeating: 0, count: n)
-        for i in 0..<n {
-            result[i] = a[i] - b[i]
+        Array(unsafeUninitializedCapacity: n) { buf, count in
+            druse_neon_vec_sub(a, b, buf.baseAddress, n)
+            count = n
         }
-        return result
     }
 
     /// Negate in place
     @inline(__always)
     private static func negate(_ a: inout [Float], n: Int) {
-        for i in 0..<n {
-            a[i] = -a[i]
-        }
+        druse_neon_vec_neg(&a, n)
     }
 }

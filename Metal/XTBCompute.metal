@@ -1,343 +1,308 @@
 // SPDX-FileCopyrightText: 2026 Johan H.G. Natter
 // SPDX-License-Identifier: Apache-2.0
 
-// ============================================================================
-// XTBCompute.metal — GPU-accelerated GFN2-xTB pairwise kernels
-//
-// Offloads O(N²) atom-pair computations to Metal GPU:
-//   • Coordination number (CN)
-//   • D4 dispersion energy + gradient (BJ rational damping)
-//   • Nuclear repulsion energy + gradient
-//   • Born radii + SASA (OBC-II implicit solvation)
-//   • CN gradient chain rule propagation
-//
-// Each kernel uses one thread per atom. The inner loop iterates over all
-// other atoms, avoiding race conditions without atomics. For gradient
-// kernels, each pair (i,j) is processed by both thread i and thread j,
-// computing twice but eliminating synchronization.
-//
-// Precision: float32 throughout. For drug-sized molecules (N<500) the
-// accumulated float error is <1e-4 Hartree, well within chemical accuracy.
-//
-// Reference: Bannwarth, Ehlert, Grimme, JCTC 2019, 15, 1652-1671
-// ============================================================================
-
 #include <metal_stdlib>
 #include "ShaderTypes.h"
-#include "SafeMath.h"
+#include "../CppCore/druse_xtb_pairs.h"
 using namespace metal;
 
-// ============================================================================
-// MARK: - Coordination Number
-// ============================================================================
+// One SIMD group per atom. The result is (gradient.xyz, energy). Each
+// unordered pair contributes half its energy to each row. A row owns all its
+// writes, including the chain-rule passes, so no floating-point atomics or
+// N² intermediate buffers are needed. Swift sums row energies in double.
 
-/// Compute D3-type coordination number for each atom.
-/// CN_i = Σ_{j≠i} 1 / (1 + exp(-16 * (4/3 * (rcov_i + rcov_j)/r_ij - 1)))
-///
-/// One thread per atom. O(N) work per thread, O(N²) total.
+constant uint kXTBTile = 128u;
+
 kernel void xtb_compute_cn(
-    device const GFN2CNAtom *atoms    [[buffer(0)]],
-    constant GFN2CNParams   &params   [[buffer(1)]],
-    device float            *cnOut    [[buffer(2)]],
-    uint tid [[thread_position_in_grid]])
+    device const GFN2CNAtom *atoms [[buffer(0)]],
+    constant GFN2PairParams &params [[buffer(1)]],
+    device float *cn [[buffer(2)]],
+    uint tid [[thread_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint width [[threads_per_simdgroup]])
 {
-    if (tid >= params.atomCount) return;
-
-    float3 pi = atoms[tid].position;
-    float ri = atoms[tid].covRadius;
-    float cnSum = 0.0f;
-
-    for (uint j = 0; j < params.atomCount; j++) {
-        if (j == tid) continue;
-
-        float3 diff = pi - atoms[j].position;
-        float rij = length(diff);
-        if (rij < 1e-6f) continue;
-
-        float rcov = ri + atoms[j].covRadius;
-        float arg = -16.0f * (1.333333f * rcov / rij - 1.0f);
-        cnSum += 1.0f / (1.0f + exp(arg));
+    const uint i = tid / width;
+    const GFN2CNAtom a = atoms[i];
+    const uint tileSpan = min(tgSize, kXTBTile);
+    threadgroup float3 tgPos[kXTBTile];
+    threadgroup float  tgCov[kXTBTile];
+    float sum = 0;
+    for (uint base = 0; base < params.atomCount; base += tileSpan) {
+        const uint count = min(tileSpan, params.atomCount - base);
+        if (lid < count) {
+            tgPos[lid] = atoms[base + lid].position;
+            tgCov[lid] = atoms[base + lid].covRadius;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = lane; k < count; k += width) {
+            const float r = distance(a.position, tgPos[k]);
+            sum += xtb::coordination(r, a.covRadius + tgCov[k]).value;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-
-    cnOut[tid] = cnSum;
+    sum = simd_sum(sum);
+    if (lane == 0) cn[i] = sum;
 }
 
-// ============================================================================
-// MARK: - D4 Dispersion Energy + Gradient
-// ============================================================================
-
-/// Compute D4-BJ dispersion energy and analytical gradient.
-///
-/// Energy: each thread sums pairs (tid, j) for j < tid (upper triangle).
-/// Gradient: each thread accumulates forces on atom tid from ALL j ≠ tid.
-///
-/// C8 coefficient: C8_ij = 3 * C6_ij * sqrt(qDipole_i * qDipole_j)
-/// where qDipole = sqrt(C6_ref_element) * 2.5 (pre-computed on CPU).
 kernel void xtb_d4_dispersion(
-    device const GFN2DispAtom *atoms     [[buffer(0)]],
-    constant GFN2DispParams   &params    [[buffer(1)]],
-    device float              *energies  [[buffer(2)]],
-    device float3             *gradients [[buffer(3)]],
-    uint tid [[thread_position_in_grid]])
+    device const GFN2CNAtom *atoms [[buffer(0)]],
+    constant GFN2PairParams &params [[buffer(1)]],
+    device float *dEdCN [[buffer(2)]],
+    device float4 *result [[buffer(3)]],
+    uint tid [[thread_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint width [[threads_per_simdgroup]])
 {
-    if (tid >= params.atomCount) return;
-
-    GFN2DispAtom ai = atoms[tid];
-    float ei = 0.0f;
-    float3 gi = float3(0.0f);
-
-    for (uint j = 0; j < params.atomCount; j++) {
-        if (j == tid) continue;
-
-        GFN2DispAtom aj = atoms[j];
-
-        // CN-weighted C6 coefficient
-        float c6ij = sqrt(ai.c6ref * aj.c6ref);
-        float dci = ai.cn - ai.cnRef;
-        float dcj = aj.cn - aj.cnRef;
-        float wij = exp(-0.5f * (dci * dci + dcj * dcj));
-        c6ij *= wij;
-
-        // C8 from C6 via dipole approximation
-        float c8ij = 3.0f * c6ij * sqrt(ai.qDipole * aj.qDipole);
-
-        float3 diff = ai.position - aj.position;
-        float r2 = dot(diff, diff);
-        float r = sqrt(r2);
-        if (r < 1e-6f) continue;
-
-        // BJ damping radii
-        float ratio = (c6ij > 1e-30f) ? c8ij / c6ij : 0.0f;
-        float r0 = params.a1 * sqrt(ratio) + params.a2_bohr;
-        float r0_2 = r0 * r0;
-        float r6 = r2 * r2 * r2;
-        float r0_6 = r0_2 * r0_2 * r0_2;
-        float r8 = r6 * r2;
-        float r0_8 = r0_6 * r0_2;
-
-        float f6 = 1.0f / (r6 + r0_6);
-        float f8 = 1.0f / (r8 + r0_8);
-
-        float e6 = -params.s6 * c6ij * f6;
-        float e8 = -params.s8 * c8ij * f8;
-
-        // Energy: upper triangle only (j < tid) to avoid double counting
-        if (j < tid) {
-            ei += e6 + e8;
+    const uint i = tid / width;
+    const GFN2CNAtom a = atoms[i];
+    const uint tileSpan = min(tgSize, kXTBTile);
+    threadgroup float3 tgPos[kXTBTile];
+    threadgroup float2 tgC6Q[kXTBTile];
+    float4 sum = 0;
+    for (uint base = 0; base < params.atomCount; base += tileSpan) {
+        const uint count = min(tileSpan, params.atomCount - base);
+        if (lid < count) {
+            GFN2CNAtom b = atoms[base + lid];
+            tgPos[lid] = b.position;
+            tgC6Q[lid] = float2(b.weightedC6Root, b.qDipole);
         }
-
-        // Gradient on atom tid from pair (tid, j)
-        if (params.computeGrad) {
-            float r4 = r2 * r2;
-            float r5 = r4 * r;
-            float r7 = r6 * r;
-            float denom6 = (r6 + r0_6) * (r6 + r0_6);
-            float denom8 = (r8 + r0_8) * (r8 + r0_8);
-            float df6 = 6.0f * params.s6 * c6ij * r5 / denom6;
-            float df8 = 8.0f * params.s8 * c8ij * r7 / denom8;
-            float dEdr = (df6 + df8) / r;
-            gi += dEdr * diff;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = lane; k < count; k += width) {
+            const float3 diff = a.position - tgPos[k];
+            const float r2 = dot(diff, diff);
+            if (r2 < 1e-12f) continue;
+            const auto pair = xtb::dispersion(r2, a.weightedC6Root * tgC6Q[k].x, a.qDipole * tgC6Q[k].y);
+            sum.w += pair.energy;
+            if (params.computeGrad) sum.xyz += pair.radial * diff;
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-
-    energies[tid] = ei;
-    if (params.computeGrad) {
-        gradients[tid] = gi;
+    sum = simd_sum(sum);
+    if (lane == 0) {
+        if (params.computeGrad) dEdCN[i] = -a.cnDelta * sum.w;
+        result[i] = float4(sum.xyz, 0.5f * sum.w);
     }
 }
 
-// ============================================================================
-// MARK: - Nuclear Repulsion Energy + Gradient
-// ============================================================================
-
-/// E_rep = Σ_{i<j} Z_i * Z_j / r * exp(-α * r^k)
-/// where α = sqrt(arep_i * arep_j), k = params.kexp (1.5), except k = 1.0 when
-/// both atoms are H/He (tblite gfn2 rep_kexp_light), flagged by `isLight` (1 = Z ≤ 2).
-kernel void xtb_repulsion(
-    device const GFN2RepAtom *atoms     [[buffer(0)]],
-    constant GFN2RepParams   &params    [[buffer(1)]],
-    device float             *energies  [[buffer(2)]],
-    device float3            *gradients [[buffer(3)]],
-    uint tid [[thread_position_in_grid]])
-{
-    if (tid >= params.atomCount) return;
-
-    float3 pi = atoms[tid].position;
-    float zi = atoms[tid].zeff;
-    float ai = atoms[tid].arep;
-    bool lightI = atoms[tid].isLight > 0.5f;
-    float ei = 0.0f;
-    float3 gi = float3(0.0f);
-
-    // Skip dummy atoms (zeff == 0)
-    if (zi < 1e-10f) {
-        energies[tid] = 0.0f;
-        if (params.computeGrad) gradients[tid] = float3(0.0f);
-        return;
-    }
-
-    for (uint j = 0; j < params.atomCount; j++) {
-        if (j == tid) continue;
-
-        float zj = atoms[j].zeff;
-        if (zj < 1e-10f) continue;
-
-        float3 diff = pi - atoms[j].position;
-        float r2 = dot(diff, diff);
-        float r = sqrt(r2);
-        if (r < 1e-6f) continue;
-
-        float alpha = sqrt(ai * atoms[j].arep);
-        float kexp = (lightI && atoms[j].isLight > 0.5f) ? 1.0f : params.kexp;
-        float rk = pow(r, kexp);
-        float zz = zi * zj;
-        float exa = exp(-alpha * rk);
-
-        // Energy: upper triangle
-        if (j < tid) {
-            ei += zz / r * exa;
-        }
-
-        // Gradient: dE/dR_i = (dE/dr) * diff / r
-        //   dE/dr = -zz * exa * (1/r² + α*k*r^(k-2)),  with r^(k-2) = r^k / r²
-        if (params.computeGrad) {
-            float dEdr = -zz * exa * (1.0f + alpha * kexp * rk) / r2;
-            gi += (dEdr / r) * diff;
-        }
-    }
-
-    energies[tid] = ei;
-    if (params.computeGrad) {
-        gradients[tid] = gi;
-    }
-}
-
-// ============================================================================
-// MARK: - Born Radii + SASA (OBC-II)
-// ============================================================================
-
-/// Compute Born radii via the OBC-II model and Gaussian SASA burial.
-/// One thread per atom, inner loop over all neighbors.
-///
-/// Reference: Onufriev, Bashford, Case, Proteins 2004, 55, 383 (OBC-II);
-/// descreening integral of Hawkins, Cramer, Truhlar, J. Phys. Chem. 1996, 100, 19824,
-/// as implemented in OpenMM's ReferenceObc:
-///   ρ̃_i = ρ_i - offset,  s_j = ρ̃_j * scale
-///   I_ij = 1/L - 1/U + r/4 (1/U² - 1/L²) + ln(L/U)/(2r) + s_j²/(4r) (1/L² - 1/U²)
-///          with L = max(ρ̃_i, |r - s_j|), U = r + s_j  (only when ρ̃_i < r + s_j),
-///          plus 2 (1/ρ̃_i - 1/L) when atom i lies inside the descreening sphere of j
-///   ψ_i = ½ ρ̃_i Σ_j I_ij
-///   B_i = 1 / (1/ρ̃_i - tanh(αψ - βψ² + γψ³) / ρ_i)
-/// SASA: 4π(r_i + r_probe)² * exp(-0.5 * burial)
-kernel void xtb_born_radii(
-    device const GFN2BornAtom *atoms   [[buffer(0)]],
-    constant GFN2BornParams   &params  [[buffer(1)]],
-    device float              *bradOut [[buffer(2)]],
-    device float              *sasaOut [[buffer(3)]],
-    uint tid [[thread_position_in_grid]])
-{
-    if (tid >= params.atomCount) return;
-
-    float3 pi = atoms[tid].position;
-    float rhoI = atoms[tid].vdwRadius;
-    float rhoOffI = rhoI - params.bornOffset;
-
-    // Step 1: HCT pairwise descreening integral
-    float sum = 0.0f;
-    for (uint j = 0; j < params.atomCount; j++) {
-        if (j == tid) continue;
-
-        float3 diff = pi - atoms[j].position;
-        float rij = length(diff);
-        if (rij < 1e-8f) continue;
-
-        float sj = (atoms[j].vdwRadius - params.bornOffset) * params.bornScale;
-        if (rhoOffI >= rij + sj) continue;   // descreening sphere of j lies inside atom i
-
-        float invR = 1.0f / rij;
-        float invL = 1.0f / max(rhoOffI, abs(rij - sj));
-        float invU = 1.0f / (rij + sj);
-        float invL2 = invL * invL;
-        float invU2 = invU * invU;
-
-        float term = invL - invU
-                   + 0.25f * rij * (invU2 - invL2)
-                   + 0.5f * invR * log(invU / invL)
-                   + 0.25f * sj * sj * invR * (invL2 - invU2);
-        if (rhoOffI < sj - rij) {
-            term += 2.0f * (1.0f / rhoOffI - invL);
-        }
-        sum += term;
-    }
-
-    // OBC-II three-parameter correction
-    constexpr float obc_alpha = 1.0f;
-    constexpr float obc_beta  = 0.8f;
-    constexpr float obc_gamma = 4.85f;
-
-    float psi = 0.5f * rhoOffI * sum;
-    float targ = psi * (obc_alpha - psi * (obc_beta - psi * obc_gamma));
-    float th = safeTanh(targ);
-    bradOut[tid] = 1.0f / (1.0f / rhoOffI - th / rhoI);
-
-    // Step 2: Gaussian SASA burial approximation
-    float probeSum = atoms[tid].vdwRadius + params.probeRadius;
-    float area = 4.0f * 3.14159265f * probeSum * probeSum;
-    float burial = 0.0f;
-
-    for (uint j = 0; j < params.atomCount; j++) {
-        if (j == tid) continue;
-        float3 diff = pi - atoms[j].position;
-        float rij = length(diff);
-        float pj = atoms[j].vdwRadius + params.probeRadius;
-        float overlap = max(0.0f, 1.0f - rij / (probeSum + pj));
-        burial += overlap;
-    }
-
-    sasaOut[tid] = area * exp(-0.5f * burial);
-}
-
-// ============================================================================
-// MARK: - CN Gradient Chain Rule Propagation
-// ============================================================================
-
-/// Propagate dE/dCN through coordination number gradient:
-///   dE/dR_A += Σ_j (dE/dCN_i + dE/dCN_j) * (d_count/dr_ij) * (R_ij / r_ij)
-///
-/// where d_count/dr = 16*(4/3)*rcov / rij² * exp(arg) / (1+exp(arg))²
 kernel void xtb_cn_gradient(
-    device const GFN2CNGradAtom *atoms     [[buffer(0)]],
-    constant GFN2CNParams       &params    [[buffer(1)]],
-    device float3               *gradients [[buffer(2)]],
-    uint tid [[thread_position_in_grid]])
+    device const GFN2CNAtom *atoms [[buffer(0)]],
+    constant GFN2PairParams &params [[buffer(1)]],
+    device const float *dEdCN [[buffer(2)]],
+    device float4 *result [[buffer(3)]],
+    uint tid [[thread_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint width [[threads_per_simdgroup]])
 {
-    if (tid >= params.atomCount) return;
-
-    float3 pi = atoms[tid].position;
-    float ri = atoms[tid].covRadius;
-    float dEdCN_i = atoms[tid].dEdCN;
-    float3 gi = float3(0.0f);
-
-    for (uint j = 0; j < params.atomCount; j++) {
-        if (j == tid) continue;
-
-        float3 diff = pi - atoms[j].position;
-        float rij = length(diff);
-        if (rij < 1e-6f) continue;
-
-        float rcov = ri + atoms[j].covRadius;
-        float arg = -16.0f * (1.333333f * rcov / rij - 1.0f);
-        float exparg = exp(arg);
-        float denom = (1.0f + exparg);
-        // d(count)/dr_ij = 16 * (4/3) * rcov / rij² * exparg / denom²
-        float dcountdr = 16.0f * 1.333333f * rcov / (rij * rij) * exparg / (denom * denom);
-
-        // Chain rule: scale by dE/dCN for both atoms i and j
-        float scale = (dEdCN_i + atoms[j].dEdCN) * dcountdr / rij;
-
-        // Negative sign: CN increases as atoms approach, gradient opposes
-        gi -= scale * diff;
+    const uint i = tid / width;
+    const GFN2CNAtom a = atoms[i];
+    const float dEdCNi = dEdCN[i];
+    const uint tileSpan = min(tgSize, kXTBTile);
+    threadgroup float3 tgPos[kXTBTile];
+    threadgroup float2 tgCovD[kXTBTile];
+    float3 sum = 0;
+    for (uint base = 0; base < params.atomCount; base += tileSpan) {
+        const uint count = min(tileSpan, params.atomCount - base);
+        if (lid < count) {
+            tgPos[lid] = atoms[base + lid].position;
+            tgCovD[lid] = float2(atoms[base + lid].covRadius, dEdCN[base + lid]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = lane; k < count; k += width) {
+            const float3 diff = a.position - tgPos[k];
+            const float r = length(diff);
+            if (r < 1e-6f) continue;
+            const float dCN = xtb::coordination(r, a.covRadius + tgCovD[k].x).derivative;
+            sum += (dEdCNi + tgCovD[k].y) * (dCN / r) * diff;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    sum = simd_sum(sum);
+    if (lane == 0) result[i].xyz += sum;
+}
 
-    gradients[tid] = gi;
+kernel void xtb_repulsion(
+    device const GFN2RepAtom *atoms [[buffer(0)]],
+    constant GFN2PairParams &params [[buffer(1)]],
+    device float4 *result [[buffer(3)]],
+    uint tid [[thread_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint width [[threads_per_simdgroup]])
+{
+    const uint i = tid / width;
+    const GFN2RepAtom a = atoms[i];
+    const uint tileSpan = min(tgSize, kXTBTile);
+    threadgroup float3 tgPos[kXTBTile];
+    threadgroup float2 tgZA[kXTBTile];
+    threadgroup uint8_t tgLight[kXTBTile];
+    float4 sum = 0;
+    for (uint base = 0; base < params.atomCount; base += tileSpan) {
+        const uint count = min(tileSpan, params.atomCount - base);
+        if (lid < count) {
+            GFN2RepAtom b = atoms[base + lid];
+            tgPos[lid] = b.position;
+            tgZA[lid] = float2(b.zeff, b.arep);
+            tgLight[lid] = uint8_t(b.isLight != 0);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = lane; k < count; k += width) {
+            const float3 diff = a.position - tgPos[k];
+            const float r2 = dot(diff, diff);
+            if (r2 < 1e-12f) continue;
+            const auto pair = xtb::repulsion(r2, a.zeff * tgZA[k].x, a.arep * tgZA[k].y, a.isLight && tgLight[k]);
+            sum.w += pair.energy;
+            if (params.computeGrad) sum.xyz += pair.radial * diff;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) result[i] = float4(sum.xyz, 0.5f * sum.w);
+}
+
+// OBC-II descreening and Gaussian burial share a single distance calculation.
+struct BornState {
+    float radius;
+    float derivative;
+    float area;
+};
+
+kernel void xtb_born_radii(
+    device const GFN2BornAtom *atoms [[buffer(0)]],
+    constant GFN2PairParams &params [[buffer(1)]],
+    device BornState *state [[buffer(4)]],
+    uint tid [[thread_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint width [[threads_per_simdgroup]])
+{
+    const uint i = tid / width;
+    const GFN2BornAtom a = atoms[i];
+    const float probe = a.vdwRadius + params.probeRadius;
+    const float offset = params.bornOffset;
+    const uint tileSpan = min(tgSize, kXTBTile);
+    threadgroup float3 tgPos[kXTBTile];
+    threadgroup float  tgVdw[kXTBTile];
+    float2 sum = 0;
+    for (uint base = 0; base < params.atomCount; base += tileSpan) {
+        const uint count = min(tileSpan, params.atomCount - base);
+        if (lid < count) {
+            tgPos[lid] = atoms[base + lid].position;
+            tgVdw[lid] = atoms[base + lid].vdwRadius;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = lane; k < count; k += width) {
+            if (i == base + k) continue;
+            const float r = distance(a.position, tgPos[k]);
+            sum.x += xtb::descreen(r, a.vdwRadius - offset, (tgVdw[k] - offset) * params.bornScale).value;
+            sum.y += max(0.0f, 1.0f - r / (probe + tgVdw[k] + params.probeRadius));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) {
+        const auto born = xtb::born(a.vdwRadius, offset, sum.x);
+        const float area = 4*M_PI_F * probe*probe * exp(-0.5f * sum.y);
+        state[i] = {born.value, born.derivative, area};
+    }
+}
+
+// Direct Still forces, SASA energy and derivative via each Born radius.
+kernel void xtb_born_energy(
+    device const GFN2BornAtom *atoms [[buffer(0)]],
+    constant GFN2PairParams &params [[buffer(1)]],
+    device float *dEdSum [[buffer(2)]],
+    device float4 *result [[buffer(3)]],
+    device const BornState *state [[buffer(4)]],
+    uint tid [[thread_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint width [[threads_per_simdgroup]])
+{
+    const uint i = tid / width;
+    const GFN2BornAtom a = atoms[i];
+    const float radI = state[i].radius;
+    const float qPrefI = params.keps * a.charge;
+    const uint tileSpan = min(tgSize, kXTBTile);
+    threadgroup float3 tgPos[kXTBTile];
+    threadgroup float2 tgQB[kXTBTile];
+    float4 sum = 0;
+    float dEdB = 0;
+    for (uint base = 0; base < params.atomCount; base += tileSpan) {
+        const uint count = min(tileSpan, params.atomCount - base);
+        if (lid < count) {
+            tgPos[lid] = atoms[base + lid].position;
+            tgQB[lid] = float2(atoms[base + lid].charge, state[base + lid].radius);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = lane; k < count; k += width) {
+            const float3 diff = a.position - tgPos[k];
+            const auto pair = xtb::still(dot(diff, diff), radI * tgQB[k].y, qPrefI * tgQB[k].x);
+            sum.w += pair.energy;
+            if (params.computeGrad) {
+                sum.xyz += pair.radial * diff;
+                dEdB += pair.dProduct * tgQB[k].y;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    sum = simd_sum(sum);
+    dEdB = simd_sum(dEdB);
+    if (lane == 0) {
+        if (params.computeGrad) dEdSum[i] = dEdB * state[i].derivative;
+        result[i] = float4(sum.xyz, 0.5f * sum.w + params.gamma * state[i].area);
+    }
+}
+
+kernel void xtb_born_gradient(
+    device const GFN2BornAtom *atoms [[buffer(0)]],
+    constant GFN2PairParams &params [[buffer(1)]],
+    device const float *dEdSum [[buffer(2)]],
+    device float4 *result [[buffer(3)]],
+    device const BornState *state [[buffer(4)]],
+    uint tid [[thread_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint width [[threads_per_simdgroup]])
+{
+    const uint i = tid / width;
+    const GFN2BornAtom a = atoms[i];
+    const float ra = a.vdwRadius - params.bornOffset;
+    const float dEdSumI = dEdSum[i];
+    const float areaI = state[i].area;
+    const uint tileSpan = min(tgSize, kXTBTile);
+    threadgroup float3 tgPos[kXTBTile];
+    threadgroup float3 tgVDA[kXTBTile]; // vdwRadius, dEdSum, area
+    float3 sum = 0;
+    for (uint base = 0; base < params.atomCount; base += tileSpan) {
+        const uint count = min(tileSpan, params.atomCount - base);
+        if (lid < count) {
+            tgPos[lid] = atoms[base + lid].position;
+            tgVDA[lid] = float3(atoms[base + lid].vdwRadius, dEdSum[base + lid], state[base + lid].area);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = lane; k < count; k += width) {
+            const float3 diff = a.position - tgPos[k];
+            const float r = length(diff);
+            if (r < 1e-8f) continue;
+            const float rb = tgVDA[k].x - params.bornOffset;
+            const float limit = a.vdwRadius + tgVDA[k].x + 2 * params.probeRadius;
+            float dE = dEdSumI * xtb::descreen(r, ra, rb * params.bornScale).derivative
+                     + tgVDA[k].y * xtb::descreen(r, rb, ra * params.bornScale).derivative;
+            if (r < limit) dE += 0.5f * params.gamma * (areaI + tgVDA[k].z) / limit;
+            sum += (dE / r) * diff;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) result[i].xyz += sum;
 }

@@ -52,7 +52,7 @@ prep report                             # what each stage did, step by step
 
 **Alternate locations.** Each residue's alternate conformations are scored by mean occupancy, then by mean B-factor (lower wins), then alphabetically by altLoc identifier. Atoms of the winning altLoc plus all atoms with a blank altLoc are kept and the altLoc field is cleared. Insertion codes are part of the residue identity, so 52 and 52A are treated as separate residues.
 
-**Non-standard residues.** Removing them deletes ligands, cofactors and modified residues. The 20 standard amino acids, waters, existing `ACE`/`NME` caps and structural metal ions (`ZN`, `MG`, `CA`, `FE`, `MN`, `CO`, `NI`, `CU` and their charged variants) are always kept.
+**Non-standard residues.** Removing them deletes ligands, cofactors and modified residues. The 20 standard amino acids, waters, existing `ACE`/`NME` caps and structural metal ions (`NA`, `K`, `ZN`, `MG`, `CA`, `FE`, `MN`, `CO`, `NI`, `CU` and their charged variants) are always kept. Preparation supplies +1 for sodium and potassium ions and +2 for magnesium, calcium and zinc ions when the input omits their charge. An explicit oxidation state takes precedence.
 
 **Waters.** `HOH`, `WAT`, `DOD` and `H2O` residues. Three policies: keep all (the default), remove all, or keep only waters with at least one atom within a retention radius of the selected pocket centre (default 5 Å). Retained pocket waters are marked and act as rigid receptor atoms during docking, which needs a pocket from [BindingSite.md](BindingSite.md) first.
 
@@ -70,9 +70,9 @@ prep caps
 
 `prep missing` reports numbering gaps, chain breaks and residues with missing or extra atoms against the bundled templates. The same information drives the **Issues** card in the UI.
 
-**Missing residues (loops).** The loop builder closes gaps of at most 15 residues. Backbone geometry is ideal peptide geometry — C–N 1.335 Å, N–CA 1.458 Å, CA–C 1.525 Å, C=O 1.231 Å, N-CA-C 111.2°, CA-C-N 116.2°, C-N-CA 121.7°, CA-C=O 120.8°, CA–CA spacing ~3.8 Å per residue. Residue identities come from the original file's entity sequences (SEQRES), read through gemmi, when the raw file text is still available; otherwise the loop is built as polyalanine. Only the freshly placed loop atoms are then relaxed: `refine=gpu` (the default) runs a restrained Metal minimisation with backbone angle and omega-torsion terms (up to 500 iterations, gradient tolerance 0.05), `refine=openmm` runs an OpenMM minimisation with backbone angle and trans-peptide restraints and needs a build with OpenMM, `refine=none` keeps the raw builder geometry. Gaps longer than the limit are left as chain breaks and capped.
+**Missing residues (loops).** The loop builder closes gaps of at most 15 residues. An uninterrupted peptide bond across a numbering gap keeps the chain connected. Backbone geometry is ideal peptide geometry — C–N 1.335 Å, N–CA 1.458 Å, CA–C 1.525 Å, C=O 1.231 Å, N-CA-C 111.2°, CA-C-N 116.2°, C-N-CA 121.7°, CA-C=O 120.8°, CA–CA spacing ~3.8 Å per residue. Residue identities come from the original file's entity sequences (SEQRES), read through gemmi, when the raw file text is still available; otherwise the loop is built as polyalanine. Only the freshly placed loop atoms are then relaxed: `refine=gpu` (the default) runs a restrained Metal minimisation with backbone angle and omega-torsion terms (up to 500 iterations, gradient tolerance 0.05), `refine=openmm` runs an OpenMM minimisation with backbone angle and trans-peptide restraints and needs a build with OpenMM, `refine=none` keeps the raw builder geometry. Gaps longer than the limit are left as chain breaks and capped.
 
-**Missing heavy atoms.** Each residue is matched against its reference template (Chemical Component Dictionary geometry). The template is rigidly overlaid on the atoms that are present, and any missing non-hydrogen template atom is placed at its transformed ideal position. Atoms bonded to something outside the residue are excluded from the template expectation, so covalently modified residues are not "repaired" into standard ones. Residues that receive a new side-chain atom are recorded for repacking.
+**Missing heavy atoms.** Each residue is matched against its reference template (Chemical Component Dictionary geometry). The template defines connectivity and bond orders between recognized heavy atoms in the residue. The template is rigidly overlaid on the atoms that are present, and any missing non-hydrogen template atom is placed at its transformed ideal position. Atoms bonded to something outside the residue are excluded from the template expectation, so covalently modified residues are not "repaired" into standard ones. Residues that receive a new side-chain atom are recorded for repacking.
 
 ```druse
 prep missing
@@ -121,7 +121,7 @@ Protonation states are predicted with an empirical PROPKA-style model. Each titr
 | N-terminus | 8.00 | base |
 | C-terminus | 3.20 | acid |
 
-The shifted pKa is the model value plus three contributions, each reported per residue: a **desolvation/burial** term (prefactor −13.0, surface scaling 0.25, 20 Å cutoff, buried-atom counting between 280 and 560 neighbours), a **hydrogen-bond** term with the PROPKA group exceptions (COO–His, OCO–His and Cys–His 1.60, Cys–Cys 3.60) and angular weighting, and a **charge/Coulomb** term with the two-regime dielectric treatment (4 Å and 10 Å cutoffs, dielectrics 160 and 30, minimum interaction distance 2.75 Å). Cysteines in a disulfide carry no titratable proton and are skipped. The state is then chosen by comparing the shifted pKa with the target pH; histidine can come out as HID, HIE or the doubly protonated cation.
+The shifted pKa is the model value plus three contributions, each reported per residue: a **desolvation/burial** term (prefactor −13.0, surface scaling 0.25, 20 Å cutoff, buried-atom counting between 280 and 560 neighbours), a **hydrogen-bond** term with the PROPKA group exceptions (COO–His, OCO–His and Cys–His 1.60, Cys–Cys 3.60) and angular weighting, and a **charge/Coulomb** term with the two-regime dielectric treatment (4 Å and 10 Å cutoffs, dielectrics 160 and 30, minimum interaction distance 2.75 Å). Cysteines in a disulfide carry no titratable proton and are skipped. The state is then chosen by comparing the shifted pKa with the target pH; histidine can come out as HID, HIE or the doubly protonated cation. A metal-coordinating ring nitrogen remains available to the metal. The H-bond optimizer preserves that coordination geometry.
 
 Hydrogens are placed from residue templates, using PROPKA's proton bond lengths (N–H 1.01 Å, O–H 0.96 Å, S–H 1.35 Å) for the polar positions.
 
@@ -161,12 +161,12 @@ prep hbonds
 
 | Method | Implementation |
 | --- | --- |
-| `gasteiger` | RDKit Gasteiger charges computed on the raw PDB text and merged onto the prepared atoms by chain/residue/atom identity. Skipped above 6000 atoms, where the fallback applies. |
+| `gasteiger` | RDKit Gasteiger charges on the prepared covalent graph, including its formal charges and explicit hydrogens. Each atom carries the contribution of any implicit hydrogens. |
 | `eem` | Electronegativity Equalization Method, Bultinck et al., *J. Phys. Chem. A* 2002, 106, 7887. Per-atom-type χ/η (STO-3G set, carbon/nitrogen/oxygen/sulfur resolved by hybridisation), Coulomb scaling κ = 0.529177. An (N+1)×(N+1) system is assembled — on the GPU above 256 atoms — and solved with LAPACK `sgesv` under a total-charge constraint. |
 | `qeq` | Charge Equilibration, Rappé & Goddard, *J. Phys. Chem.* 1991, 95, 3358. Per-element Rappé–Goddard χ/J; off-diagonal terms use the Klopman–Ohno shielded kernel J_ij = k / sqrt(r_ij² + a_ij²) with a_ij = k(1/J_i + 1/J_j)/2 and k = 14.3996 eV·Å, so J_ij tends to the harmonic mean of J_i and J_j at short range and to k/r at long range. Same GPU-assembly / LAPACK-solve split as EEM. |
 | `xtb` | GFN2-xTB Mulliken charges through the C bridge (up to 50 SCC iterations). Needs a build with xTB. |
 
-After the chosen model runs, non-finite charges are zeroed (one inf or NaN poisons every electrostatic sum downstream), and any atom still at |q| ≤ 0.0001 falls back to its formal charge. The charge method persists for the session and is shared with docking.
+EEM, QEq and xTB use the net formal charge of the prepared structure. If the solver fails or returns non-finite charges, the preparation pipeline reports the failure and uses formal charges. The charge method persists for the session and is shared with docking.
 
 ```druse
 prep charges method=qeq

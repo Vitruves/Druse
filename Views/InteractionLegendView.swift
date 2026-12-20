@@ -13,7 +13,7 @@ extension MolecularInteraction.InteractionType {
     var themeColor: Color {
         switch self {
         case .hbond:       DS.dynamic(light: 0x0A78B4, dark: 0x4FD1FF)   // cyan
-        case .hydrophobic: DS.dynamic(light: 0x6E6E73, dark: 0xA8A8AE)   // gray
+        case .hydrophobic: DS.dynamic(light: 0x55565B, dark: 0xC4C4CA)   // gray
         case .saltBridge:  DS.dynamic(light: 0xC85A00, dark: 0xFF9A4D)   // orange
         case .piStack:     DS.dynamic(light: 0x8A3FD1, dark: 0xC38BFF)   // purple
         case .piCation:    DS.dynamic(light: 0xC2257F, dark: 0xFF79C6)   // magenta
@@ -36,16 +36,15 @@ extension MolecularInteraction.InteractionType {
     /// type gets a distinct pattern so the figure stays readable in grayscale:
     /// polar contacts are dashed, π contacts dotted, metal coordination solid.
     var diagramStroke: StrokeStyle {
-        let dots: [CGFloat] = [0.01, 4.2]
         switch self {
-        case .hbond:       return StrokeStyle(lineWidth: 1.8, lineCap: .butt, dash: [5, 3])
-        case .saltBridge:  return StrokeStyle(lineWidth: 2.0, lineCap: .butt, dash: [8, 3, 2, 3])
-        case .halogen:     return StrokeStyle(lineWidth: 1.8, lineCap: .butt, dash: [9, 4])
-        case .chalcogen:   return StrokeStyle(lineWidth: 1.8, lineCap: .butt, dash: [8, 3, 2, 3, 2, 3])
-        case .metalCoord:  return StrokeStyle(lineWidth: 2.2, lineCap: .round)
+        case .hbond:       return StrokeStyle(lineWidth: 1.35, lineCap: .round, dash: [5, 3.2])
+        case .saltBridge:  return StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [8, 2.8, 2, 2.8])
+        case .halogen:     return StrokeStyle(lineWidth: 1.35, lineCap: .round, dash: [8.5, 3.5])
+        case .chalcogen:   return StrokeStyle(lineWidth: 1.35, lineCap: .round, dash: [8, 2.5, 2, 2.5, 2, 2.5])
+        case .metalCoord:  return StrokeStyle(lineWidth: 1.65, lineCap: .round)
         case .piStack, .piCation, .chPi, .amideStack:
-            return StrokeStyle(lineWidth: 2.6, lineCap: .round, dash: dots)
-        case .hydrophobic: return StrokeStyle(lineWidth: 1.2, lineCap: .butt, dash: [3, 3])
+            return StrokeStyle(lineWidth: 1.85, lineCap: .round, dash: [0.01, 4.2])
+        case .hydrophobic: return StrokeStyle(lineWidth: 1.1, lineCap: .round, dash: [3.2, 2.8])
         }
     }
 }
@@ -56,14 +55,14 @@ extension MolecularInteraction.InteractionType {
 /// Collapses to a pill so it never hides the structure for long.
 struct InteractionLegendView: View {
     let interactions: [MolecularInteraction]
+    let openDiagram: (() -> Void)?
     @State private var isExpanded = true
 
-    private var presentTypes: [MolecularInteraction.InteractionType] {
-        let types = Set(interactions.map(\.type))
-        return MolecularInteraction.InteractionType.allCases.filter { types.contains($0) }
-    }
-
     var body: some View {
+        let counts = interactions.reduce(into: [MolecularInteraction.InteractionType: Int]()) {
+            $0[$1.type, default: 0] += 1
+        }
+        let presentTypes = MolecularInteraction.InteractionType.allCases.filter { counts[$0] != nil }
         if !presentTypes.isEmpty {
             if isExpanded {
                 VStack(alignment: .leading, spacing: DS.Space.s) {
@@ -77,13 +76,21 @@ struct InteractionLegendView: View {
                                 Text(type.label)
                                     .font(DS.Font.caption)
                                     .foregroundStyle(.primary)
-                                Text("\(interactions.filter { $0.type == type }.count)")
+                                Text("\(counts[type, default: 0])")
                                     .font(DS.Font.caption)
                                     .monospacedDigit()
                                     .foregroundStyle(.secondary)
                                     .gridColumnAlignment(.trailing)
                             }
                         }
+                    }
+                    if let openDiagram {
+                        Divider()
+                        Button(action: openDiagram) {
+                            Label("2D Diagram", systemImage: "point.3.connected.trianglepath.dotted")
+                        }
+                        .buttonStyle(.borderless)
+                        .font(DS.Font.label.weight(.medium))
                     }
                 }
                 .padding(DS.Space.m)

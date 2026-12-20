@@ -75,6 +75,9 @@ void druse_free_openmm_result(DruseOpenMMResult *result);
 /// Check if OpenMM is available (compiled in).
 bool druse_openmm_available(void);
 
+/// Return the name of the active OpenMM platform ("CPU", "Reference", or "Unavailable").
+const char* druse_openmm_platform_name(void);
+
 // ============================================================================
 // MARK: - OpenMM Loop Refinement (C API)
 // ============================================================================
@@ -128,6 +131,44 @@ DruseOpenMMLoopResult* druse_openmm_refine_loop(
 
 /// Free a result from druse_openmm_refine_loop.
 void druse_free_openmm_loop_result(DruseOpenMMLoopResult *result);
+
+// ============================================================================
+// MARK: - OpenMM Short Stability Mini-MD (Post-Analysis 2F)
+// ============================================================================
+
+typedef struct {
+    bool success;
+    int32_t frameCount;
+    int32_t ligandAtomCount;
+    float *frameTimesPs;          // length = frameCount
+    float *frameEnergiesKcal;     // length = frameCount (total potential energy)
+    float *ligandTrajectoryXYZ;   // length = frameCount * ligandAtomCount * 3 (Å)
+    char errorMessage[256];
+} DruseOpenMMStabilityResult;
+
+/// Run a short Langevin mini-MD of a docked ligand inside a tethered binding pocket
+/// (with optional OBC-II GBSA implicit solvent) to assess dynamic pose stability and
+/// interaction persistence over time.
+DruseOpenMMStabilityResult* druse_openmm_stability_md(
+    const DruseOpenMMAtom *proteinAtoms,
+    int32_t proteinAtomCount,
+    const DruseOpenMMBond *proteinBonds,
+    int32_t proteinBondCount,
+    const DruseOpenMMAtom *ligandAtoms,
+    int32_t ligandAtomCount,
+    const DruseOpenMMBond *ligandBonds,
+    int32_t ligandBondCount,
+    const DruseOpenMMAngle *ligandAngles,
+    int32_t ligandAngleCount,
+    const DruseOpenMMTorsion *ligandTorsions,
+    int32_t ligandTorsionCount,
+    float durationPs,
+    float temperatureK,
+    int32_t numFrames,
+    bool useGBSA
+);
+
+void druse_free_openmm_stability_result(DruseOpenMMStabilityResult *result);
 
 #ifdef __cplusplus
 }

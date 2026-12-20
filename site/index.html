@@ -1,0 +1,804 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Druse 1.0 — GPU-Accelerated Molecular Docking for Apple Silicon</title>
+  <meta name="description" content="Druse 1.0 is the only all-in-one GPU-accelerated molecular docking, lead optimization, Auto-QSAR and local AI suite built natively for macOS and Apple Silicon.">
+  <link rel="icon" type="image/png" href="assets/favicon.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="scroll-progress" id="scroll-progress"></div>
+
+  <!-- Navigation -->
+  <nav class="nav">
+    <div class="container nav-inner">
+      <a class="brand" href="#top">
+        <img class="brand-logo" src="assets/druse-logo.png" alt="Druse logo">
+        <span>Druse</span>
+        <span class="version-pill">v1.0.0</span>
+      </a>
+      <div class="nav-links">
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#drusina">Drusina Physics</a>
+        <a href="#prep">Receptor Prep</a>
+        <a href="#gpu-engine">Metal GPU</a>
+        <a href="#workflow">Studio &amp; 3D</a>
+        <a href="#qsar">QSAR Studio</a>
+        <a href="#drusio">Drusio AI</a>
+        <a href="#cli">CLI &amp; REPL</a>
+      </div>
+    </div>
+  </nav>
+
+  <!-- Hero -->
+  <header class="hero" id="top">
+    <canvas id="hero-canvas" aria-hidden="true"></canvas>
+    <div class="container hero-content">
+      <div class="emblem-lockup">
+        <img class="logo-main" src="assets/druse-logo.png" alt="Druse logo">
+        <span class="emblem-x">×</span>
+        <img class="logo-metal" src="assets/metal-logo.png" alt="Apple Metal logo">
+        <div class="emblem-caption">
+          <strong><span class="live-dot"></span> Druse 1.0 · Apple Silicon Native</strong>
+          <span>Hand-written Metal 3 Compute &amp; Rendering Kernels</span>
+        </div>
+      </div>
+
+      <h1>
+        Molecular Docking, <span class="grad">Reinvented on Metal.</span>
+      </h1>
+      <p class="hero-sub">
+        The <strong>only all-in-one GPU-accelerated molecular docking, lead optimization, Auto-QSAR &amp; local AI suite</strong> built natively for macOS and Apple Silicon — surpassing <strong>GOLD (ChemPLP)</strong> and <strong>AutoDock Vina</strong> with <strong>0.93 Å median RMSD</strong> and up to <strong>7.9× faster</strong> end-to-end execution on Metal 3.
+      </p>
+
+      <div class="hero-cta">
+        <a class="btn btn-primary btn-lg" href="https://github.com/Vitruves/Druse/releases/download/1.0.0/Druse-1.0.0.dmg">
+          ⬇ Download Druse 1.0.0 (.dmg)
+        </a>
+        <a class="btn btn-accent btn-lg" href="#gpu-engine">
+          ▶ Watch GPU Engine Live
+        </a>
+        <a class="btn btn-ghost btn-lg" href="https://github.com/Vitruves/Druse" target="_blank" rel="noopener">
+          GitHub Repository ↗
+        </a>
+      </div>
+
+      <div class="install-strip">
+        <span>macOS 26+ · Apple Silicon · Signed &amp; Notarized · Homebrew:</span>
+        <code>brew install --cask vitruves/druse/druse</code>
+        <button class="copy-mini" data-copy="brew install --cask vitruves/druse/druse">Copy</button>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi-card spotlight-card" style="--accent: var(--indigo)">
+          <div class="kpi-value" data-count="94.0" data-decimals="1" data-suffix="%">94.0%</div>
+          <div class="kpi-label">CASF-2016 Docking Power</div>
+          <div class="kpi-note">vs 91.6% GOLD ChemPLP · 90.9% Vina</div>
+        </div>
+        <div class="kpi-card spotlight-card" style="--accent: var(--emerald)">
+          <div class="kpi-value" data-count="76.7" data-decimals="1" data-suffix="%">76.7%</div>
+          <div class="kpi-label">PDBbind Redocking (&lt; 2 Å)</div>
+          <div class="kpi-note">+25.0 pts over AutoDock Vina · 51.7% &lt; 1 Å w/ Prep</div>
+        </div>
+        <div class="kpi-card spotlight-card" style="--accent: var(--sky)">
+          <div class="kpi-value" data-count="7.9" data-decimals="1" data-suffix="×">7.9×</div>
+          <div class="kpi-label">Faster Than 8-CPU Vina</div>
+          <div class="kpi-note">52.8–81.1 s vs 414.7 s across 60 trials</div>
+        </div>
+        <div class="kpi-card spotlight-card" style="--accent: var(--amber)">
+          <div class="kpi-value" data-count="0.93" data-decimals="2" data-suffix=" Å">0.93 Å</div>
+          <div class="kpi-label">Median RMSD (Full Prep)</div>
+          <div class="kpi-note">Sub-Ångström median · pure Drusina physics</div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- Benchmarks -->
+  <section class="section reveal" id="benchmarks">
+    <div class="container">
+      <div class="section-rule"></div>
+      <div class="section-header">
+        <div>
+          <div class="eyebrow">01 · Verified Performance</div>
+          <div class="section-title-row">
+            <span class="section-icon">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/><line x1="2" y1="20" x2="22" y2="20"/></svg>
+            </span>
+            <h2>Verified Benchmarks vs AutoDock Vina &amp; GOLD</h2>
+          </div>
+          <p class="section-lead">
+            Uncontended Apple M3 measurements on rebuilt ligands (<code>ETKDGv3 + UFF</code>, crystal coordinates discarded, 24 Å box, Top-1 symmetry-aware RMSD without alignment) plus the standard 285-complex CASF-2016 benchmark.
+          </p>
+        </div>
+        <div class="seg-group" id="bench-mode-tabs" role="tablist">
+          <button class="seg-btn active" data-bench="all">PDBbind · All Thresholds</button>
+          <button class="seg-btn" data-bench="lt1">&lt; 1 Å</button>
+          <button class="seg-btn" data-bench="lt2">&lt; 2 Å</button>
+          <button class="seg-btn" data-bench="pipeline">Prep, Grid &amp; Algos</button>
+          <button class="seg-btn" data-bench="casf">CASF-2016 vs GOLD</button>
+        </div>
+      </div>
+
+      <div class="bench-grid">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3 class="panel-title" id="acc-title">Pose Prediction Accuracy by RMSD Threshold</h3>
+              <div class="panel-sub" id="acc-sub">Curated PDBbind refined panel · 30 complexes × 2 seeds = 60 trials</div>
+            </div>
+          </div>
+          <div class="bar-chart" id="acc-chart"></div>
+          <div class="legend-inline" id="acc-legend"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3 class="panel-title">Absolute Total Runtime (Full 60-Trial Set)</h3>
+              <div class="panel-sub">Apple M3 · single-process uncontended · lower is faster</div>
+            </div>
+          </div>
+          <div class="bar-chart" id="speed-chart"></div>
+          <div class="legend-inline">
+            <span><span class="legend-dot" style="background:var(--indigo)"></span>Drusina Metal GPU</span>
+            <span><span class="legend-dot" style="background:var(--emerald)"></span>DrusML1 Metal GPU</span>
+            <span><span class="legend-dot" style="background:var(--sky)"></span>Druse Vina Metal GPU</span>
+            <span><span class="legend-dot" style="background:var(--coral)"></span>AutoDock Vina (8 CPU)</span>
+          </div>
+        </div>
+      </div>
+
+      <details class="bench-details">
+        <summary>Inspect complete numerical tables (PDBbind 60-trial panel &amp; CASF-2016 285 complexes)</summary>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Method</th>
+                <th>&lt; 1 Å</th>
+                <th>&lt; 2 Å</th>
+                <th>&lt; 5 Å</th>
+                <th>Median RMSD</th>
+                <th>Total Time (60)</th>
+                <th>Speedup</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr class="top-row"><td>Drusina (REMC + explicit rerank)</td><td>48.3%</td><td>76.7%</td><td>88.3%</td><td>1.10 Å</td><td>81.1 s</td><td>5.1×</td></tr>
+              <tr class="top-row"><td>Full Prep Pipeline + Drusina (loops, FASPR, pH 7.4)</td><td>51.7%</td><td>75.0%</td><td>88.3%</td><td>0.93 Å</td><td>93.3 s</td><td>4.4×</td></tr>
+              <tr><td>DrusML1 (bespoke Metal neural ranker)</td><td>43.3%</td><td>75.0%</td><td>91.7%</td><td>1.07 Å</td><td>67.1 s</td><td>6.2×</td></tr>
+              <tr><td>Drusina (grid only, no explicit rerank)</td><td>48.3%</td><td>75.0%</td><td>88.3%</td><td>1.11 Å</td><td>76.2 s</td><td>5.4×</td></tr>
+              <tr><td>Druse Vina + PIGNet2*</td><td>35.0%</td><td>66.7%</td><td>86.7%</td><td>1.59 Å</td><td>71.3 s</td><td>5.8×</td></tr>
+              <tr><td>Druse Vina (+ analytical site ranking)</td><td>38.3%</td><td>65.0%</td><td>83.3%</td><td>1.41 Å</td><td>65.6 s</td><td>6.3×</td></tr>
+              <tr><td>GA/ILS Default (300×300×3, Drusina)</td><td>36.7%</td><td>63.3%</td><td>75.0%</td><td>1.47 Å</td><td>90.0 s</td><td>4.6×</td></tr>
+              <tr><td>Druse Vina (raw energy, no rescoring)</td><td>25.0%</td><td>60.0%</td><td>65.0%</td><td>1.64 Å</td><td>65.7 s</td><td>6.3×</td></tr>
+              <tr><td>GA/ILS Fast + Hybrid Placement (Drusina)</td><td>33.3%</td><td>51.7%</td><td>71.7%</td><td>1.61 Å</td><td>52.8 s</td><td>7.9×</td></tr>
+              <tr><td>AutoDock Vina 1.2.7 (8 CPU, exh. 8, no prep)</td><td>25.0%</td><td>51.7%</td><td>68.3%</td><td>1.82 Å</td><td>414.7 s</td><td>1.0×</td></tr>
+            </tbody>
+          </table>
+          <p style="font-size:0.78rem; color:var(--muted); margin:0.85rem 0 0;">
+            <strong>CASF-2016 Docking Power (285 complexes, Top-1 &lt; 2 Å; Su et al., JCIM 2019):</strong>
+            Drusina <strong>94.0%</strong> (incl. native) / <strong>89.8%</strong> (decoys only) · GOLD ChemPLP 91.6% / 86.0% · AutoDock Vina 90.9% / 85.6%.
+            *Bundled PIGNet2 checkpoint was trained on PDBbind; Drusina is purely analytical.
+          </p>
+        </div>
+      </details>
+    </div>
+  </section>
+
+  <!-- Interactive Drusina Physics Explorer -->
+  <section class="section reveal" id="drusina">
+    <div class="container">
+      <div class="section-rule"></div>
+      <div class="section-header">
+        <div>
+          <div class="eyebrow">02 · Calibrated Physical Chemistry</div>
+          <div class="section-title-row">
+            <span class="section-icon" style="color:var(--amber); border-color:rgba(245,158,11,0.35); background:rgba(245,158,11,0.12);">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+            </span>
+            <h2>Why Drusina Beats Vina &amp; GOLD</h2>
+          </div>
+          <p class="section-lead">
+            Toggle between <strong>AutoDock Vina</strong> and <strong>Drusina</strong>, or click any interaction in the binding pocket below to inspect the calibrated physical chemistry running natively inside Metal.
+          </p>
+        </div>
+        <div class="seg-group" id="physics-mode-tabs">
+          <button class="seg-btn active" data-pmode="drusina">✦ Drusina (13 Calibrated Terms)</button>
+          <button class="seg-btn" data-pmode="vina">AutoDock Vina (5 Isotropic Terms)</button>
+        </div>
+      </div>
+
+      <div class="physics-layout">
+        <div class="pocket-svg-wrap">
+          <svg class="pocket-svg" viewBox="0 0 680 470" id="pocket-svg" role="img" aria-label="Interactive molecular pocket comparing Drusina and AutoDock Vina interactions">
+            <defs>
+              <radialGradient id="pocketGlow" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stop-color="#6366f1" stop-opacity="0.16"/>
+                <stop offset="100%" stop-color="#0a0f1d" stop-opacity="0"/>
+              </radialGradient>
+              <linearGradient id="ligBond" gradientUnits="userSpaceOnUse" x1="240" y1="190" x2="470" y2="320">
+                <stop offset="0%" stop-color="#f59e0b"/>
+                <stop offset="100%" stop-color="#fde047"/>
+              </linearGradient>
+            </defs>
+
+            <!-- Pocket cavity wall -->
+            <ellipse cx="340" cy="240" rx="285" ry="195" fill="url(#pocketGlow)"/>
+            <path d="M 85 170 C 80 65, 210 38, 345 45 C 495 52, 605 90, 600 220 C 595 365, 480 432, 330 426 C 175 420, 92 340, 85 170 Z"
+                  fill="none" stroke="#334155" stroke-width="2.5" stroke-dasharray="8 6"/>
+            <text x="340" y="30" text-anchor="middle" fill="#64748b" font-size="11" font-weight="600" letter-spacing="1.4">3D CONCAVE BINDING CAVITY · INTERACTIVE VIEW</text>
+
+            <!-- Central Stylized Drug Ligand (Golden) -->
+            <g id="ligand-core">
+              <!-- Benzene ring -->
+              <polygon points="290,220 320,202 350,220 350,254 320,272 290,254" fill="rgba(245,158,11,0.12)" stroke="#f59e0b" stroke-width="3"/>
+              <circle cx="320" cy="237" r="16" fill="none" stroke="#f59e0b" stroke-width="1.6" stroke-dasharray="4 3"/>
+              <!-- Linker + rotatable dihedral -->
+              <line x1="350" y1="220" x2="392" y2="205" stroke="url(#ligBond)" stroke-width="3.2"/>
+              <line x1="392" y1="205" x2="428" y2="232" stroke="url(#ligBond)" stroke-width="3.2"/>
+              <!-- Sulfonamide / Acceptor head -->
+              <line x1="290" y1="220" x2="246" y2="195" stroke="url(#ligBond)" stroke-width="3.2"/>
+              <!-- Halogen arm -->
+              <line x1="320" y1="272" x2="320" y2="312" stroke="url(#ligBond)" stroke-width="3.2"/>
+              <!-- Amine cationic tail -->
+              <line x1="428" y1="232" x2="466" y2="212" stroke="url(#ligBond)" stroke-width="3.2"/>
+
+              <!-- Ligand Key Atoms -->
+              <circle cx="246" cy="195" r="13" fill="#ef4444" stroke="#fecaca" stroke-width="1.8"/>
+              <text x="246" y="199" text-anchor="middle" fill="#fff" font-size="11" font-weight="700">O</text>
+
+              <circle cx="392" cy="205" r="12" fill="#3b82f6" stroke="#bfdbfe" stroke-width="1.8"/>
+              <text x="392" y="209" text-anchor="middle" fill="#fff" font-size="10" font-weight="700">NH</text>
+
+              <circle cx="466" cy="212" r="14" fill="#2563eb" stroke="#93c5fd" stroke-width="2"/>
+              <text x="466" y="216" text-anchor="middle" fill="#fff" font-size="10" font-weight="700">N⁺</text>
+
+              <circle cx="320" cy="312" r="13" fill="#10b981" stroke="#a7f3d0" stroke-width="1.8"/>
+              <text x="320" y="316" text-anchor="middle" fill="#064e3b" font-size="10" font-weight="800">Br</text>
+
+              <text x="320" y="241" text-anchor="middle" fill="#fde68a" font-size="9.5" font-weight="700">LIGAND</text>
+            </g>
+
+            <!-- 1. Baseline Vina Steric / Hydrophobic (always lit) -->
+            <g class="int-node" data-term="steric">
+              <circle cx="215" cy="296" r="30" fill="rgba(100,116,139,0.22)" stroke="#94a3b8" stroke-width="1.8"/>
+              <text x="215" y="294" text-anchor="middle" fill="#e2e8f0" font-size="10" font-weight="700">ILE / LEU</text>
+              <text x="215" y="307" text-anchor="middle" fill="#94a3b8" font-size="8.5">Hydrophobic</text>
+              <line x1="242" y1="282" x2="292" y2="254" stroke="#94a3b8" stroke-width="2" stroke-dasharray="4 4"/>
+            </g>
+
+            <!-- 2. Directional Buried H-Bond (Drusina enhanced) -->
+            <g class="int-node" data-term="hbond">
+              <rect x="348" y="88" width="118" height="36" rx="10" fill="rgba(56,189,248,0.16)" stroke="#38bdf8" stroke-width="2"/>
+              <text x="407" y="105" text-anchor="middle" fill="#e0f2fe" font-size="10.5" font-weight="700">Directional H-Bond</text>
+              <text x="407" y="118" text-anchor="middle" fill="#7dd3fc" font-size="8.5">cos²θ · Burial 1.95×</text>
+              <line x1="401" y1="124" x2="393" y2="192" stroke="#38bdf8" stroke-width="2.6" class="int-pulse"/>
+            </g>
+
+            <!-- 3. Salt Bridge (Drusina only) -->
+            <g class="int-node drusina-only" data-term="salt">
+              <rect x="505" y="160" width="112" height="40" rx="10" fill="rgba(245,158,11,0.16)" stroke="#f59e0b" stroke-width="2"/>
+              <text x="561" y="178" text-anchor="middle" fill="#fef3c7" font-size="10.5" font-weight="700">ASP107 COO⁻</text>
+              <text x="561" y="192" text-anchor="middle" fill="#fcd34d" font-size="8.5">Donald Salt Bridge</text>
+              <line x1="505" y1="186" x2="478" y2="206" stroke="#f59e0b" stroke-width="2.6" class="int-pulse"/>
+            </g>
+
+            <!-- 4. Metal Coordination (Drusina only) -->
+            <g class="int-node drusina-only" data-term="metal">
+              <circle cx="155" cy="145" r="30" fill="rgba(167,139,250,0.22)" stroke="#a78bfa" stroke-width="2.2"/>
+              <text x="155" y="143" text-anchor="middle" fill="#ede9fe" font-size="11.5" font-weight="800">Zn²⁺</text>
+              <text x="155" y="156" text-anchor="middle" fill="#c4b5fd" font-size="8">HIS₃ Masked</text>
+              <line x1="182" y1="160" x2="234" y2="188" stroke="#a78bfa" stroke-width="2.8" class="int-pulse"/>
+            </g>
+
+            <!-- 5. Pi-Pi & Amide-Pi (Drusina only) -->
+            <g class="int-node drusina-only" data-term="pipi">
+              <polygon points="212,92 236,78 260,92 260,118 236,132 212,118" fill="rgba(192,132,252,0.16)" stroke="#c084fc" stroke-width="2.2"/>
+              <text x="236" y="109" text-anchor="middle" fill="#f3e8ff" font-size="9.5" font-weight="700">TRP/PHE</text>
+              <text x="236" y="146" text-anchor="middle" fill="#d8b4fe" font-size="8.5">Togo π–π &amp; Amide–π</text>
+              <line x1="252" y1="128" x2="306" y2="216" stroke="#c084fc" stroke-width="2.4" class="int-pulse"/>
+            </g>
+
+            <!-- 6. Halogen / Chalcogen (Drusina only) -->
+            <g class="int-node drusina-only" data-term="halogen">
+              <rect x="255" y="368" width="130" height="38" rx="10" fill="rgba(16,185,129,0.16)" stroke="#10b981" stroke-width="2"/>
+              <text x="320" y="385" text-anchor="middle" fill="#d1fae5" font-size="10.5" font-weight="700">Backbone C=O</text>
+              <text x="320" y="398" text-anchor="middle" fill="#6ee7b7" font-size="8.5">σ-hole Halogen (165°)</text>
+              <line x1="320" y1="368" x2="320" y2="326" stroke="#10b981" stroke-width="2.6" class="int-pulse"/>
+            </g>
+
+            <!-- 7. Electrostatics & Desolvation (Drusina only) -->
+            <g class="int-node drusina-only" data-term="elec">
+              <rect x="468" y="305" width="136" height="40" rx="10" fill="rgba(99,102,241,0.18)" stroke="#818cf8" stroke-width="2"/>
+              <text x="536" y="323" text-anchor="middle" fill="#e0e7ff" font-size="10.5" font-weight="700">AMBER × MMFF94</text>
+              <text x="536" y="337" text-anchor="middle" fill="#a5b4fc" font-size="8.5">Coulomb + Desolvation</text>
+              <line x1="472" y1="305" x2="432" y2="244" stroke="#818cf8" stroke-width="2.2" class="int-pulse"/>
+            </g>
+
+            <!-- 8. Torsion Strain (Drusina only) -->
+            <g class="int-node drusina-only" data-term="torsion">
+              <circle cx="422" cy="264" r="14" fill="rgba(244,63,94,0.22)" stroke="#f43f5e" stroke-width="1.8"/>
+              <text x="422" y="268" text-anchor="middle" fill="#fecdd3" font-size="11" font-weight="700">φ</text>
+            </g>
+          </svg>
+          <div style="display:flex; justify-content:space-between; align-items:center; padding:0.4rem 0.5rem 0; font-size:0.78rem; color:var(--muted);">
+            <span id="pocket-status">Showing all calibrated Drusina interactions (click any node to inspect)</span>
+            <span style="color:var(--sky); font-family:var(--mono);">Metal Kernel: DrusinaKernels.metal</span>
+          </div>
+        </div>
+
+        <div class="physics-inspector">
+          <div class="term-pills" id="term-pills"></div>
+          <div class="term-detail" id="term-detail"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Ultra-Fast Receptor Preparation -->
+  <section class="section reveal" id="prep">
+    <div class="container">
+      <div class="section-rule"></div>
+      <div class="section-header">
+        <div>
+          <div class="eyebrow">03 · Sub-Half-Second Structure Preparation</div>
+          <div class="section-title-row">
+            <span class="section-icon" style="color:var(--sky); border-color:rgba(56,189,248,0.35); background:rgba(56,189,248,0.12);">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+            </span>
+            <h2>Complete Receptor Preparation in 0.18–0.45 s</h2>
+          </div>
+          <p class="section-lead">
+            Turn raw PDB or mmCIF crystal structures into fully protonated, charge-assigned, docking-ready receptors in <strong>under half a second on Apple Silicon</strong> — while modelling every structural and pH-dependent detail automatically.
+          </p>
+        </div>
+      </div>
+
+      <div class="wf-stage" style="margin-bottom:1rem;">
+        <div class="wf-frame" onclick="openLightbox('assets/prepare.png')">
+          <img src="assets/prepare.png" alt="Druse 1.0.0 Receptor Preparation of 3RZE at pH 7.4">
+          <span class="wf-caption-badge">3RZE · 1 loop rebuilt + 2,340 H at pH 7.4 in 0.45 s · Click to zoom</span>
+        </div>
+        <div class="wf-info">
+          <div>
+            <h3>Every Parameter Handled in One Pass</h3>
+            <p>Measured end-to-end on Apple M3: <strong>0.18 s</strong> on <code>1AZM</code> (Zn²⁺), <strong>0.20 s</strong> on <code>10GS</code> (6,695 atoms), and <strong>0.45 s</strong> on <code>3RZE</code> including a 7-residue loop rebuild.</p>
+            <ul class="wf-bullets">
+              <li><strong>Cleanup &amp; Metals:</strong> altlocs (occupancy/B-factor), remove/keep/pocket bridging waters, structural metal preservation (<code>Zn²⁺, Fe, Mg²⁺, Mn, Ca²⁺</code>).</li>
+              <li><strong>Repair &amp; Repacking:</strong> missing heavy atoms, loop modelling up to <strong>15 residues</strong>, <code>ACE/NME</code> caps, and GPU <strong>FASPR</strong> Dunbrack side-chain repacking.</li>
+              <li><strong>pH &amp; H-Bond Network:</strong> PROPKA3-style titration (pH <code>2.0–12.0</code>) + clique optimization of Asn/Gln flips, 6 His tautomer states &amp; polar H rotations.</li>
+              <li><strong>Charges &amp; Relaxation:</strong> GPU EEM, QEq (Klopman–Ohno), Gasteiger, RDKit templates or GFN2-xTB + restrained GPU L-BFGS relaxation.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Live GPU Optimization Simulator -->
+  <section class="section reveal" id="gpu-engine">
+    <div class="container">
+      <div class="section-rule"></div>
+      <div class="section-header">
+        <div>
+          <div class="eyebrow">04 · Apple Silicon &amp; Metal 3 Architecture</div>
+          <div class="section-title-row">
+            <span class="section-icon" style="color:var(--sky); border-color:rgba(56,189,248,0.35); background:rgba(56,189,248,0.12);">
+              <img src="assets/metal-logo.png" alt="Metal" style="width:22px;height:22px;border-radius:5px;">
+            </span>
+            <h2>How Druse Exploits Apple Metal 3</h2>
+          </div>
+          <p class="section-lead">
+            Compare <strong>Apple Metal 3 SIMD parallelism</strong> against classical multi-threaded CPU docking in real time. Watch 300 walkers across simultaneous restarts converge through analytical gradients and explicit-atom L-BFGS polish.
+          </p>
+        </div>
+      </div>
+
+      <div class="gpu-sim-card">
+        <div class="gpu-toolbar">
+          <div class="seg-group" id="sim-engine-tabs">
+            <button class="seg-btn active" data-engine="race">⚡ Live Race: 8-Core Metal GPU vs 8-Core CPU Vina</button>
+            <button class="seg-btn" data-engine="metal">8-Core Metal GPU Deep-Dive</button>
+            <button class="seg-btn" data-engine="cpu">8-Core CPU Vina</button>
+          </div>
+          <div class="gpu-controls">
+            <button class="btn btn-ghost" id="sim-play">⏸ Pause</button>
+            <button class="btn btn-ghost" id="sim-reset">↻ Restart Race</button>
+          </div>
+        </div>
+
+        <div class="sim-stage-bar" id="sim-stages">
+          <div class="sim-stage active"><strong>1. Grid Maps</strong>3D cached affinity grids</div>
+          <div class="sim-stage"><strong>2. GPU Swarm</strong>Parallel GA / REMC</div>
+          <div class="sim-stage"><strong>3. Analytical LS</strong>SIMD gradient descent</div>
+          <div class="sim-stage"><strong>4. Explicit Rerank</strong>Full Drusina L-BFGS</div>
+          <div class="sim-stage"><strong>5. Pocket Relax</strong>Compensated Metal L-BFGS</div>
+        </div>
+
+        <div class="sim-body">
+          <canvas id="gpu-canvas" width="960" height="440"></canvas>
+          <div class="sim-telemetry">
+            <div class="tele-row">
+              <div class="tele-label">Hardware Comparison (Same Chip)</div>
+              <div class="tele-val" id="tele-walkers">8 GPU vs 8 CPU</div>
+              <div class="tele-sub" id="tele-walkers-sub">8 Metal GPU cores (900 poses) vs 8 CPU cores</div>
+            </div>
+            <div class="tele-row">
+              <div class="tele-label">Best Drusina Score</div>
+              <div class="tele-val" id="tele-energy">-11.41 kcal/mol</div>
+              <div class="tele-sub" id="tele-grad-sub">Analytical SIMD gradients (~28× fewer evals)</div>
+            </div>
+            <div class="tele-row">
+              <div class="tele-label">Top-1 Pose RMSD</div>
+              <div class="tele-val" id="tele-rmsd">0.78 Å</div>
+              <div class="tele-sub" id="tele-rmsd-sub">Native binding basin locked</div>
+            </div>
+            <div class="tele-row">
+              <div class="tele-label">Wall-Clock Race Timer</div>
+              <div class="tele-val" id="tele-time">1.22 s</div>
+              <div class="tele-sub" id="tele-speed-sub">Metal finishes 3.2×–14.8× ahead of 8-CPU Vina</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="gpu-cards">
+        <div class="feature-card spotlight-card">
+          <span class="stat-tag">~28× fewer evals</span>
+          <h3>Analytical SIMD Gradients</h3>
+          <p>Cooperative SIMD threadgroups compute exact translation, rotation and Blondel–Karplus dihedral gradients in one pass — no finite differences.</p>
+        </div>
+        <div class="feature-card spotlight-card">
+          <span class="stat-tag">37–45× vs OpenMM</span>
+          <h3>Compensated Metal L-BFGS</h3>
+          <p>Post-docking pocket relaxation runs entirely on Metal with FP32 + rounding-residual arithmetic, agreeing with OpenMM FP64 to &lt; 10⁻⁵ kcal/mol.</p>
+        </div>
+        <div class="feature-card spotlight-card">
+          <span class="stat-tag">Zero grid rebuilds</span>
+          <h3>Multi-Conformer Grid Cache</h3>
+          <p>Precomputed 3D Drusina &amp; Vina affinity maps stay resident in unified Apple Silicon memory across ring conformers and screening libraries.</p>
+        </div>
+        <div class="feature-card spotlight-card">
+          <span class="stat-tag">0.37 s / complex</span>
+          <h3>Hand-Written ML Kernels</h3>
+          <p>DrusML1, PIGNet2 and pKa GNN execute as bespoke tiled Metal compute shaders — zero CoreML dispatch overhead or CPU copies.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Interface & Doxepin 3RZE Showcase -->
+  <section class="section reveal" id="workflow">
+    <div class="container">
+      <div class="section-rule"></div>
+      <div class="section-header">
+        <div>
+          <div class="eyebrow">05 · Native macOS Interface &amp; 3D Renders</div>
+          <div class="section-title-row">
+            <span class="section-icon" style="color:var(--violet); border-color:rgba(167,139,250,0.35); background:rgba(167,139,250,0.12);">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+            </span>
+            <h2>Complete Drug-Design Suite · Real 3D &amp; macOS UI</h2>
+          </div>
+          <p class="section-lead">
+            Explore the native SwiftUI workflow and live Metal renders of <strong>Doxepin</strong> docked in the Human Histamine H1 Receptor (<strong>PDB 3RZE</strong>). Click any image to inspect full-resolution.
+          </p>
+        </div>
+      </div>
+
+      <div class="workflow-tabs" id="wf-tabs"></div>
+
+      <div class="wf-stage">
+        <div class="wf-frame" id="wf-frame" title="Click to expand">
+          <img id="wf-img" src="assets/doxepin_docking.png" alt="Druse screenshot">
+          <span class="wf-caption-badge" id="wf-badge">Click to zoom</span>
+        </div>
+        <div class="wf-info">
+          <div>
+            <h3 id="wf-title"></h3>
+            <p id="wf-desc"></p>
+            <ul class="wf-bullets" id="wf-bullets"></ul>
+          </div>
+          <div style="display:flex; gap:0.6rem; flex-wrap:wrap;" id="wf-extra-btns"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- QSAR Studio (cchem 1600+ Descriptors) -->
+  <section class="section reveal" id="qsar">
+    <div class="container">
+      <div class="section-rule"></div>
+      <div class="section-header">
+        <div>
+          <div class="eyebrow">06 · Native Cheminformatics &amp; Machine Learning</div>
+          <div class="section-title-row">
+            <span class="section-icon" style="color:var(--sky); border-color:rgba(56,189,248,0.35); background:rgba(56,189,248,0.12);">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+            </span>
+            <h2>QSAR Studio · 3,824 Native <code>cchem</code> Descriptors &amp; Zero-Leakage Auto-QSAR</h2>
+          </div>
+          <p class="section-lead">
+            Accessible from the Studio rail or macOS menu bar (<strong>QSAR ▸ Open QSAR Studio</strong>, <code>⌥⌘Q</code>) and headlessly via DruseScript. Powered by vendored C11/NEON <a href="https://github.com/Vitruves/cchem" target="_blank" rel="noopener" style="color:var(--sky); text-decoration:underline;"><code>cchem</code> ↗</a> descriptors (<strong>3,824</strong> 2D/pH/solvation/tensor descriptors + WaveFP, Autocorr2D &amp; PharmFP/FCFP4), Morgan ECFP4/6 + MACCS fingerprints, zero-leakage <strong>Auto-QSAR</strong>, and six native C++20 / Metal GPU engines — zero Python or TBB runtime required.
+          </p>
+        </div>
+      </div>
+
+      <div class="bench-grid">
+        <div class="panel">
+          <div class="panel-head" style="margin-bottom:0.75rem;">
+            <div>
+              <h3 class="panel-title">Interactive QSAR Parity &amp; Applicability Domain Plot</h3>
+              <div class="panel-sub">MoleculeNet ESOL (1,117 compounds · Murcko scaffold split · 1,630 <code>cchem</code> descriptors) — switch between all 6 built-in models</div>
+            </div>
+          </div>
+          <div class="seg-group" id="qsar-model-tabs" style="margin-bottom:0.85rem;">
+            <button class="seg-btn active" data-qmodel="xgb">XGB-GPU</button>
+            <button class="seg-btn" data-qmodel="gbdt">GBDT</button>
+            <button class="seg-btn" data-qmodel="rf">Random Forest</button>
+            <button class="seg-btn" data-qmodel="ridge">Ridge</button>
+            <button class="seg-btn" data-qmodel="enet">ElasticNet</button>
+            <button class="seg-btn" data-qmodel="pls">PLS</button>
+          </div>
+          <div id="qsar-scatter-wrap" style="position:relative; border-radius:12px; background:#070c17; border:1px solid var(--border); padding:0.5rem;">
+            <svg id="qsar-scatter-svg" viewBox="0 0 540 310" style="width:100%; height:auto; display:block;" role="img" aria-label="Predicted vs Measured ESOL solubility parity plot with 5-NN Applicability Domain"></svg>
+          </div>
+          <div id="qsar-metrics-strip" style="display:grid; grid-template-columns:repeat(5, 1fr); gap:0.5rem; margin-top:0.75rem;"></div>
+          <div class="legend-inline" style="margin-top:0.7rem;">
+            <span><span class="legend-dot" style="background:var(--emerald)"></span>In Domain (5-NN AD)</span>
+            <span><span class="legend-dot" style="background:var(--amber)"></span>Borderline AD</span>
+            <span><span class="legend-dot" style="background:var(--coral)"></span>Out of Domain</span>
+            <span><span class="legend-dot" style="background:rgba(99,102,241,0.45)"></span>±1.0 logS band</span>
+          </div>
+        </div>
+
+        <div class="panel" style="display:flex; flex-direction:column; justify-content:space-between; gap:1rem;">
+          <div>
+            <div class="panel-head" style="margin-bottom:0.75rem;">
+              <div>
+                <h3 class="panel-title">Descriptor Throughput: <code>cchem</code> vs RDKit, Mordred &amp; PaDEL</h3>
+                <div class="panel-sub">5,000-molecule batch on Apple Silicon · log₁₀ scale for 1,000×–2,000× span</div>
+              </div>
+            </div>
+            <div class="bar-chart" id="desc-speed-chart"></div>
+            <p style="font-size:0.74rem; color:var(--muted); margin:0.65rem 0 0;">
+              <code>cchem</code> reaches <strong>30,234 mol/s</strong> at 10k molecules (C11 + SIMD + pthreads) and includes built-in <code>ccLogD7.4</code> and 6 Abraham <code>MLFER</code> solvation descriptors. Across our 5,300-molecule bioactivity benchmark (EGFR + BACE-1 + BBBP + ESOL), <code>cchem</code> finished in <strong>12.7 s</strong> vs 23.6 s (RDKit 2D), 178.8 s (Mordred), and 764.3 s (PaDEL Java 8).
+            </p>
+          </div>
+
+          <div style="display:grid; gap:0.55rem; border-top:1px solid var(--border); padding-top:0.85rem;">
+            <div style="font-size:0.75rem; font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:var(--sky);">Built-in Fetchers &amp; Streaming Importer</div>
+            <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:0.5rem;">
+              <div style="padding:0.65rem 0.72rem; border-radius:10px; background:rgba(15,23,42,0.82); border:1px solid var(--border);">
+                <div style="font-size:0.74rem; font-weight:700; color:#34d399;">ChEMBL API</div>
+                <div style="font-size:0.71rem; color:var(--muted); margin-top:0.15rem;">Target pChEMBL (IC50, Ki, Kd, EC50)</div>
+              </div>
+              <div style="padding:0.65rem 0.72rem; border-radius:10px; background:rgba(15,23,42,0.82); border:1px solid var(--border);">
+                <div style="font-size:0.74rem; font-weight:700; color:#38bdf8;">Wiki &amp; MolNet</div>
+                <div style="font-size:0.71rem; color:var(--muted); margin-top:0.15rem;">Chembox, ESOL, FreeSolv, Lipo, BACE</div>
+              </div>
+              <div style="padding:0.65rem 0.72rem; border-radius:10px; background:rgba(15,23,42,0.82); border:1px solid var(--border);">
+                <div style="font-size:0.74rem; font-weight:700; color:#a78bfa;">2 MB Streaming</div>
+                <div style="font-size:0.71rem; color:var(--muted); margin-top:0.15rem;">SDF, SMI, TSV, CSV parallel import</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Measured Zero-Leakage Multi-Dataset ROC Curves (Murcko Scaffold Split) -->
+      <div class="bench-grid" style="margin-top:1.05rem;">
+        <div class="panel">
+          <div class="panel-head" style="margin-bottom:0.65rem;">
+            <div>
+              <h3 class="panel-title">Measured Zero-Leakage ROC Curves · 6 Experimental Endpoints</h3>
+              <div class="panel-sub">Strict Murcko scaffold split · strictly in-fold feature selection · zero target-leaking physicochemical descriptors</div>
+            </div>
+          </div>
+          <div class="seg-group" id="roc-dataset-tabs" style="margin-bottom:0.75rem; flex-wrap:wrap;">
+            <button class="seg-btn active" data-roc="all">All 6 Endpoints</button>
+            <button class="seg-btn" data-roc="jak2">JAK2 · 0.914</button>
+            <button class="seg-btn" data-roc="egfr">EGFR · 0.911</button>
+            <button class="seg-btn" data-roc="bbbp">BBBP · 0.908</button>
+            <button class="seg-btn" data-roc="thrombin">Thrombin · 0.889</button>
+            <button class="seg-btn" data-roc="herg">hERG · 0.852</button>
+            <button class="seg-btn" data-roc="bace">BACE-1 · 0.841</button>
+          </div>
+          <div style="position:relative; border-radius:12px; background:#070c17; border:1px solid var(--border); padding:0.5rem;">
+            <svg id="roc-svg" viewBox="0 0 540 330" style="width:100%; height:auto; display:block;" role="img" aria-label="Zero-leakage Murcko-scaffold ROC curves across 6 biological and ADME datasets"></svg>
+          </div>
+          <div class="legend-inline" id="roc-legend" style="margin-top:0.7rem;"></div>
+        </div>
+
+        <div class="panel" style="display:flex; flex-direction:column; gap:1rem;">
+          <div>
+            <div class="panel-head" style="margin-bottom:0.75rem;">
+              <div>
+                <h3 class="panel-title" id="roc-panel-title">Zero-Leakage Classification Metrics</h3>
+                <div class="panel-sub" id="roc-panel-sub">Every held-out test compound carries a Murcko scaffold never seen during training</div>
+              </div>
+            </div>
+            <div id="roc-metrics-strip" style="display:grid; grid-template-columns:repeat(2, 1fr); gap:0.5rem;"></div>
+          </div>
+
+          <div style="display:grid; gap:0.55rem; border-top:1px solid var(--border); padding-top:0.85rem;">
+            <div style="font-size:0.75rem; font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:var(--sky);">Zero Descriptor-Leakage Protocol</div>
+            <p style="margin:0; font-size:0.79rem; color:var(--muted); line-height:1.6;">
+              Every curve above is swept directly from Druse's exported predictions on experimental biological or ADME binary endpoints — never predicted physicochemical proxies. Auto-QSAR evaluates orthogonal <code>cchem</code> (3,824 desc), WaveFP, Autocorr2D, PharmFP/FCFP4, Morgan ECFP4 &amp; MACCS blocks strictly inside 5-fold Murcko-scaffold CV on Metal GPU, reaching <strong>0.914 Test ROC-AUC on ChEMBL JAK2</strong>, <strong>0.911 on EGFR</strong>, and <strong>0.908 on BBBP in just 2.65 s</strong>.
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <div class="gpu-cards" style="margin-top:1.25rem;">
+        <div class="feature-card spotlight-card">
+          <span class="stat-tag">1,630 desc + ECFP</span>
+          <h3>Pure C11 cchem + Fingerprints</h3>
+          <p>Abraham MLFER solvation, WCLogP, ccLogD74, CLogS, VSA, BCUT, E-State, CPSA, MQN, PEOE charges &amp; Murcko scaffolds — plus optional Morgan ECFP4/ECFP6 &amp; MACCS 166 keys.</p>
+        </div>
+        <div class="feature-card spotlight-card">
+          <span class="stat-tag">Metal GPU v3</span>
+          <h3>XGBoost / LightGBM / CatBoost</h3>
+          <p>Zero-copy unified-memory Metal 3 histogram boosting: 3× Hybrid Ensemble, Leaf-wise, Oblivious Trees, Extra-Trees, DART, Linear Leaves, GOSS, EFB &amp; Pseudo-Huber — plus Ridge, ElasticNet, PLS, RF &amp; GBDT.</p>
+        </div>
+        <div class="feature-card spotlight-card">
+          <span class="stat-tag">Zero data leakage</span>
+          <h3>Scaffold Split &amp; 5-NN AD</h3>
+          <p>In-fold preprocessing, Murcko scaffold CV, native NaN routing, automatic ROC-AUC with Youden threshold calibration and standardized 5-NN Applicability Domain plots.</p>
+        </div>
+        <div class="feature-card spotlight-card">
+          <span class="stat-tag">.druseqs.json</span>
+          <h3>End-to-End Ligand DB Sync</h3>
+          <p>Save trained models, score custom SMILES or your entire Ligand Database with uncertainty &amp; AD badges, and write predictions directly back into docking tables.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Drusio AI Assistant -->
+  <section class="section reveal" id="drusio">
+    <div class="container">
+      <div class="section-rule"></div>
+      <div class="section-header">
+        <div>
+          <div class="eyebrow">07 · On-Device Apple Silicon MLX &amp; Cloud AI</div>
+          <div class="section-title-row">
+            <span class="section-icon" style="color:var(--indigo); border-color:rgba(99,102,241,0.35); background:rgba(99,102,241,0.12);">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 2l2.4 6.6L21 11l-6.6 2.4L12 20l-2.4-6.6L3 11l6.6-2.4L12 2z"/></svg>
+            </span>
+            <h2>Meet Drusio — Built-In Computational Chemistry AI</h2>
+          </div>
+          <p class="section-lead">
+            Ask questions in natural language, generate <strong>parser-verified DruseScript pipelines</strong> with one-click execution, and diagnose docked poses (BUPA, energy hotspots, ΔSASA &amp; 3D exit vectors) — offline on Apple Silicon MLX or supercharged for free via OpenRouter.
+          </p>
+        </div>
+      </div>
+
+      <div class="wf-stage">
+        <div class="wf-frame" onclick="openLightbox('assets/drusio.png')">
+          <img src="assets/drusio.png" alt="Drusio AI Assistant generating a parser-verified DruseScript workflow">
+          <span class="wf-caption-badge">Drusio · Verified DruseScript + Run in Terminal · Click to zoom</span>
+        </div>
+        <div class="wf-info">
+          <div>
+            <h3>Local MLX Offline · Free OpenRouter Failover</h3>
+            <p>Drusio pairs a floating 3D crystal mascot (<code>⇧⌘A</code>) with local <code>LFM2.5-ColBERT-350M</code> RAG indexing across every Druse documentation sheet.</p>
+            <ul class="wf-bullets">
+              <li><strong>100% Local &amp; Private by Default:</strong> Hardware-adaptive Apple Silicon MLX models with XGrammar JSON constrained decoding.</li>
+              <li><strong>Free Cloud Supercharge:</strong> Connect a free OpenRouter key (<code>$0</code> <code>:free</code> models verified live at launch) with automatic failover and seamless offline fallback to MLX.</li>
+              <li><strong>Parser-Verified Scripts:</strong> Every generated DruseScript is checked against Druse's real command registry before you click <strong>Run in Terminal</strong>.</li>
+              <li><strong>AI Pose Diagnosis:</strong> Sends per-residue energy breakdowns, BUPA, ΔSASA complementarity &amp; open 3D exit vectors to propose targeted <code>leadopt</code> edits.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- DruseScript CLI -->
+  <section class="section reveal" id="cli">
+    <div class="container">
+      <div class="section-rule"></div>
+      <div class="section-header">
+        <div>
+          <div class="eyebrow">08 · Reproducible CLI, REPL &amp; Pipelines</div>
+          <div class="section-title-row">
+            <span class="section-icon" style="color:var(--emerald); border-color:rgba(16,185,129,0.35); background:rgba(16,185,129,0.12);">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            </span>
+            <h2>DruseScript, Interactive REPL &amp; Headless CLI</h2>
+          </div>
+          <p class="section-lead">
+            Install <code>druse</code> and shell completions in one command, then work interactively in the built-in terminal or shell REPL — or automate headless pipelines with offscreen Metal renders.
+          </p>
+        </div>
+        <div class="seg-group" id="cli-tabs">
+          <button class="seg-btn active" data-cli="install">Install CLI</button>
+          <button class="seg-btn" data-cli="repl">Interactive REPL</button>
+          <button class="seg-btn" data-cli="drusina">Drusina One-Liner</button>
+          <button class="seg-btn" data-cli="qsar">QSAR Studio</button>
+          <button class="seg-btn" data-cli="snapshot">3D Snapshot</button>
+          <button class="seg-btn" data-cli="screen">Screening</button>
+        </div>
+      </div>
+
+      <div class="cli-layout">
+        <div class="terminal">
+          <div class="term-bar">
+            <div class="dots"><span></span><span></span><span></span></div>
+            <span style="font-family:var(--mono); font-size:0.76rem; color:var(--muted);" id="cli-filename">dock_3rze.druse</span>
+            <button class="copy-mini" id="cli-copy">Copy</button>
+          </div>
+          <pre class="term-code" id="cli-code"></pre>
+        </div>
+        <div class="wf-frame" onclick="openLightbox('assets/console.png')">
+          <img src="assets/console.png" alt="Built-in DruseScript terminal inside Druse macOS app">
+          <span class="wf-caption-badge">Built-in DruseScript Terminal · Click to zoom</span>
+        </div>
+      </div>
+      <details class="bench-details" style="margin-top:1.4rem;">
+        <summary>Scientific References (Drusina Calibration, Preparation &amp; Benchmarks)</summary>
+        <div class="table-wrap" style="font-size:0.82rem; color:var(--muted); line-height:1.7;">
+          <ul style="margin:0.4rem 0 0; padding-left:1.2rem;">
+            <li><strong style="color:var(--text);">Vina &amp; Vinardo:</strong> Trott &amp; Olson, <em>J. Comput. Chem.</em> 2010, 31, 455–461 · Quiroga &amp; Villarreal, <em>PLoS ONE</em> 2016, 11, e0155183.</li>
+            <li><strong style="color:var(--text);">Interaction Geometry, Halogens &amp; Desolvation:</strong> Bissantz, Kuhn &amp; Stahl, <em>J. Med. Chem.</em> 2010, 53, 5061–5084 · Williams et al., <em>Chem. Soc. Rev.</em> 2013, 42, 6506–6537 · Labute, <em>J. Chem. Inf. Model.</em> 2018, 58, 121–139.</li>
+            <li><strong style="color:var(--text);">Directional H-Bonds &amp; Metal Coordination:</strong> Verdonk et al., <em>Proteins</em> 2003, 52, 609–623 (GOLD / ChemScore) · Korb et al., <em>J. Chem. Inf. Model.</em> 2009, 49, 84–96 (ChemPLP) · Santos-Martins et al., <em>J. Chem. Inf. Model.</em> 2014, 54, 2371–2379 (AutoDock4Zn).</li>
+            <li><strong style="color:var(--text);">Salt Bridges, Amide–π &amp; Heteroarene π–π:</strong> Donald, Kulp &amp; DeGrado, <em>Proteins</em> 2011, 79, 898–915 · Harder et al., <em>J. Med. Chem.</em> 2013, 56, 9805–9813 · Togo et al., <em>J. Med. Chem.</em> 2023, 66, 13443–13455.</li>
+            <li><strong style="color:var(--text);">Receptor Prep, Dihedrals, QM, Neural &amp; Benchmarks:</strong> Olsson et al., <em>J. Chem. Theory Comput.</em> 2011, 7, 525–537 (PROPKA3) · Huang et al., <em>Bioinformatics</em> 2020, 36, 3758–3765 (FASPR) · Blondel &amp; Karplus, <em>J. Comput. Chem.</em> 1996, 17, 1132–1141 · Bannwarth et al., <em>J. Chem. Theory Comput.</em> 2019, 15, 1652–1671 (GFN2-xTB) · Moon et al., <em>Chem. Sci.</em> 2022, 13, 3661–3673 (PIGNet2) · Su et al., <em>J. Chem. Inf. Model.</em> 2019, 59, 895–913 (CASF-2016).</li>
+          </ul>
+        </div>
+      </details>
+
+      <div class="cta-banner">
+        <div style="display:flex; align-items:center; gap:1rem;">
+          <img src="assets/druse-logo.png" alt="Druse" style="width:48px;height:48px;border-radius:12px;">
+          <div>
+            <h2>Ready to dock faster on Apple Silicon?</h2>
+            <p>Download Druse 1.0.0 — signed &amp; notarized, Apache 2.0 open source, or run <code>brew install --cask vitruves/druse/druse</code>.</p>
+          </div>
+        </div>
+        <div style="display:flex; gap:0.7rem; flex-wrap:wrap;">
+          <a class="btn btn-primary btn-lg" href="https://github.com/Vitruves/Druse/releases/download/1.0.0/Druse-1.0.0.dmg">⬇ Download Druse 1.0.0</a>
+          <a class="btn btn-ghost btn-lg" href="https://github.com/Vitruves/Druse" target="_blank" rel="noopener">View on GitHub ↗</a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Footer -->
+  <footer>
+    <div class="container footer-inner">
+      <div style="display:flex; align-items:center; gap:0.85rem;">
+        <img src="assets/druse-logo.png" alt="Druse" style="width:32px;height:32px;border-radius:7px;">
+        <img src="assets/metal-logo.png" alt="Metal" style="width:28px;height:28px;border-radius:6px;">
+        <div>
+          <strong style="color:var(--text);">Druse 1.0.0</strong>
+          <div style="font-size:0.78rem;">Apache License 2.0 · Copyright © 2026 Johan H.G. Natter</div>
+        </div>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/Vitruves/Druse/releases/download/1.0.0/Druse-1.0.0.dmg">Download DMG</a>
+        <a href="https://github.com/Vitruves/homebrew-druse" target="_blank" rel="noopener">Homebrew Tap ↗</a>
+        <a href="https://github.com/Vitruves/Druse" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/Vitruves/Druse/blob/main/Docs/Installation.md" target="_blank" rel="noopener">Installation Docs</a>
+        <a href="https://github.com/Vitruves/Druse/blob/main/Docs/Scoring.md" target="_blank" rel="noopener">Scoring Reference</a>
+        <a href="https://github.com/Vitruves/Druse/blob/main/Docs/QSAR.md" target="_blank" rel="noopener">QSAR Studio</a>
+        <a href="https://github.com/Vitruves/cchem" target="_blank" rel="noopener">cchem ↗</a>
+        <a href="https://github.com/Vitruves/Druse/blob/main/Docs/DruseScript.md" target="_blank" rel="noopener">DruseScript</a>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Lightbox Modal -->
+  <div class="lightbox" id="lightbox" onclick="this.classList.remove('open')">
+    <img id="lightbox-img" src="" alt="Full resolution preview">
+  </div>
+
+  <script src="data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

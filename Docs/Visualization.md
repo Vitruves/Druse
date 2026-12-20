@@ -2,7 +2,7 @@
 
 The 3D viewport: a Metal renderer with impostor geometry, representation and colour modes, molecular surfaces, interaction overlays, picking, camera control and offscreen snapshots.
 
-![The Druse viewport](../img/visualization.png)
+![Doxepin inside the clipped hydrophobicity surface of 3RZE](../img/doxepin_surface.png)
 
 ## The renderer
 
@@ -79,6 +79,8 @@ view ligand carbon-color=default
 
 Lighting is either uniform (flat, the default) or directional, toggled with `view lighting=directional` or the canvas sun button.
 
+**Depth cueing** (on by default) dims geometry behind the view centre, so the far side of the scene recedes and a pocket reads as a volume. It only scales brightness: far atoms keep their hue and stay opaque, they do not wash out into the background. It starts at the depth of the point the camera looks at, which keeps whatever you are looking at at full brightness, and reaches its full strength (25 % darker) at the far side of the scene, or of the clipping slab when clipping is on; close up it completes within one camera distance instead, never over less than 8 Å. Atoms, bonds, ribbons and surfaces are cued; interaction lines, constraint indicators and the grid box are overlays and keep their colour. Turn it off with `view depth-cue=off` or the canvas Depth Cueing button when colours must be read exactly, for example on an ESP surface.
+
 ## Molecular surfaces
 
 `Renderer/SurfaceGenerator.swift` drives `Metal/SurfaceCompute.metal`: it samples a scalar field on a grid padded 6 Å around the bounding box, then runs marching cubes on the GPU (`marchingCubesCount` + `marchingCubesEmit`, with `marchingCubesSinglePass` as a fallback) to emit a vertex and index buffer the renderer draws directly. Generation runs off the main actor, so large proteins do not freeze the UI; `workspace.isGeneratingSurface` reports progress and the console waits on it.
@@ -114,7 +116,7 @@ The surface is computed on the protein, so `view surface on` fails with no prote
 
 ## Overlays
 
-**Interaction lines.** `updateInteractionLines` builds one line per `MolecularInteraction` of the displayed pose, from the ligand atom to the protein atom, coloured by interaction type and dashed (dash length 0.15). `view interactions on` requires a pose to be shown first (`pose show <n>`); `view interactions off` clears them.
+**Interaction lines.** `updateInteractionLines` builds one line per `MolecularInteraction` of the displayed pose, from the ligand atom to the protein atom, coloured by interaction type and dashed in 0.15 Å dashes: a whole number of dashes is fitted to each line so it starts and ends on one, and dashes are the same size on short and long contacts. `view interactions on` requires a pose to be shown first (`pose show <n>`); `view interactions off` clears them.
 
 **Pharmacophore constraint indicators.** Enabled constraints are drawn through the same pipeline from the source atom to each target position, solid for hard constraints and dashed for soft ones, coloured by the constraint's interaction type.
 
@@ -173,7 +175,11 @@ center ligand
 | Double-click | Focus the picked atom |
 | Right-click | Context menu |
 
-`fitToSphere` places the camera at `radius / sin(fov/2) × 1.2`, never closer than 2 Å, and resets the orientation. `reset()` returns to the identity orientation, origin target and distance 15. Zooming clamps the distance at 0.5 Å.
+`fitToSphere` places the camera at `radius / sin(fov/2) × 1.2`, never closer than 2 Å, and resets the orientation unless asked to keep it. Zooming clamps the distance at 0.5 Å.
+
+Framing requested on a scene that is already on screen is a flight: orientation, target and distance ease together over 0.4 s (the zoom geometrically, so it advances evenly on screen), timed on the wall clock so it lasts the same at 60 and 120 Hz. That covers the fit and centre buttons, `view fit`, `view reset`, focusing a pocket, centring on a selection, and the end of a docking run, which flies to the best pose without turning the view. Grabbing the view, scrolling, or any scripted camera change ends a flight where it is; `view rotate` and `view zoom` first jump to the end of a flight in progress, so `view fit pocket; view rotate y=90` turns from the fitted view. Content that was just loaded is framed at once, and so is everything in headless runs, in Fast Mode and with Reduce Motion on.
+
+**Transitions.** The viewport draws on demand, so nothing animates at rest; a few changes are eased and ask for frames only while they run. A ribbon or a surface fades in over a quarter of a second from the first frame that shows it, and the highlight of a selection flashes brighter for half a second when the selection changes. Offscreen snapshots always render the settled scene. All of them are skipped with Reduce Motion on.
 
 The console camera verbs are GUI-only, since they need a live viewport:
 
@@ -214,13 +220,13 @@ The viewport overlays live in `Views/CanvasOverlays.swift`:
   1. *Representation* — the four render modes (⌃⌘1–4).
   2. *Visibility* — Hydrogens (⌃⌘H, disabled when the protein has none), Side Chains (ribbon mode only, with a radio-group popover), Surface, Probe Radius (needs a visible surface; popover with the probe slider, the four presets and the grid picker).
   3. *Colour* — Surface Coloring (needs a visible surface) and Color Scheme, both radio-group popovers.
-  4. *Lighting & view* — Lighting, and Clipping with a disclosure popover for thickness and offset.
+  4. *Lighting & view* — Lighting, Depth Cueing, and Clipping with a disclosure popover for thickness and offset.
 
-  When the canvas is too narrow, group 4 and the opacity button collapse into a single "…" button that opens a combined *View Options* panel with directional lighting, Z-slab clipping, the clipping sliders, the probe controls and the opacity sliders.
+  When the canvas is too narrow, group 4 and the opacity button collapse into a single "…" button that opens a combined *View Options* panel with directional lighting, depth cueing, Z-slab clipping, the clipping sliders, the probe controls and the opacity sliders.
 - **Bottom — docking HUD**, shown directly above the display toolbar while a run is in progress. It carries no Stop button of its own; Stop lives in the toolbar activity capsule.
 - **Bottom-left — legends.** The surface legend when a non-uniform surface colouring is visible, and the interaction legend during the Docking, Results and Lead Opt steps when the shown pose has interactions. They sit on their own row above the HUD so they never cover it, and use an opaque background rather than glass, which would smear the atoms behind them.
 
-`view status` prints the whole display state as a table: mode, ligand mode, protein and ligand visibility, hydrogens, lighting, scheme, per-chain colours and hidden chains, ligand carbon colour, side chains, surface state with opacity/probe/grid, background opacity, clipping, and grid line width and colour.
+`view status` prints the whole display state as a table: mode, ligand mode, protein and ligand visibility, hydrogens, lighting, depth cueing, scheme, per-chain colours and hidden chains, ligand carbon colour, side chains, surface state with opacity/probe/grid, background opacity, clipping, and grid line width and colour.
 
 ## Keyboard shortcuts
 

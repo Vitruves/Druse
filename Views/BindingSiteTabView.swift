@@ -10,7 +10,7 @@ struct BindingSiteTabView: View {
     @Environment(AppViewModel.self) private var viewModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// True while a detection task started from this panel is running.
-    @State private var isDetecting = false
+    private var isDetecting: Bool { viewModel.pocketDetectionTask != nil }
     /// Manual centre / size sliders; remembered, collapsed by default (the pocket sets them).
     @AppStorage("site.gridManualExpanded") private var gridManualExpanded = false
 
@@ -52,18 +52,18 @@ struct BindingSiteTabView: View {
                 detectAutoButton(prominent: !hasPockets)
 
                 PanelLabeledDivider(title: "Or define it from")
-                PanelChoiceGrid(columns: 3) {
-                    PanelChoiceButton(
-                        title: "ML Model", isSelected: false,
+                PanelButtonGrid(columns: 3) {
+                    PanelSecondaryButton(
+                        title: "ML Model",
                         isDisabled: !viewModel.pocketDetectorML.isAvailable || isDetecting,
                         help: viewModel.pocketDetectorML.isAvailable
                             ? "ML-only pocket detection (GNN)"
                             : "The ML pocket model is not loaded"
-                    ) { track(viewModel.detectPocketsML()) }
+                    ) { viewModel.detectPocketsML() }
                     .accessibilityIdentifier(AccessibilityID.dockDetectML)
 
-                    PanelChoiceButton(
-                        title: "Ligand", isSelected: false,
+                    PanelSecondaryButton(
+                        title: "Ligand",
                         isDisabled: viewModel.molecules.ligand == nil,
                         help: viewModel.molecules.ligand == nil
                             ? "Load a ligand to define the pocket around it"
@@ -71,8 +71,8 @@ struct BindingSiteTabView: View {
                     ) { detectFromLigand() }
                     .accessibilityIdentifier(AccessibilityID.dockDetectLigand)
 
-                    PanelChoiceButton(
-                        title: "Selection", isSelected: false,
+                    PanelSecondaryButton(
+                        title: "Selection",
                         isDisabled: viewModel.workspace.selectedResidueIndices.isEmpty,
                         help: viewModel.workspace.selectedResidueIndices.isEmpty
                             ? "Select residues in the viewport or Sequence view first"
@@ -129,7 +129,7 @@ struct BindingSiteTabView: View {
                     }
                 }
                 Divider()
-                selectedPocketSummary
+                focusControls
             }
         }
     }
@@ -195,16 +195,11 @@ struct BindingSiteTabView: View {
         .accessibilityElement(children: .contain)
     }
 
+    /// The selected pocket's volume, buriedness and residue count already show on its row above.
     @ViewBuilder
-    private var selectedPocketSummary: some View {
+    private var focusControls: some View {
         let selected = viewModel.docking.selectedPocket
-        if let pocket = selected {
-            DSMetricGrid(columns: 3) {
-                DSMetric("Volume", value: String(format: "%.0f", pocket.volume), unit: "Å³", tone: .pocket)
-                DSMetric("Buried", value: String(format: "%.0f", pocket.buriedness * 100), unit: "%")
-                DSMetric("Residues", value: "\(pocket.residueIndices.count)")
-            }
-        } else {
+        if selected == nil {
             PanelHint(text: "Select a pocket to inspect it and place the grid box.", icon: "hand.point.up.left")
         }
         PanelSecondaryButton(
@@ -242,11 +237,16 @@ struct BindingSiteTabView: View {
                 if clipping && hasPocket {
                     VStack(alignment: .leading, spacing: DS.Space.s) {
                         PanelSubheader(title: "Slab thickness")
-                        PanelChoiceGrid(columns: 3) {
+                        Picker("Slab thickness", selection: slabPresetBinding) {
                             ForEach(SlabPreset.allCases, id: \.self) { preset in
-                                slabPresetButton(preset)
+                                Text(preset.rawValue)
+                                    .help("\(preset.rawValue) slab: \(String(format: "%.1f", preset.factor))× the pocket's largest half-extent")
+                                    .tag(Optional(preset))
                             }
                         }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .accessibilityIdentifier(AccessibilityID.dockSlabPreset)
                         PanelHint(text: "Fine-tune the thickness from the clipping control in the viewport.",
                                   icon: "slider.horizontal.below.rectangle")
                     }
@@ -269,29 +269,22 @@ struct BindingSiteTabView: View {
             }
         }
 
-        var accessibilityID: String {
-            switch self {
-            case .tight:  AccessibilityID.dockSlabTight
-            case .medium: AccessibilityID.dockSlabMedium
-            case .wide:   AccessibilityID.dockSlabWide
-            }
-        }
-
         func thickness(for pocket: BindingPocket) -> Float {
             max(pocket.size.x, max(pocket.size.y, pocket.size.z)) * factor
         }
     }
 
-    private func slabPresetButton(_ preset: SlabPreset) -> some View {
-        let pocket = viewModel.docking.selectedPocket
-        let isActive = pocket.map { abs(viewModel.workspace.slabThickness - preset.thickness(for: $0)) < 0.01 } ?? false
-        return PanelChoiceButton(
-            title: preset.rawValue, isSelected: isActive,
-            help: "\(preset.rawValue) slab: \(String(format: "%.1f", preset.factor))× the pocket's largest half-extent"
-        ) {
-            applySlabPreset(preset)
-        }
-        .accessibilityIdentifier(preset.accessibilityID)
+    /// The preset matching the current slab thickness; none once it has been fine-tuned in the viewport.
+    private var slabPresetBinding: Binding<SlabPreset?> {
+        Binding(
+            get: {
+                guard let pocket = viewModel.docking.selectedPocket else { return nil }
+                return SlabPreset.allCases.first { abs(viewModel.workspace.slabThickness - $0.thickness(for: pocket)) < 0.01 }
+            },
+            set: { preset in
+                if let preset { applySlabPreset(preset) }
+            }
+        )
     }
 
     // MARK: - Grid box
@@ -315,29 +308,29 @@ struct BindingSiteTabView: View {
             VStack(alignment: .leading, spacing: DS.Space.l) {
                 VStack(alignment: .leading, spacing: DS.Space.s) {
                     PanelSubheader(title: "Center on")
-                    PanelChoiceGrid(columns: 2) {
-                        PanelChoiceButton(
-                            title: "Protein", icon: "building.2", isSelected: false,
+                    PanelButtonGrid(columns: 2) {
+                        PanelSecondaryButton(
+                            title: "Protein", icon: "building.2",
                             help: "Center grid on protein centroid"
                         ) { placeGridAtProteinCenter() }
                         .accessibilityIdentifier(AccessibilityID.dockGridProtein)
 
-                        PanelChoiceButton(
-                            title: "Ligand", icon: "hexagon", isSelected: false,
+                        PanelSecondaryButton(
+                            title: "Ligand", icon: "hexagon",
                             isDisabled: viewModel.molecules.ligand == nil,
                             help: "Center grid on ligand position"
                         ) { placeGridAtLigand() }
                         .accessibilityIdentifier(AccessibilityID.dockGridLigand)
 
-                        PanelChoiceButton(
-                            title: "Selection", icon: "hand.tap", isSelected: false,
+                        PanelSecondaryButton(
+                            title: "Selection", icon: "hand.tap",
                             isDisabled: viewModel.workspace.selectedResidueIndices.isEmpty,
                             help: "Center grid on selected residues"
                         ) { placeGridAtSelection() }
                         .accessibilityIdentifier(AccessibilityID.dockGridSelection)
 
-                        PanelChoiceButton(
-                            title: "Pocket", icon: "arrow.counterclockwise", isSelected: false,
+                        PanelSecondaryButton(
+                            title: "Pocket", icon: "arrow.counterclockwise",
                             isDisabled: viewModel.docking.selectedPocket == nil,
                             help: "Reset grid to detected pocket"
                         ) { resetGridToPocket() }
@@ -437,17 +430,7 @@ struct BindingSiteTabView: View {
         let excluded = viewModel.workspace.hiddenChainIDs
         let chainMsg = excluded.isEmpty ? "" : " (excluding chains: \(excluded.sorted().joined(separator: ", ")))"
         viewModel.log.info("Detecting binding pockets\(chainMsg)...", category: .dock)
-        track(viewModel.detectPockets(excludedChainIDs: excluded))
-    }
-
-    /// Shows the in-button progress until a detection task finishes.
-    private func track(_ task: Task<Void, Never>?) {
-        guard let task else { return }
-        isDetecting = true
-        Task {
-            await task.value
-            isDetecting = false
-        }
+        viewModel.detectPockets(excludedChainIDs: excluded)
     }
 
     private func detectFromLigand() {
@@ -590,6 +573,33 @@ struct DockingSite {
             || (viewModel.docking.gridInitialized && half.x > 2 && half.y > 2 && half.z > 2)
     }
 
+    var launchIssue: String? {
+        if viewModel.docking.engineBusy || viewModel.leadOpt.isDocking { return "Another run is in progress." }
+        if viewModel.molecules.protein == nil { return "Load a receptor first." }
+        if viewModel.molecules.ligand == nil && viewModel.docking.batchQueue.isEmpty { return "Choose a ligand first." }
+        if !hasGrid { return "Choose a binding site or define a grid in Site." }
+        if viewModel.pocketDetectionTask != nil { return "Wait for pocket detection." }
+        if viewModel.workspace.isLoading || viewModel.molecules.isMinimizing { return "Wait for the current structure operation." }
+        return viewModel.constraintIssue ?? viewModel.docking.drusML1SetupIssue
+    }
+
+    var runTitle: String {
+        let count = viewModel.docking.batchQueue.count
+        return count == 0 ? "Run Docking" : "Run Batch (\(count))"
+    }
+
+    /// The caller can close its configuration only once the owner has accepted the task.
+    @discardableResult
+    func launch() -> Bool {
+        guard launchIssue == nil else { return false }
+        ensurePocketFromGrid()
+        let queue = viewModel.docking.batchQueue
+        if queue.isEmpty { return viewModel.runDocking() != nil }
+        guard viewModel.dockEntries(queue) != nil else { return false }
+        viewModel.docking.batchQueue = []
+        return true
+    }
+
     /// Short display name of the current site, or nil when none is defined.
     var siteTitle: String? {
         if let pocket = viewModel.docking.selectedPocket {
@@ -619,6 +629,7 @@ struct DockingSite {
     }
 
     func syncGridFromPocket(_ pocket: BindingPocket) {
+        viewModel.docking.gridInitialized = true
         viewModel.docking.gridCenter = pocket.center
         viewModel.docking.gridHalfSize = pocket.size
     }
@@ -635,7 +646,7 @@ struct DockingSite {
 
     /// Create a pocket from the current grid so the docking engine has what it needs.
     func ensurePocketFromGrid() {
-        if viewModel.docking.selectedPocket != nil { return }
+        guard hasGrid, viewModel.docking.selectedPocket == nil else { return }
         let center = viewModel.docking.gridCenter
         let size = viewModel.docking.gridHalfSize
         let pocket = BindingPocket(

@@ -63,7 +63,7 @@ enum DS {
     // MARK: Opacity
     enum Opacity {
         /// Disabled controls drawn by hand (plain-style canvas buttons, choice tiles).
-        static let disabled: Double = 0.32
+        static let disabled: Double = 0.42
     }
 
     // MARK: Motion
@@ -98,9 +98,11 @@ enum DS {
             }
             return color
         })
-        static let cardFill               = dynamic(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.035, darkAlpha: 0.05)
-        static let hairline               = dynamic(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.08, darkAlpha: 0.10)
-        static let controlFill            = dynamic(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.05, darkAlpha: 0.08)
+        static let cardFill               = dynamic(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.048, darkAlpha: 0.055)
+        static let hairline               = dynamic(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.10, darkAlpha: 0.11)
+        static let controlFill            = dynamic(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.055, darkAlpha: 0.08)
+        static let controlFillHover       = dynamic(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.095, darkAlpha: 0.14)
+        static let sidebarSurface         = dynamic(light: 0xF5F6F8, dark: 0x16181C, lightAlpha: 0.65, darkAlpha: 0.50)
         static let canvasBackground       = dynamic(light: 0xF2F4F6, dark: 0x0E1114)
 
         static let protein                = dynamic(light: 0x2F6FD1, dark: 0x6EA8FF)
@@ -198,8 +200,10 @@ private struct DSPrimaryButtonBody: View {
     let tint: Color
     let fullWidth: Bool
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.controlActiveState) private var controlActiveState
 
     var body: some View {
+        let isInactive = controlActiveState == .inactive
         configuration.label
             .font(DS.Font.sectionTitle)
             .lineLimit(1)
@@ -208,8 +212,9 @@ private struct DSPrimaryButtonBody: View {
             .frame(maxWidth: fullWidth ? .infinity : nil)
             .frame(height: DS.Size.primaryButtonHeight)
             .background(RoundedRectangle(cornerRadius: DS.Radius.s, style: .continuous).fill(tint))
+            .saturation(isInactive ? 0.35 : 1.0)
             .brightness(configuration.isPressed ? -0.06 : 0)
-            .opacity(isEnabled ? 1 : 0.4)
+            .opacity(isEnabled ? (isInactive ? 0.84 : 1) : 0.4)
             .contentShape(RoundedRectangle(cornerRadius: DS.Radius.s, style: .continuous))
     }
 }
@@ -237,10 +242,12 @@ private struct DSSecondaryButtonBody: View {
     let tint: Color?
     let fullWidth: Bool
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.controlActiveState) private var controlActiveState
     @State private var isHovering = false
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: DS.Radius.s, style: .continuous)
+        let isInactive = controlActiveState == .inactive
         configuration.label
             .font(DS.Font.label)
             .lineLimit(1)
@@ -248,10 +255,10 @@ private struct DSSecondaryButtonBody: View {
             .padding(.horizontal, DS.Space.m)
             .frame(maxWidth: fullWidth ? .infinity : nil)
             .frame(height: DS.Size.buttonHeight)
-            .background(shape.fill(DS.Color.controlFill).opacity(isHovering && isEnabled ? 1.6 : 1))
+            .background(shape.fill(isHovering && isEnabled ? DS.Color.controlFillHover : DS.Color.controlFill))
             .overlay(shape.strokeBorder(DS.Color.hairline, lineWidth: 0.5))
             .brightness(configuration.isPressed ? -0.04 : 0)
-            .opacity(isEnabled ? 1 : 0.4)
+            .opacity(isEnabled ? (isInactive ? 0.82 : 1) : 0.4)
             .contentShape(shape)
             .onHover { isHovering = $0 }
     }
@@ -314,6 +321,7 @@ extension DSStepHeader where Accessory == EmptyView {
 }
 
 struct DSStepScaffold<Content: View, Footer: View>: View {
+    @Environment(\.activeStudioPanel) private var panel
     let content: Content
     let footer: Footer
 
@@ -323,16 +331,16 @@ struct DSStepScaffold<Content: View, Footer: View>: View {
     }
 
     var body: some View {
-        if Footer.self == EmptyView.self {
+        VStack(spacing: 0) {
             scrollContent
-        } else {
-            scrollContent.safeAreaInset(edge: .bottom, spacing: 0) {
-                VStack(spacing: 0) {
-                    Divider()
-                    VStack(spacing: DS.Space.s) { footer }
-                        .padding(DS.Space.l)
+            if Footer.self != EmptyView.self || panel != nil {
+                DSSheetFooter(alignment: .bottom) {
+                    if Footer.self != EmptyView.self {
+                        VStack(spacing: DS.Space.s) { footer }
+                            .frame(maxWidth: .infinity)
+                    }
+                    if let panel { DSDoneButton { panel.wrappedValue = nil } }
                 }
-                .background(.bar)
             }
         }
     }
@@ -344,7 +352,6 @@ struct DSStepScaffold<Content: View, Footer: View>: View {
                 .padding(.vertical, DS.Space.m)
         }
         .scrollIndicators(.automatic)
-        // Content scrolling under the pinned footer fades out instead of reading as clipped.
         .scrollEdgeEffectStyle(.soft, for: .vertical)
     }
 }
@@ -413,6 +420,77 @@ struct DSEmptyState<Actions: View>: View {
 extension DSEmptyState where Actions == EmptyView {
     init(_ title: String, systemImage: String, description: String? = nil) {
         self.init(title, systemImage: systemImage, description: description) { EmptyView() }
+    }
+}
+
+/// Compact empty-state placeholder sized for narrow inspector and sidebar panes
+/// where `ContentUnavailableView`'s large headline overflows.
+struct DSCompactEmptyState: View {
+    let icon: String
+    let title: String
+    let message: String
+
+    var body: some View {
+        VStack(spacing: DS.Space.s) {
+            Image(systemName: icon)
+                .font(.system(size: 26, weight: .light))
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(.tertiary)
+                .padding(.bottom, DS.Space.xxs)
+            Text(title)
+                .font(DS.Font.sectionTitle)
+                .foregroundStyle(.secondary)
+            Text(message)
+                .font(DS.Font.secondary)
+                .foregroundStyle(.tertiary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, DS.Space.xl)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// Compact inline search field shared by panels, sidebars, and toolbars.
+struct DSSearchField: View {
+    @Binding var text: String
+    let prompt: String
+    var accessibilityID: String? = nil
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: DS.Radius.s, style: .continuous)
+        HStack(spacing: DS.Space.xs) {
+            Image(systemName: "magnifyingglass")
+                .font(DS.Font.secondary)
+                .foregroundStyle(.tertiary)
+            textField
+                .textFieldStyle(.plain)
+                .font(DS.Font.label)
+            if !text.isEmpty {
+                Button { text = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(DS.Font.secondary)
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.borderless)
+                .help("Clear search")
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, DS.Space.m)
+        .frame(height: DS.Size.buttonHeight - 2)
+        .background(shape.fill(DS.Color.controlFill))
+        .overlay(shape.strokeBorder(DS.Color.hairline, lineWidth: 0.5))
+    }
+
+    @ViewBuilder
+    private var textField: some View {
+        if let accessibilityID {
+            TextField(prompt, text: $text)
+                .accessibilityIdentifier(accessibilityID)
+        } else {
+            TextField(prompt, text: $text)
+        }
     }
 }
 
@@ -505,6 +583,7 @@ struct DSScoreBadge: View {
     private let value: Float
     private let unit: String
     private let tone: DSTone
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(energy: Float, unit: String) {
         self.value = energy
@@ -523,6 +602,8 @@ struct DSScoreBadge: View {
             Text(String(format: "%.1f", value))
                 .font(DS.Font.label.weight(.semibold).monospacedDigit())
                 .foregroundStyle(tone == .danger ? DS.Color.scorePoor : tone.color)
+                .contentTransition(.numericText(value: Double(value)))
+                .animation(DS.Motion.respecting(reduceMotion, DS.Motion.snappy), value: value)
             Text(unit)
                 .font(DS.Font.caption)
                 .foregroundStyle(.secondary)
@@ -540,11 +621,21 @@ struct DSScoreBadge: View {
     }
 }
 
+/// How a `DSMetric` is drawn: as a tile of its own, or as one entry on a `DSMetricStrip`'s line.
+enum DSMetricStyle: Sendable { case tile, inline }
+
+extension EnvironmentValues {
+    @Entry var dsMetricStyle: DSMetricStyle = .tile
+}
+
 struct DSMetric: View {
     let title: String
     let value: String
     let unit: String?
     let tone: DSTone
+
+    @Environment(\.dsMetricStyle) private var style
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(_ title: String, value: String, unit: String? = nil, tone: DSTone = .neutral) {
         self.title = title
@@ -554,11 +645,26 @@ struct DSMetric: View {
     }
 
     var body: some View {
+        Group {
+            switch style {
+            case .tile: tile
+            case .inline: inline
+            }
+        }
+        // The digits roll when the value changes.
+        .contentTransition(.numericText())
+        .animation(DS.Motion.respecting(reduceMotion, DS.Motion.snappy), value: value)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var valueColor: Color { tone == .neutral ? Color.primary : tone.color }
+
+    private var tile: some View {
         VStack(spacing: DS.Space.xxs) {
             HStack(alignment: .firstTextBaseline, spacing: DS.Space.xxs) {
                 Text(value)
                     .font(DS.Font.metric)
-                    .foregroundStyle(tone == .neutral ? Color.primary : tone.color)
+                    .foregroundStyle(valueColor)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
                 if let unit {
@@ -575,7 +681,91 @@ struct DSMetric: View {
         .padding(DS.Space.m)
         .frame(maxWidth: .infinity)
         .background(RoundedRectangle(cornerRadius: DS.Radius.s, style: .continuous).fill(DS.Color.cardFill))
-        .accessibilityElement(children: .combine)
+    }
+
+    private var inline: some View {
+        VStack(spacing: 1) {
+            HStack(alignment: .firstTextBaseline, spacing: DS.Space.xxs) {
+                Text(value)
+                    .font(DS.Font.sectionTitle.monospacedDigit())
+                    .foregroundStyle(valueColor)
+                if let unit {
+                    Text(unit)
+                        .font(DS.Font.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Text(title)
+                .font(DS.Font.caption)
+                .foregroundStyle(.secondary)
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
+        .frame(maxWidth: .infinity)
+    }
+}
+
+/// A small filled line graph of `samples` over `range`, oldest first. No axes: it shows a
+/// trend next to the number that carries the value.
+struct DSSparkline: View {
+    let samples: [Double]
+    let range: ClosedRange<Double>
+    let tint: Color
+
+    var body: some View {
+        Canvas { ctx, size in
+            guard samples.count >= 2 else { return }
+            let stepX = size.width / CGFloat(samples.count - 1)
+            let span = range.upperBound - range.lowerBound
+
+            var line = Path()
+            var fill = Path()
+            for (idx, val) in samples.enumerated() {
+                let x = CGFloat(idx) * stepX
+                // A flat series sits on the midline.
+                let level = span > 0 ? min(max((val - range.lowerBound) / span, 0), 1) : 0.5
+                let y = size.height - CGFloat(level) * (size.height - 2) - 1
+                if idx == 0 {
+                    line.move(to: CGPoint(x: x, y: y))
+                    fill.move(to: CGPoint(x: x, y: size.height))
+                    fill.addLine(to: CGPoint(x: x, y: y))
+                } else {
+                    line.addLine(to: CGPoint(x: x, y: y))
+                    fill.addLine(to: CGPoint(x: x, y: y))
+                }
+            }
+            fill.addLine(to: CGPoint(x: size.width, y: size.height))
+            fill.closeSubpath()
+
+            ctx.fill(fill, with: .color(tint.opacity(0.22)))
+            ctx.stroke(line, with: .color(tint), style: StrokeStyle(lineWidth: 1.25, lineCap: .round, lineJoin: .round))
+        }
+    }
+}
+
+/// `DSMetric`s side by side in one low row, split by hairlines. Use it where a grid of tiles would
+/// push the content the metrics summarise below the fold.
+struct DSMetricStrip<Content: View>: View {
+    let content: Content
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Group(subviews: content) { metrics in
+                ForEach(metrics) { metric in
+                    if metric.id != metrics.first?.id {
+                        Divider()
+                    }
+                    metric
+                }
+            }
+        }
+        // Hug the metrics' height, or the dividers would stretch to whatever the parent offers.
+        .fixedSize(horizontal: false, vertical: true)
+        .environment(\.dsMetricStyle, .inline)
     }
 }
 
@@ -688,7 +878,7 @@ struct DSMoleculeChip: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            if let onClear, isHovering {
+            if let onClear {
                 Button(action: onClear) {
                     Image(systemName: "xmark.circle.fill")
                         .font(DS.Font.secondary)
@@ -697,6 +887,8 @@ struct DSMoleculeChip: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .opacity(isHovering ? 1 : 0)
+                .allowsHitTesting(isHovering)
                 .help("Remove \(name)")
                 .accessibilityLabel("Remove \(name)")
             }
@@ -733,13 +925,31 @@ struct DSCanvasToolButton: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
-        .help(help)
+        .dsCanvasToolHelp(help)
         .accessibilityLabel(title)
         .accessibilityAddTraits(isOn ? .isSelected : [])
     }
 }
 
+private struct CanvasHelpKey: PreferenceKey {
+    struct Tool {
+        let bounds: Anchor<CGRect>
+        let help: String
+    }
+
+    static let defaultValue: [Tool] = []
+
+    static func reduce(value: inout [Tool], nextValue: () -> [Tool]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
 extension View {
+    func dsCanvasToolHelp(_ help: String) -> some View {
+        anchorPreference(key: CanvasHelpKey.self, value: .bounds) { [.init(bounds: $0, help: help)] }
+            .accessibilityHint(help)
+    }
+
     /// Shared look of canvas tool buttons (symbol or text glyph): concentric with the cluster,
     /// accent when on, hover fill, clearly dimmed when disabled.
     func dsCanvasToolChrome(isOn: Bool, isHovering: Bool, isEnabled: Bool) -> some View {
@@ -761,6 +971,7 @@ struct DSCanvasToolDivider: View {
 }
 
 struct DSCanvasToolCluster<Content: View>: View {
+    @State private var pointer: CGPoint?
     let axis: Axis
     let content: Content
 
@@ -777,6 +988,34 @@ struct DSCanvasToolCluster<Content: View>: View {
             layout { content }
                 .padding(DS.Space.xs)
                 .dsFloating()
+        }
+        // A disabled button gets no hover events. Track the whole bar so its help
+        // can still explain how to enable that tool.
+        .onContinuousHover { phase in
+            switch phase {
+            case .active(let point): pointer = point
+            case .ended: pointer = nil
+            }
+        }
+        .overlayPreferenceValue(CanvasHelpKey.self) { tools in
+            GeometryReader { proxy in
+                if let pointer, let tool = tools.first(where: { proxy[$0.bounds].contains(pointer) }) {
+                    Text(tool.help)
+                        .font(DS.Font.secondary.weight(.medium))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, DS.Space.l)
+                        .padding(.vertical, DS.Space.s)
+                        .background(.regularMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(DS.Color.hairline))
+                        .fixedSize(horizontal: axis == .vertical, vertical: true)
+                        .alignmentGuide(.top) { $0[.bottom] + DS.Space.s }
+                        .alignmentGuide(.leading) { $0[.trailing] + DS.Space.s }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity,
+                               alignment: axis == .horizontal ? .top : .leading)
+                }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
     }
 }
@@ -866,6 +1105,36 @@ struct DSWindowStatusBar<Leading: View, Trailing: View>: View {
     }
 }
 
+struct DSDoneButton: View {
+    var shortcut: KeyboardShortcut = .cancelAction
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text("Done").frame(minWidth: 52)
+        }
+        .buttonStyle(DSSecondaryButtonStyle(fullWidth: false))
+        .fixedSize()
+        .keyboardShortcut(shortcut)
+    }
+}
+
+struct DSSheetFooter<Content: View>: View {
+    var alignment: VerticalAlignment = .center
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(alignment: alignment, spacing: DS.Space.m, content: content)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.horizontal, DS.Space.xl)
+                .padding(.vertical, DS.Space.m)
+        }
+        .background(.bar)
+    }
+}
+
 struct DSSheetScaffold<Content: View, Footer: View>: View {
     let title: String
     let subtitle: String?
@@ -907,12 +1176,7 @@ struct DSSheetScaffold<Content: View, Footer: View>: View {
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
-            Divider()
-            HStack(spacing: DS.Space.m) {
-                Spacer()
-                footer
-            }
-            .padding(DS.Space.l)
+            DSSheetFooter { footer }
         }
     }
 }

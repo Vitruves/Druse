@@ -205,27 +205,19 @@ struct ScaffoldAnalogSheet: View {
                 // Allowed groups are only meaningful in R-group mode.
                 if config.mode == .rgroupDecoration {
                     ForEach(FunctionalGroup.Category.allCases, id: \.self) { category in
-                        Section {
-                            groupCheckGrid(
-                                groups: FunctionalGroupCatalog.all.filter { $0.category == category },
-                                selection: allowedBinding
-                            )
-                        } header: {
-                            HStack {
-                                Text("Allowed — \(category.rawValue)")
-                                Spacer()
-                                Button("All") { toggleCategoryAllow(category, enabled: true) }
-                                Button("None") { toggleCategoryAllow(category, enabled: false) }
-                            }
-                            .buttonStyle(.borderless)
-                            .controlSize(.small)
-                        }
+                        FunctionalGroupSection(
+                            title: "Allowed — \(category.rawValue)",
+                            groups: FunctionalGroupCatalog.all.filter { $0.category == category },
+                            selection: $config.allowedGroupIDs
+                        )
                     }
                 }
 
-                Section("Deny — exclude any analog containing…") {
-                    groupCheckGrid(groups: FunctionalGroupCatalog.all, selection: deniedBinding)
-                }
+                FunctionalGroupSection(
+                    title: "Deny — exclude any analog containing…",
+                    groups: FunctionalGroupCatalog.all,
+                    selection: $config.deniedGroupIDs
+                )
             }
             .formStyle(.grouped)
 
@@ -357,60 +349,6 @@ struct ScaffoldAnalogSheet: View {
         case .wholeMolecule:
             return "Ignores R-markers. Applies a fixed set of bioisosteric transformations (halogen swaps, heterocycle swaps, ring expansions, FG exchanges) anywhere in the molecule."
         }
-    }
-
-    private var allowedBinding: (FunctionalGroup) -> Binding<Bool> {
-        { g in
-            Binding(
-                get: { config.allowedGroupIDs.contains(g.id) },
-                set: { on in
-                    if on { config.allowedGroupIDs.insert(g.id) }
-                    else { config.allowedGroupIDs.remove(g.id) }
-                }
-            )
-        }
-    }
-
-    private var deniedBinding: (FunctionalGroup) -> Binding<Bool> {
-        { g in
-            Binding(
-                get: { config.deniedGroupIDs.contains(g.id) },
-                set: { on in
-                    if on { config.deniedGroupIDs.insert(g.id) }
-                    else { config.deniedGroupIDs.remove(g.id) }
-                }
-            )
-        }
-    }
-
-    /// Two-column checkbox grid with left-aligned labels. Uses flexible GridItem
-    /// minimums so toggles in the same row start at the same x-position.
-    @ViewBuilder
-    private func groupCheckGrid(groups: [FunctionalGroup],
-                                selection: @escaping (FunctionalGroup) -> Binding<Bool>) -> some View {
-        let columns = [
-            GridItem(.flexible(minimum: 120), alignment: .leading),
-            GridItem(.flexible(minimum: 120), alignment: .leading),
-        ]
-        LazyVGrid(columns: columns, alignment: .leading, spacing: DS.Space.xs) {
-            ForEach(groups) { g in
-                Toggle(isOn: selection(g)) {
-                    Text(g.displayName)
-                        .font(DS.Font.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                .toggleStyle(.checkbox)
-                .controlSize(.small)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-    }
-
-    private func toggleCategoryAllow(_ category: FunctionalGroup.Category, enabled: Bool) {
-        let ids = FunctionalGroupCatalog.all.filter { $0.category == category }.map { $0.id }
-        if enabled { config.allowedGroupIDs.formUnion(ids) }
-        else { config.allowedGroupIDs.subtract(ids) }
     }
 
     // MARK: - Actions
